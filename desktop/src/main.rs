@@ -233,6 +233,69 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
 }
+/// Spawns an OS helper (`explorer`, `open`, `xdg-open`, `rundll32`, `scutil`)
+/// without passing any inherited `JALANTOL_*` secret environment variables.
+fn clean_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("JALANTOL_")
+        {
+            cmd.env_remove(k);
+        }
+    }
+    cmd
+}
+/// Runs a short CLI helper with a timeout, Windows Job Object ownership, and
+/// bounded concurrent stdout/stderr draining so it can never deadlock or leak.
+fn run_bounded(mut cmd: Command, limit: Duration) -> Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(error)?;
+    job::assign(&child);
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let Some(pipe) = pipe else {
+                return String::new();
+            };
+            let mut buf = Vec::new();
+            let _ = pipe.take(1 << 20).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait().map_err(error)? {
+            Some(status) => break status,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("The operation timed out.".into());
+            }
+        }
+    };
+    Ok(Output {
+        ok: status.success(),
+        code: status.code(),
+        out: out.join().unwrap_or_default(),
+        err: err.join().unwrap_or_default(),
+    })
+}
 /// The `jalantol` executable next to the desktop app, with no window.
 fn executable() -> Result<Command> {
     let path = std::env::current_exe()
@@ -535,11 +598,17 @@ impl Drop for Running {
 }
 
 /// A folder shared with `jalantol serve`, started from the desktop app.
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Default)]
 struct ShareOptions {
     folder: PathBuf,
     #[serde(default)]
     write: bool,
+    #[serde(default)]
+    drop_only: bool,
+    #[serde(default)]
+    once: bool,
+    #[serde(default)]
+    auto_stop: Option<String>,
     #[serde(default)]
     tailscale: bool,
     /// Keep the same access key across restarts, for scheduled syncs.
@@ -629,6 +698,8 @@ impl Sharing {
     /// What the share page shows. A locked desktop hides the address and key.
     fn info(&self, locked: bool) -> Value {
         let mut info = json!({"folder":self.options.folder,"write":self.options.write,
+            "drop_only":self.options.drop_only,"once":self.options.once,
+            "auto_stop":self.options.auto_stop,
             "tailscale":self.options.tailscale,"keep":self.options.keep});
         if !locked {
             info["url"] = json!(self.url);
@@ -649,7 +720,9 @@ impl Sharing {
     /// The tray item that stops this share.
     fn label(&self) -> String {
         let name = self.name();
-        let access = if self.options.write {
+        let access = if self.options.drop_only {
+            "drop-only inbox"
+        } else if self.options.write {
             "read + write"
         } else {
             "read only"
@@ -758,8 +831,24 @@ fn serve(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if options.write {
+    if options.drop_only {
+        cmd.arg("--drop-only");
+    } else if options.write {
         cmd.arg("--write");
+    }
+    if options.once && !options.drop_only {
+        cmd.arg("--once");
+    }
+    if let Some(dur) = options
+        .auto_stop
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        if !matches!(dur, "15m" | "30m" | "1h" | "2h" | "6h" | "24h") {
+            return Err("Choose a valid auto-stop timer.".into());
+        }
+        cmd.args(["--for", dur]);
     }
     if options.tailscale {
         cmd.arg("--tailscale");
@@ -785,7 +874,7 @@ fn serve(
         thread::spawn(move || {
             each_line(stderr, |line| {
                 if line.starts_with("Error:") {
-                    *detail.lock().unwrap() = line.chars().take(230).collect();
+                    *detail.lock().unwrap() = redact(&line).chars().take(230).collect();
                 }
                 record(&log, &format!("share: {line}"));
             });
@@ -952,7 +1041,7 @@ impl Output {
         if line.is_empty() {
             fallback.into()
         } else {
-            line.into()
+            redact(line)
         }
     }
 }
@@ -986,7 +1075,12 @@ fn run_capture(
             };
             let mut lines = std::io::BufReader::new(pipe);
             let mut line = Vec::new();
-            while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            while lines
+                .by_ref()
+                .take(MAX_LINE as u64)
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|n| n > 0)
+            {
                 if let Some(state) = &progress {
                     let text = redact(String::from_utf8_lossy(&line).trim());
                     if !text.is_empty() {
@@ -1101,7 +1195,7 @@ fn start(config: &Config, log: &Log) -> Result<Running> {
         thread::spawn(move || {
             each_line(stderr, |line| {
                 if line.starts_with("Error:") {
-                    *detail.lock().unwrap() = line.chars().take(230).collect();
+                    *detail.lock().unwrap() = redact(&line).chars().take(230).collect();
                 }
                 record(&log, &line);
             });
@@ -1298,17 +1392,26 @@ fn device_name(raw: &str, fallback: &str) -> String {
 }
 #[tauri::command]
 fn diagnostics(app: tauri::AppHandle, state: tauri::State<Shared>) -> Result<Value> {
-    let s = state.lock().unwrap();
+    let mut s = state.lock().unwrap();
+    let locked = s.lock_now();
     let configured = settings()?;
-    let config = std::fs::read(configured)
-        .ok()
-        .and_then(|v| serde_json::from_slice::<Config>(&v).ok());
+    let config = if locked {
+        None
+    } else {
+        std::fs::read(configured)
+            .ok()
+            .and_then(|v| serde_json::from_slice::<Config>(&v).ok())
+    };
     let fallback = default_device();
-    let log: Vec<String> = s.log.lock().unwrap().iter().cloned().collect();
+    let log: Vec<String> = if locked {
+        Vec::new()
+    } else {
+        s.log.lock().unwrap().iter().cloned().collect()
+    };
     Ok(
         json!({"config":config,"device":fallback,"signedIn":base()?.join("oauth.bin").is_file(),
-        "available":agent().is_ok(),"starting":s.starting,"notice":s.notice,"restarts":s.restarts,
-        "busy":s.busy,"port":s.running.as_ref().map(|r|r.port),"locked":s.locked,
+        "available":agent().is_ok(),"starting":s.starting,"notice":if locked { "" } else { &s.notice },"restarts":s.restarts,
+        "busy":s.busy,"port":s.running.as_ref().map(|r|r.port),"locked":locked,
         "startup":app.autolaunch().is_enabled().unwrap_or(false),"log":log}),
     )
 }
@@ -1422,6 +1525,7 @@ fn key_name(name: &str) -> Result<&'static str> {
 #[tauri::command]
 async fn keys_status(state: tauri::State<'_, Shared>) -> Result<String> {
     let shared = state.inner().clone();
+    unlocked(&shared, "inspect stored keys")?;
     // Every helper claims the one helper slot, so none can replace another's.
     let busy = claim(&shared, "key check", false)?;
     let mut cmd = agent()?;
@@ -1500,7 +1604,7 @@ async fn tailscale_devices(state: tauri::State<'_, Shared>) -> Result<Vec<Value>
         let Ok(mut cmd) = executable() else {
             return vec![];
         };
-        cmd.args(["devices", "--json"])
+        cmd.args(["devices", "--json", "--scan"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let Ok(mut child) = cmd.spawn() else {
@@ -1599,6 +1703,7 @@ async fn save_kit(
     state: tauri::State<'_, Shared>,
     file: String,
 ) -> Result<Option<String>> {
+    unlocked(state.inner(), "export a recovery kit")?;
     kit_name(&file)?;
     let restore = state
         .lock()
@@ -1654,6 +1759,7 @@ async fn kit_summary(
     kit: PathBuf,
     recovery: String,
 ) -> Result<Value> {
+    unlocked(state.inner(), "inspect a recovery kit")?;
     if !kit.is_absolute() || !kit.is_file() {
         return Err("Choose a recovery kit file.".into());
     }
@@ -1683,6 +1789,7 @@ async fn restore_from_kit(
     recovery: String,
     backup: String,
 ) -> Result<Value> {
+    unlocked(state.inner(), "restore from a recovery kit")?;
     if !kit.is_absolute() || !kit.is_file() || !into.is_absolute() || !into.is_dir() {
         return Err("Choose a recovery kit and an existing folder.".into());
     }
@@ -1727,6 +1834,9 @@ async fn restore_from_kit(
         ));
     }
     if !o.ok {
+        if output.exists() {
+            sweep_staging(&output);
+        }
         return Err(o.failure("Restore failed. Check the keys and the Google account."));
     }
     reveal(&output);
@@ -1759,6 +1869,7 @@ fn cancel_restore(state: tauri::State<'_, Shared>) -> Result<()> {
 #[tauri::command]
 async fn drive_kits(state: tauri::State<'_, Shared>) -> Result<Value> {
     let shared = state.inner().clone();
+    unlocked(&shared, "list Drive recovery kits")?;
     let busy = claim(&shared, "kit search", false)?;
     let mut cmd = agent()?;
     cmd.args(["fetch-kit", "--json"]);
@@ -1777,6 +1888,7 @@ async fn drive_kits(state: tauri::State<'_, Shared>) -> Result<Value> {
 /// and returns where it is, for the restore form.
 #[tauri::command]
 async fn fetch_drive_kit(state: tauri::State<'_, Shared>, device: String) -> Result<String> {
+    unlocked(state.inner(), "download a recovery kit")?;
     if device.is_empty()
         || device.len() > 50
         || !device
@@ -1803,8 +1915,10 @@ async fn fetch_drive_kit(state: tauri::State<'_, Shared>, device: String) -> Res
     .await
     .map_err(error)??;
     if !o.ok {
+        sweep_staging(&folder);
         return Err(o.failure("Could not download the recovery kit."));
     }
+    sweep_staging(&folder);
     // Keep only the newest 2 downloaded kits per device in `base()/kits/`.
     let prefix = format!("jalantol-{device}-from-drive-");
     let mut kits: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&folder)
@@ -1971,7 +2085,7 @@ fn reveal_file(file: &Path) {
             }
             return;
         };
-        if let Ok(child) = Command::new("explorer")
+        if let Ok(child) = clean_command("explorer")
             .raw_arg(raw)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1983,7 +2097,7 @@ fn reveal_file(file: &Path) {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(child) = Command::new("open")
+        if let Ok(child) = clean_command("open")
             .arg("-R")
             .arg(file)
             .stdin(Stdio::null())
@@ -2015,7 +2129,7 @@ fn reveal(folder: &Path) {
     } else {
         "xdg-open"
     };
-    if let Ok(child) = Command::new(program)
+    if let Ok(child) = clean_command(program)
         .arg(&target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2028,6 +2142,7 @@ fn reveal(folder: &Path) {
 #[tauri::command]
 async fn start_drive(state: tauri::State<'_, Shared>, config: Config) -> Result<()> {
     let shared = state.inner().clone();
+    unlocked(&shared, "start Drive backup")?;
     tauri::async_runtime::spawn_blocking(move || launch(&shared, config, true))
         .await
         .map_err(error)?
@@ -2135,16 +2250,15 @@ async fn cli_services(state: tauri::State<'_, Shared>) -> Result<Value> {
         if shared.lock().unwrap().lock_now() {
             return Ok(json!([]));
         }
-        let out = executable()?
-            .args(["service", "list", "--json"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(error)?;
-        if !out.status.success() {
+        let mut cmd = executable()?;
+        cmd.args(["service", "list", "--json"]);
+        let Ok(out) = run_bounded(cmd, Duration::from_secs(15)) else {
+            return Ok(json!([]));
+        };
+        if !out.ok {
             return Ok(json!([]));
         }
-        Ok(serde_json::from_slice(&out.stdout).unwrap_or_else(|_| json!([])))
+        Ok(serde_json::from_str(&out.out).unwrap_or_else(|_| json!([])))
     })
     .await
     .map_err(error)?
@@ -2164,17 +2278,13 @@ async fn stop_cli_service(state: tauri::State<'_, Shared>, name: String) -> Resu
         {
             return Err("Invalid service name.".into());
         }
-        let out = executable()?
-            .args(["service", "uninstall", "--name", &name])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(error)?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(err.trim().trim_start_matches("Error: ").to_owned());
+        let mut cmd = executable()?;
+        cmd.args(["service", "uninstall", "--name", &name]);
+        let out = run_bounded(cmd, Duration::from_secs(30))?;
+        if !out.ok {
+            return Err(out.failure("Could not remove the background service."));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        Ok(out.out.trim().to_owned())
     })
     .await
     .map_err(error)?
@@ -2448,8 +2558,13 @@ fn run_tracked_sync(shared: &Shared, mut cmd: Command) -> Result<Output> {
             };
             let mut lines = std::io::BufReader::new(pipe);
             let mut line = Vec::new();
-            while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                let text = String::from_utf8_lossy(&line).trim().to_owned();
+            while lines
+                .by_ref()
+                .take(MAX_LINE as u64)
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|n| n > 0)
+            {
+                let text = redact(String::from_utf8_lossy(&line).trim());
                 if !text.is_empty() {
                     shared.lock().unwrap().sync_progress = text.chars().take(300).collect();
                 }
@@ -2576,8 +2691,10 @@ fn cancel_sync(state: tauri::State<Shared>) {
 /// Whether this computer has a key for the share, as `jalantol key status`
 /// says it (with its fingerprint, never the key).
 #[tauri::command]
-async fn sync_key_status(host: String) -> Result<String> {
+async fn sync_key_status(state: tauri::State<'_, Shared>, host: String) -> Result<String> {
+    let shared = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "check a stored key")?;
         let options = SyncOptions {
             host,
             folder: PathBuf::new(),
@@ -2588,21 +2705,16 @@ async fn sync_key_status(host: String) -> Result<String> {
             interval: default_interval(),
         };
         let host = options.host()?;
-        let out = executable()?
-            .args(["key", "status", &host])
-            .output()
-            .map_err(error)?;
-        let text = String::from_utf8_lossy(if out.status.success() {
-            &out.stdout
-        } else {
-            &out.stderr
-        });
-        Ok(text
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim_start_matches("Error: ")
-            .to_owned())
+        let mut cmd = executable()?;
+        cmd.args(["key", "status", &host]);
+        let out = run_bounded(cmd, Duration::from_secs(15))?;
+        let text = if out.ok { &out.out } else { &out.err };
+        Ok(redact(
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("Error: "),
+        ))
     })
     .await
     .map_err(error)?
@@ -2664,26 +2776,16 @@ async fn sync_schedule(
             "status" => cmd.arg("--schedule-status"),
             _ => return Err("Unknown schedule action.".into()),
         };
-        let out = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(error)?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let line = err
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("The schedule could not be changed.");
-            return Err(line.trim().trim_start_matches("Error: ").to_owned());
+        let out = run_bounded(cmd, Duration::from_secs(30))?;
+        if !out.ok {
+            return Err(out.failure("The schedule could not be changed."));
         }
         if action != "status"
             && let Ok(path) = sync_settings()
         {
             let _ = save(&path, &serde_json::to_vec(&options).unwrap_or_default());
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        Ok(out.out.trim().to_owned())
     })
     .await
     .map_err(error)?
@@ -2697,13 +2799,9 @@ async fn sync_log(state: tauri::State<'_, Shared>, options: SyncOptions) -> Resu
         unlocked(&shared, "view the sync log")?;
         let mut cmd = executable()?;
         cmd.args(options.args()?).arg("--schedule-status");
-        let out = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(error)?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let log_path = text
+        let out = run_bounded(cmd, Duration::from_secs(15))?;
+        let log_path = out
+            .out
             .lines()
             .find_map(|l| l.strip_prefix("Log: "))
             .map(str::trim)
@@ -2734,18 +2832,13 @@ async fn sync_trash_list(state: tauri::State<'_, Shared>, folder: PathBuf) -> Re
         if !folder.is_absolute() || !folder.is_dir() {
             return Err("Choose an existing local folder.".into());
         }
-        let out = executable()?
-            .args(["trash", "list"])
-            .arg(&folder)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(error)?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(err.trim().trim_start_matches("Error: ").to_owned());
+        let mut cmd = executable()?;
+        cmd.args(["trash", "list"]).arg(&folder);
+        let out = run_bounded(cmd, Duration::from_secs(30))?;
+        if !out.ok {
+            return Err(out.failure("Could not list .jalantol-trash."));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        Ok(out.out.trim().to_owned())
     })
     .await
     .map_err(error)?
@@ -2791,16 +2884,11 @@ async fn sync_trash_restore(
         } else {
             return Err("Choose a file path or trash day to restore.".into());
         }
-        let out = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(error)?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(err.trim().trim_start_matches("Error: ").to_owned());
+        let out = run_bounded(cmd, Duration::from_secs(60))?;
+        if !out.ok {
+            return Err(out.failure("Could not restore from .jalantol-trash."));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        Ok(out.out.trim().to_owned())
     })
     .await
     .map_err(error)?
@@ -2824,15 +2912,15 @@ fn open_share(state: tauri::State<Shared>) -> Result<()> {
         return Err("Unexpected share address.".into());
     }
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("rundll32");
+        let mut c = clean_command("rundll32");
         c.args(["url.dll,FileProtocolHandler", &url]);
         c
     } else if cfg!(target_os = "macos") {
-        let mut c = Command::new("open");
+        let mut c = clean_command("open");
         c.arg(&url);
         c
     } else {
-        let mut c = Command::new("xdg-open");
+        let mut c = clean_command("xdg-open");
         c.arg(&url);
         c
     };
@@ -2978,8 +3066,16 @@ fn monitor(
                 continue;
             }
             probed = Some(Instant::now());
-            let body = json!({"op":"status","device":device});
-            match request(port, &key, &body, Duration::from_secs(5)) {
+            let body = json!({"op":"tray_summary","device":device});
+            let res = request(port, &key, &body, Duration::from_secs(5)).or_else(|_| {
+                request(
+                    port,
+                    &key,
+                    &json!({"op":"status","device":device}),
+                    Duration::from_secs(5),
+                )
+            });
+            match res {
                 Ok(v) => {
                     let alerts = drive_alerts(&v);
                     let base = format!(
@@ -3487,10 +3583,7 @@ mod tests {
         let base = std::env::current_dir().unwrap();
         let share = |folder: PathBuf| ShareOptions {
             folder,
-            write: false,
-            tailscale: false,
-            keep: false,
-            resume: false,
+            ..ShareOptions::default()
         };
         assert!(share(base.join("src")).check().is_ok());
         assert!(share(PathBuf::from("src")).check().is_err(), "relative");
@@ -3543,10 +3636,8 @@ mod tests {
         let _held = TcpListener::bind(("0.0.0.0", SHARE_PORT));
         let options = ShareOptions {
             folder: scratch.0.clone(),
-            write: false,
-            tailscale: false,
             keep: true,
-            resume: false,
+            ..ShareOptions::default()
         };
         let started = start_sharing_with(
             || panic!("a kept share must not start on another port"),
@@ -3573,10 +3664,7 @@ mod tests {
         let log = Log::default();
         let options = ShareOptions {
             folder: folder.clone(),
-            write: false,
-            tailscale: false,
-            keep: false,
-            resume: false,
+            ..ShareOptions::default()
         };
         let sharing = start_sharing_with(|| Ok(Command::new(&agent)), options, &log)
             .unwrap_or_else(|e| panic!("{e}: {:?}", log.lock().unwrap()));

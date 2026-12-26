@@ -831,6 +831,12 @@ impl Peer {
 
     pub fn ls(&self, path: &str, human: bool) -> Result<()> {
         let list = self.list(path, false)?;
+        if list.drop_only {
+            println!(
+                "Drop-only inbox: browsing is disabled. Upload a file with: jalantol send <host> <file>"
+            );
+            return Ok(());
+        }
         for e in list.entries {
             if e.dir {
                 println!("{:>12}  {}/", "<DIR>", e.path)
@@ -860,7 +866,11 @@ impl Peer {
             Some(out) => out,
             None => PathBuf::from(leaf),
         };
-        ensure!(!dest.try_exists()?, "destination already exists");
+        ensure!(
+            !dest.try_exists()?,
+            "destination already exists: {} (choose another output path or remove it first)",
+            dest.display()
+        );
         let show_progress = io::stderr().is_terminal();
         let (hash, size) = if self.features().range {
             let checking = format!("Checking {path}…");
@@ -1213,6 +1223,10 @@ impl Peer {
 
     pub fn send(&self, file: &Path, remote: Option<String>) -> Result<()> {
         use std::io::IsTerminal;
+        ensure!(
+            !file.is_dir(),
+            "select a file (to send an entire folder, use: jalantol sync HOST FOLDER --push)"
+        );
         ensure!(file.is_file(), "select a file");
         let name = file
             .file_name()

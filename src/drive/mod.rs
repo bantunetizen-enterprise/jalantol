@@ -679,8 +679,8 @@ struct Runtime {
     stopping: std::sync::atomic::AtomicBool,
     /// When an upload last verified, in Unix seconds: proof the Drive link works.
     last_ok: std::sync::atomic::AtomicI64,
-    /// Restore and verification requests, handled one at a time.
-    restores: Mutex<Option<std::sync::mpsc::Sender<RestoreRequest>>>,
+    /// Restore and verification requests, bounded so queued requests never grow unboundedly.
+    restores: Mutex<Option<std::sync::mpsc::SyncSender<RestoreRequest>>>,
     /// Responses of mutating dashboard requests, by idempotency key.
     replies: Mutex<BTreeMap<String, (Instant, Option<Value>)>>,
     /// Shared additive-increase/multiplicative-decrease request width.
@@ -795,9 +795,10 @@ impl Hub {
         Ok(())
     }
     fn config(&self, k: &str) -> Result<Option<String>> {
-        Ok(self
-            .db()
-            .query_row("SELECT v FROM meta WHERE k=?", [k], |r| r.get(0))
+        let db = self.reader()?;
+        Ok(db
+            .prepare_cached("SELECT v FROM meta WHERE k=?")?
+            .query_row([k], |r| r.get(0))
             .optional()?)
     }
     fn set(&self, k: &str, v: &str) -> Result<()> {
@@ -1455,8 +1456,8 @@ pub fn run(action: Action) -> Result<()> {
         };
         tokio::select! {
             result = serve => result,
-            // Ctrl+C lets running uploads reach a checkpoint and flushes the catalog.
-            _ = tokio::signal::ctrl_c() => {
+            // Ctrl+C / SIGTERM lets running uploads reach a checkpoint and flushes the catalog.
+            _ = crate::stop_signal() => {
                 eprintln!("Stopping: letting uploads reach a checkpoint…");
                 let _ = tokio::task::spawn_blocking(move || stopper.shutdown()).await;
                 Ok(())

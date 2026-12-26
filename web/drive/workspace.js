@@ -96,8 +96,9 @@ const visible = () =>
         };
         document.addEventListener("visibilitychange", check);
       });
-let stream = null;
-addEventListener("pagehide", () => stream?.abort());
+let stream = null, leaving = false;
+addEventListener("pagehide", () => { leaving = true; stream?.abort(); });
+addEventListener("pageshow", () => { leaving = false; });
 async function events() {
   if (nativeDrive) {
     while (owner) {
@@ -135,7 +136,7 @@ async function events() {
         carry = text.slice(-4);
       }
     } catch (e) {
-      if (controller.signal.aborted && !owner) return;
+      if (controller.signal.aborted && (!owner || leaving)) return;
       report(Error("Dashboard disconnected · Reconnecting…"));
       $("road").classList.add("offline");
       await sleep(backoff);
@@ -633,12 +634,17 @@ function kitAge(d) {
   return '<small class="' + (!k.at || n ? "warn" : "") + '" title="' + esc(k.file || "") + '">' + esc(text) + "</small>";
 }
 // Waits for the test restore just started on `device` and says how it went.
+let proofSeq = 0;
 async function awaitProof(device, since) {
+  const seq = ++proofSeq;
   // Every 2 s for two minutes, then every 10 s for up to half an hour: a
   // large file over a slow link still gets its answer.
   for (let i = 0; i < 230; i++) {
     await new Promise((r) => setTimeout(r, i < 60 ? 2000 : 10000));
-    await refresh().catch(() => {});
+    await visible();
+    if (seq !== proofSeq || !owner) return;
+    await refreshSoon();
+    if (seq !== proofSeq || !owner) return;
     const x = devices.find((x) => x.device === device),
       p = x?.proven ?? x?.info?.proven;
     if (p?.at >= since && p.test !== false)
@@ -795,6 +801,7 @@ function clearThumbnails() {
   for (const el of thumbObserved) thumbObserver?.unobserve(el);
   thumbObserved.clear();
   thumbWanted.length = 0;
+  cache.clear();
 }
 function thumbnails() {
   // Forget tiles removed by the last render.
@@ -1152,7 +1159,8 @@ $("main").addEventListener(
       );
     if (op === "snapshot") restoreDialog(device, id, true);
     if (op === "allow") {
-      const h = d.info.held[+el.dataset.hold];
+      const h = d?.info?.held?.[+el.dataset.hold];
+      if (!h) return notify("That upload hold is no longer active.");
       return modal(
         "Upload anyway",
         "<p>" +

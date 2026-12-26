@@ -19,7 +19,12 @@
 <small>Off: only this computer can open the share, which is handy for a first try.</small>
 <small id="firewall" hidden>Windows may ask whether Jalantol can use the network. Choose <strong>Allow</strong> for private networks, or your other devices cannot connect.</small>
 <label class="check"><input type="checkbox" id="write">Allow uploads and replacements</label>
-<small id="writeHint">Anyone with the key can add files, and replace files through sync, anywhere in this folder. To only receive files, share a dedicated inbox.</small>
+<small id="writeHint">Anyone with the key can add files, and replace files through sync, anywhere in this folder. To only receive files, use Drop-only inbox below.</small>
+<label class="check"><input type="checkbox" id="dropOnly">Drop-only inbox (receive uploads only; hide existing files)</label>
+<div class="inline-field" style="display:flex;align-items:center;gap:8px;margin-top:8px">
+<label for="autoStop" style="margin:0">Auto-stop share</label>
+<select id="autoStop"><option value="" selected>Manual (until stopped)</option><option value="30m">After 30 minutes</option><option value="2h">After 2 hours</option><option value="6h">After 6 hours</option><option value="once">After 1 completed download</option></select>
+</div>
 <label class="check"><input type="checkbox" id="keep">Keep the same access key next time</label>
 <small>For devices that sync on a schedule: they keep working after this share restarts. The key is kept in this computer's credential store. Turn it off to retire the key; the next one is new.</small>
 <label class="check"><input type="checkbox" id="resume">Share this folder again when Jalantol starts</label>
@@ -47,5 +52,5 @@
 <button class="primary" id="unlock">Unlock</button>
 <button class="primary danger" id="lockedStop" hidden>Stop sharing</button>
 </div>
-<p id="message" role="alert"></p></section></main>
+<p id="message" role="status" aria-live="polite"></p></section></main>
 <script src="qr.js"></script><script src="share.js"></script></body></html>

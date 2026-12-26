@@ -177,13 +177,15 @@ async function compareCopies(f){
   modal("Compare matching files",'<small>Same SHA-256 · '+esc(f.hash)+'</small><div class="st-compare">'+items.map((x,i)=>
     '<article><div id="sample'+i+'"></div><strong>'+esc(x.path)+'</strong><small>'+esc(x.device+" / "+x.dest)+' · '+bytes(x.size)+'</small><small>'+date(x.finished)+' · '+(x.remote===f.remote?"Same Drive object":"Separate Drive object")+'</small></article>').join("")+'</div><small>Up to 20 copies. Thumbnails require matching local images up to 512 KiB.</small>',"Done",async()=>{});
   for(const [i,x] of items.entries()){
+    if(!$("dialog").open)break;
     if(!/\.(png|jpe?g|webp)$/i.test(x.path) || x.size>524288)continue;
     const target=$("sample"+i);
-    if(!target)break;
+    if(!target || !target.isConnected)break;
     try{
       const {src}=await api("thumb",{device:x.device,id:x.id});
+      if(!$("dialog").open || !target.isConnected)break;
       const img=new Image();img.alt=x.path;img.src=src;target.replaceChildren(img);
-    }catch{target.textContent="Preview unavailable";}
+    }catch{if(target.isConnected)target.textContent="Preview unavailable";}
   }
 }
 $("rows").addEventListener("click",run(async e=>{
@@ -251,5 +253,5 @@ for(const name of ["pointerdown","keydown","wheel","touchstart"]){
   },{passive:true,capture:true});
 }
 setInterval(()=>{
-  if(overview && owner && Date.now()-lastInput>=prefs().idle_minutes*60000)$("reset").click();
+  if(!locking && overview && owner && Date.now()-lastInput>=prefs().idle_minutes*60000)$("reset").click();
 },3000);

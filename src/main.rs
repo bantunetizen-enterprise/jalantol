@@ -48,6 +48,9 @@ enum Action {
         /// Print as JSON (for scripts and the desktop app).
         #[arg(long)]
         json: bool,
+        /// Probe port 7433 on online peers to highlight active Jalantol shares.
+        #[arg(long)]
+        scan: bool,
     },
     /// Run a quick health check: Tailscale, port 7433, stored keys, services and schedules.
     Doctor,
@@ -233,6 +236,9 @@ enum TrashAction {
         /// Only days at least this old.
         #[arg(long, value_name = "DAYS")]
         older_than: Option<i64>,
+        /// Skip the interactive confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -362,9 +368,21 @@ fn server_key(file: Option<&std::path::Path>) -> Result<(String, Option<String>)
     Ok((key, fixed))
 }
 
+/// Strips accidental `"Access key:"` labels, quotes, and surrounding whitespace
+/// from a pasted share key.
+fn sanitize_key(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("Access key:")
+        .or_else(|| s.strip_prefix("access key:"))
+        .unwrap_or(s)
+        .trim();
+    s.trim_matches(|c| c == '"' || c == '\'').trim().to_owned()
+}
+
 fn prompt_key() -> Result<String> {
     eprint!("Access key (input hidden): ");
-    Ok(prompt::hidden()?.trim().to_owned())
+    Ok(sanitize_key(&prompt::hidden()?))
 }
 
 /// A client's key for `host`: JALANTOL_TOKEN, then the stored key, then a prompt.
@@ -390,7 +408,7 @@ fn key(host: &std::net::SocketAddrV4) -> Result<String> {
 }
 
 /// Waits for Ctrl+C, or on Unix for SIGTERM (`systemctl stop`, shutdown).
-async fn stop_signal() {
+pub(crate) async fn stop_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -453,7 +471,7 @@ fn run(action: Action) -> Result<()> {
     match action {
         #[cfg(feature = "drive")]
         Action::Drive(action) => drive::run(*action),
-        Action::Devices { json } => devices::show(json),
+        Action::Devices { json, scan } => devices::show(json, scan),
         Action::Doctor => doctor(),
         Action::Key(action) => key_command(action),
         Action::Schedules => list_schedules(),
@@ -471,7 +489,11 @@ fn run(action: Action) -> Result<()> {
                     trash::restore(&folder, path.as_deref().unwrap_or_default())
                 }
             }
-            TrashAction::Empty { folder, older_than } => trash::empty(&folder, older_than),
+            TrashAction::Empty {
+                folder,
+                older_than,
+                yes,
+            } => trash::empty(&folder, older_than, yes),
         },
         Action::Service(action) => match action {
             ServiceAction::Install {
@@ -720,6 +742,7 @@ fn run(action: Action) -> Result<()> {
             let two_way = two_way.then_some(&options);
             let mut failures = 0u32;
             loop {
+                runlog::keep_log_small();
                 if runlog::stamped() {
                     eprintln!("[{}] Sync started", runlog::now());
                 }
@@ -795,6 +818,19 @@ fn keep_paths(folder: &std::path::Path, paths: Vec<String>) -> Result<Vec<String
         .collect()
 }
 
+/// Human-friendly sync schedule interval (e.g. "1 day", "6 hours", "15 min").
+fn friendly_interval(seconds: u64) -> String {
+    if seconds.is_multiple_of(86_400) && seconds >= 86_400 {
+        let d = seconds / 86_400;
+        format!("{d} {}", if d == 1 { "day" } else { "days" })
+    } else if seconds.is_multiple_of(3600) && seconds >= 3600 {
+        let h = seconds / 3600;
+        format!("{h} {}", if h == 1 { "hour" } else { "hours" })
+    } else {
+        format!("{} min", seconds / 60)
+    }
+}
+
 /// `jalantol schedules`: every scheduled sync, with its next and last run.
 fn list_schedules() -> Result<()> {
     let all = schedule::list();
@@ -810,10 +846,10 @@ fn list_schedules() -> Result<()> {
         }
         println!("{}", schedule::shown_name(&job.name));
         println!(
-            "  {} -> {}, every {} min",
+            "  {} -> {}, every {}",
             job.host,
             job.folder.display(),
-            job.every / 60
+            friendly_interval(job.every)
         );
         match schedule::describe(&job.name) {
             Ok(state) => {
@@ -961,9 +997,9 @@ fn schedule_sync(
         println!("Replaced the older task for this sync: {legacy}");
     }
     println!(
-        "Scheduled {}: every {} min, {first}.",
+        "Scheduled {}: every {}, {first}.",
         schedule::shown_name(&name),
-        every.as_secs() / 60,
+        friendly_interval(every.as_secs()),
     );
     println!("{}", schedule::how_it_runs());
     if !cfg!(windows) && service::fragile_exe(&exe) {
@@ -1002,11 +1038,32 @@ fn doctor() -> Result<()> {
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok());
     match ts_ip {
-        Some(ip) => println!("  Tailscale: connected ({ip})  [ok]"),
+        Some(ip) => {
+            let peers = devices::online_count()
+                .map(|n| format!(" · {n} online peer{}", if n == 1 { "" } else { "s" }))
+                .unwrap_or_default();
+            println!("  Tailscale: connected ({ip}{peers})  [ok]");
+        }
         None => println!(
             "  Tailscale: not connected or CLI not installed  [hint: install & sign in at tailscale.com to share across devices]"
         ),
     }
+    let on_path = std::env::var_os("PATH").is_some_and(|p| {
+        let bin = if cfg!(windows) {
+            "jalantol.exe"
+        } else {
+            "jalantol"
+        };
+        std::env::split_paths(&p).any(|d| d.join(bin).is_file())
+    });
+    println!(
+        "  PATH:      {}",
+        if on_path {
+            "jalantol is on PATH  [ok]"
+        } else {
+            "not on PATH  [hint: run with ./jalantol or install into a PATH folder]"
+        }
+    );
     let port_busy = |ip: Ipv4Addr| std::net::TcpListener::bind((ip, 7433)).is_err();
     if let Some(ip) = ts_ip {
         if port_busy(ip) {
@@ -1043,9 +1100,30 @@ fn doctor() -> Result<()> {
             services.len(),
             summary.join(", ")
         );
+        let mut ports = std::collections::HashSet::new();
+        for s in &services {
+            if !ports.insert(s.port) {
+                println!(
+                    "  [WARN] Multiple share services are configured on port {} — give each a distinct --port.",
+                    s.port
+                );
+                break;
+            }
+        }
     }
     let tasks = schedule::list();
     println!("  Scheduled syncs: {}", tasks.len());
+    for job in &tasks {
+        if let Some(last) = runlog::last_outcome(&job.log)
+            && !last.starts_with("ok")
+        {
+            println!(
+                "    [WARN] {} ({}): Last sync: {last}",
+                schedule::shown_name(&job.name),
+                job.host
+            );
+        }
+    }
     if cfg!(target_os = "linux") {
         println!(
             "  Firewall hint (Linux): if peers time out, run `sudo ufw allow in on tailscale0 to any port 7433 proto tcp`"
@@ -1153,5 +1231,15 @@ mod tests {
         assert_eq!(super::backoff(3600, 1), 30);
         assert_eq!(super::backoff(3600, 4), 240);
         assert_eq!(super::backoff(3600, 40), 3600);
+    }
+
+    #[test]
+    fn sanitize_key_and_friendly_interval_work() {
+        assert_eq!(super::sanitize_key("  Access key: abc123\r\n"), "abc123");
+        assert_eq!(super::sanitize_key("\"abc123\""), "abc123");
+        assert_eq!(super::friendly_interval(900), "15 min");
+        assert_eq!(super::friendly_interval(3600), "1 hour");
+        assert_eq!(super::friendly_interval(21600), "6 hours");
+        assert_eq!(super::friendly_interval(86400), "1 day");
     }
 }

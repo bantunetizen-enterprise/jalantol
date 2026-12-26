@@ -39,19 +39,31 @@ function ready() {
   if (el("checkTrash")) el("checkTrash").disabled = busy || !el("folder").value;
   el("saveKey").disabled = busy || !el("host").value.trim() || !el("key").value;
 }
+function sanitizeKey(raw) {
+  return raw.trim().replace(/^access key:\s*/i, "").trim().replace(/^["']|["']$/g, "").trim();
+}
+function clearStaleResult() {
+  hasResult = false;
+  el("result").hidden = true;
+  el("conflicts").replaceChildren();
+  if (el("bulkConflicts")) { el("bulkConflicts").replaceChildren(); el("bulkConflicts").hidden = true; }
+  if (el("syncChips")) { el("syncChips").replaceChildren(); el("syncChips").hidden = true; }
+}
 function renderChips(outText, conflictsCount, dry = false) {
   const box = el("syncChips");
   if (!box) return;
   const lines = (outText || "").split(/\r?\n/);
-  let gets = 0, sends = 0, dels = 0;
+  let gets = 0, sends = 0, dels = 0, updates = 0;
   for (const l of lines) {
     if (/^\s*(GET|COPY|DELTA)\s+/.test(l)) gets++;
     else if (/^\s*SEND\s+/.test(l)) sends++;
+    else if (/^\s*(ADD|UPDATE)\s+/.test(l)) updates++;
     else if (/^\s*(DELETE|TRASH)\s+/.test(l)) dels++;
   }
   const chips = [];
   if (gets) chips.push({ text: dry ? `+${gets} to receive` : `+${gets} received` });
   if (sends) chips.push({ text: dry ? `↑${sends} to send` : `↑${sends} sent` });
+  if (updates) chips.push({ text: dry ? `↻${updates} to sync` : `↻${updates} synced` });
   if (dels) chips.push({ text: dry ? `−${dels} to trash` : `−${dels} trashed`, warn: true });
   if (conflictsCount) chips.push({ text: `${conflictsCount} ${conflictsCount === 1 ? "conflict" : "conflicts"}`, warn: true });
   box.replaceChildren(...chips.map(c => {
@@ -134,16 +146,23 @@ function report(result, dry) {
   el("status").textContent = dry ? "Preview" : result.ok ? "In sync" : stoppedByLimit ? "Stopped by safety limit" : conflicts ? "Needs a choice" : "Sync failed";
 }
 // While a sync runs, its latest output line, and Stop; after, its result.
+let watchBusy = false;
 function watch() {
   if (watching) return;
   el("working").hidden = false;
   watching = setInterval(async () => {
-    const state = await invoke("sync_status").catch(() => null);
-    if (!state) return;
-    el("progress").textContent = state.progress || "Syncing…";
-    if (!state.running) {
-      unwatch();
-      if (state.last) report(state.last, !!state.last.dry);
+    if (watchBusy) return;
+    watchBusy = true;
+    try {
+      const state = await invoke("sync_status").catch(() => null);
+      if (!state || !watching) return;
+      el("progress").textContent = state.progress || "Syncing…";
+      if (!state.running) {
+        unwatch();
+        if (state.last && !busy) report(state.last, !!state.last.dry);
+      }
+    } finally {
+      watchBusy = false;
     }
   }, 1000);
 }
@@ -221,20 +240,41 @@ el("choose").onclick = () => task("", async () => {
   const path = await invoke("pick", { client: false, purpose: "sync" });
   if (path) {
     el("folder").value = path;
+    clearStaleResult();
     if (el("trashList")) el("trashList").replaceChildren();
     if (el("trashActions")) el("trashActions").replaceChildren();
     await scheduleState();
   }
 });
+if (el("toggleSyncKey")) {
+  el("toggleSyncKey").onclick = () => {
+    const show = el("key").type === "password";
+    el("key").type = show ? "text" : "password";
+    el("toggleSyncKey").textContent = show ? "Hide" : "Show";
+    el("toggleSyncKey").setAttribute("aria-pressed", String(show));
+  };
+}
+function hideSyncKey() {
+  el("key").type = "password";
+  if (el("toggleSyncKey")) {
+    el("toggleSyncKey").textContent = "Show";
+    el("toggleSyncKey").setAttribute("aria-pressed", "false");
+  }
+}
+addEventListener("blur", hideSyncKey);
+document.addEventListener("visibilitychange", () => { if (document.hidden) hideSyncKey(); });
 el("saveKey").onclick = () => task("Checking the key with the share…", async () => {
   keySeq++;
   const host = normalizeHost(el("host").value);
   if (host !== el("host").value) el("host").value = host;
-  const said = await invoke("save_sync_key", { host, key: el("key").value });
+  const key = sanitizeKey(el("key").value);
+  const said = await invoke("save_sync_key", { host, key });
   el("key").value = "";
+  hideSyncKey();
   el("keyState").textContent = said;
 });
 el("host").addEventListener("change", () => {
+  clearStaleResult();
   keyState().catch(() => {});
   scheduleState().catch(() => {});
 });
@@ -383,7 +423,7 @@ function loadTailscaleDevices() {
       const dup = (counts.get(d.name.toLowerCase()) || 0) > 1;
       // Use the IP directly when two Tailscale peers share the same short name.
       opt.value = dup ? d.ip : d.name;
-      opt.label = `${d.name} (${d.ip})${d.online ? "" : " · offline"}`;
+      opt.label = `${d.name} (${d.ip})${d.sharing ? " · Jalantol share active" : d.online ? "" : " · offline"}`;
       return opt;
     }));
   }).catch(() => {}).finally(() => { loadingDevices = false; });
@@ -398,10 +438,13 @@ if (el("host")) {
   });
 }
 window.__TAURI__?.webview?.getCurrentWebview?.()?.onDragDropEvent?.(async ({ payload }) => {
-  if (payload?.type !== "drop" || !payload.paths?.length || el("setup").hidden || !el("locked").hidden || busy) return;
+  const canDrop = !el("setup").hidden && el("locked").hidden && !busy;
+  el("folder").style.outline = canDrop && (payload?.type === "over" || payload?.type === "enter") ? "2px dashed var(--accent)" : "";
+  if (payload?.type !== "drop" || !payload.paths?.length || !canDrop) return;
   try {
     const folder = await invoke("check_folder", { path: payload.paths[0] });
     el("folder").value = folder;
+    clearStaleResult();
     if (el("trashList")) el("trashList").replaceChildren();
     if (el("trashActions")) el("trashActions").replaceChildren();
     ready();

@@ -75,9 +75,6 @@ pub(super) struct Page {
     /// A subfolder search stopped early.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     truncated: bool,
-    /// Drop-only inbox: uploads allowed, browsing/downloads disabled.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    drop_only: bool,
 }
 
 impl Page {
@@ -86,7 +83,6 @@ impl Page {
             listing,
             total: None,
             truncated: false,
-            drop_only: false,
         }
     }
     pub(super) fn drop_only_inbox(folder: String) -> Self {
@@ -94,11 +90,11 @@ impl Page {
             listing: files::Listing {
                 folder,
                 write: true,
+                drop_only: true,
                 ..files::Listing::default()
             },
             total: Some(0),
             truncated: false,
-            drop_only: true,
         }
     }
 }
@@ -152,9 +148,19 @@ pub(super) fn page(s: &Share, q: &Params) -> Result<Page, Failure> {
                 break;
             }
             if entry.dir {
-                match list(&entry.path) {
-                    Ok(inner) => queue.extend(inner.entries),
-                    Err(_) => listing.unreadable.push(entry.path.clone()),
+                if queue.len() >= SEARCH_VISITS {
+                    truncated = true;
+                } else {
+                    match list(&entry.path) {
+                        Ok(inner) => {
+                            let room = SEARCH_VISITS.saturating_sub(queue.len());
+                            if inner.entries.len() > room {
+                                truncated = true;
+                            }
+                            queue.extend(inner.entries.into_iter().take(room));
+                        }
+                        Err(_) => listing.unreadable.push(entry.path.clone()),
+                    }
                 }
             }
             if matching(&entry) {
@@ -187,7 +193,6 @@ pub(super) fn page(s: &Share, q: &Params) -> Result<Page, Failure> {
         listing,
         total: Some(total),
         truncated,
-        drop_only: false,
     })
 }
 
@@ -195,13 +200,22 @@ pub(super) fn page(s: &Share, q: &Params) -> Result<Page, Failure> {
 struct Channel {
     tx: tokio::sync::mpsc::Sender<io::Result<Bytes>>,
     share: Shared,
+    handle: tokio::runtime::Handle,
+    idle: std::time::Duration,
 }
 
 impl Write for Channel {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.tx
-            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let ok = self
+            .handle
+            .block_on(tokio::time::timeout(
+                self.idle,
+                self.tx.send(Ok(Bytes::copy_from_slice(buf))),
+            ))
+            .is_ok_and(|r| r.is_ok());
+        if !ok {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
         self.share
             .bytes_sent
             .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -218,6 +232,42 @@ pub(super) struct Archive {
     key: String,
     /// JSON array of paths below the share.
     paths: String,
+}
+
+/// Longest common directory prefix (including trailing `/`) shared by all `paths`,
+/// or `""` when paths span multiple top-level folders (e.g. deep-search selections).
+fn common_dir_prefix(paths: &[String]) -> String {
+    let mut dirs = paths
+        .iter()
+        .map(|p| p.rsplit_once('/').map_or("", |(d, _)| d));
+    let Some(first) = dirs.next() else {
+        return String::new();
+    };
+    let mut prefix: Vec<&str> = if first.is_empty() {
+        Vec::new()
+    } else {
+        first.split('/').collect()
+    };
+    for dir in dirs {
+        if dir.is_empty() {
+            prefix.clear();
+            break;
+        }
+        let mut kept = 0;
+        for (a, b) in prefix.iter().zip(dir.split('/')) {
+            if a == &b {
+                kept += 1;
+            } else {
+                break;
+            }
+        }
+        prefix.truncate(kept);
+    }
+    if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", prefix.join("/"))
+    }
 }
 
 /// Stream the chosen files and folders as one uncompressed ZIP.
@@ -238,7 +288,7 @@ pub(super) async fn archive(
     }
     let permit = s.archives.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let checked = s.clone();
-    let (items, name) = blocking(move || {
+    let items_info = blocking(move || {
         let source = files::Source::Confined(&checked.dir);
         let mut items = vec![];
         for path in &paths {
@@ -249,21 +299,21 @@ pub(super) async fn archive(
             }
             items.push((path.clone(), meta.is_dir()));
         }
-        // Names inside the archive are relative to the folder being browsed.
-        let base = paths[0].rsplit_once('/').map_or("", |(dir, _)| dir);
+        // Names inside the archive are relative to the deepest folder shared by all items.
+        let common = common_dir_prefix(&paths);
+        let base = common.trim_end_matches('/');
         let name = match (paths.len(), base) {
             (1, _) => leaf(&paths[0]).to_owned(),
             (_, "") => source.folder_name(&checked.root),
             (_, dir) => leaf(dir).to_owned(),
         };
-        Ok((items, name))
+        Ok((items, name, common.len()))
     })
     .await?;
-    let strip = items[0]
-        .0
-        .rsplit_once('/')
-        .map_or(0, |(dir, _)| dir.len() + 1);
+    let (items, name, strip) = items_info;
     let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let handle = tokio::runtime::Handle::current();
+    let idle = s.idle;
     spawn_blocking(move || {
         let _permit = permit;
         let out = io::BufWriter::with_capacity(
@@ -271,6 +321,8 @@ pub(super) async fn archive(
             Channel {
                 tx: tx.clone(),
                 share: s.clone(),
+                handle,
+                idle,
             },
         );
         match write_zip(&s, items, strip, out) {
@@ -357,12 +409,32 @@ fn write_zip(
 
 #[cfg(test)]
 mod tests {
-    use super::natural;
+    use super::{common_dir_prefix, natural};
 
     #[test]
     fn names_sort_like_people_read_them() {
         let mut names = ["b", "A10", "a2", "a02x", "a1"];
         names.sort_by(|a, b| natural(a, b));
         assert_eq!(names, ["a1", "a2", "a02x", "A10", "b"]);
+    }
+
+    #[test]
+    fn common_dir_prefix_handles_multi_folder_selections() {
+        assert_eq!(
+            common_dir_prefix(&["a/b/one.txt".into(), "a/b/two.txt".into()]),
+            "a/b/"
+        );
+        assert_eq!(
+            common_dir_prefix(&["a/b/deep/one.txt".into(), "a/c/two.txt".into()]),
+            "a/"
+        );
+        assert_eq!(
+            common_dir_prefix(&["a/b/one.txt".into(), "root.txt".into()]),
+            ""
+        );
+        assert_eq!(
+            common_dir_prefix(&["alpha/one.txt".into(), "beta/two.txt".into()]),
+            ""
+        );
     }
 }

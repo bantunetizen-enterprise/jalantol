@@ -50,6 +50,9 @@ function hideKey() {
   }
 }
 
+function sanitizeKey(raw) {
+  return raw.trim().replace(/^access key:\s*/i, '').trim().replace(/^["']|["']$/g, '').trim();
+}
 // The key lives in this tab only, so a refresh does not ask for it again.
 function forget() {
   key = '';
@@ -58,10 +61,14 @@ function forget() {
   idleTimer = null;
   cancelled = true;
   stopHashing?.();
+  if (hashWorker) { hashWorker.terminate(); hashWorker = null; }
   active?.abort();
   closePreview();
+  if (el('noteModal')?.open) el('noteModal').close();
   picked.clear();
+  sentThisSession.length = 0;
   listing = null;
+  if (el('retry')) { el('retry').hidden = true; el('retry').onclick = null; }
   if (el('rows')) el('rows').replaceChildren();
   if (el('failures')) el('failures').replaceChildren();
   if (el('transfers')) el('transfers').hidden = true;
@@ -85,16 +92,21 @@ function size(n) {
   return n.toFixed(i ? 1 : 0) + ' ' + ['B','KB','MB','GB','TB','PB'][i];
 }
 
+const sentThisSession = [];
 function render(data) {
   listing = data;
   const dropOnly = !!data.drop_only;
   el('drop').hidden = !data.write;
+  if (el('dropInbox')) el('dropInbox').hidden = !dropOnly;
   el('title').textContent = data.folder || 'Shared files';
   el('mode').textContent = dropOnly ? 'Drop-only inbox' : data.write ? 'Read & write' : 'Read only';
   el('upload').hidden = !data.write;
   if (el('uploadFolder')) el('uploadFolder').hidden = !data.write;
+  if (el('sendNote')) el('sendNote').hidden = !data.write;
   document.querySelector('.tools').hidden = dropOnly;
   document.querySelector('.deep').hidden = dropOnly;
+  if (el('panelHead')) el('panelHead').hidden = dropOnly;
+  if (el('panelFoot')) el('panelFoot').hidden = dropOnly;
   const nav = el('crumbs');
   nav.replaceChildren();
   const parts = current ? current.split('/') : [];
@@ -111,46 +123,97 @@ function render(data) {
 const PREVIEW_IMG = /\.(png|jpe?g|webp|gif|svg)$/i;
 const PREVIEW_TXT = /\.(txt|md|json|csv|log|ya?ml|toml|ini|conf|sh|ps1|py|rs|js|ts|css|html?)$/i;
 const PREVIEW_PDF = /\.pdf$/i;
+const PREVIEW_AUD = /\.(mp3|wav|m4a|ogg|flac|aac)$/i;
+const PREVIEW_VID = /\.(mp4|webm|mov)$/i;
 function previewKind(file) {
   if (file.dir) return null;
-  if (PREVIEW_IMG.test(file.path) && file.size <= 10 * 1024 * 1024) return 'image';
-  if (PREVIEW_PDF.test(file.path) && file.size <= 10 * 1024 * 1024) return 'pdf';
+  if (PREVIEW_IMG.test(file.path) && file.size <= 15 * 1024 * 1024) return 'image';
+  if (PREVIEW_PDF.test(file.path) && file.size <= 15 * 1024 * 1024) return 'pdf';
   if (PREVIEW_TXT.test(file.path) && file.size <= 1024 * 1024) return 'text';
+  if (PREVIEW_AUD.test(file.path) && file.size <= 30 * 1024 * 1024) return 'audio';
+  if (PREVIEW_VID.test(file.path) && file.size <= 60 * 1024 * 1024) return 'video';
   return null;
 }
 
-let previewUrl = null;
-function closePreview() {
+let previewUrl = null, previewSeq = 0, previewAbort = null, previewCurrentPath = null;
+function clearPreviewMedia() {
+  previewAbort?.abort();
+  previewAbort = null;
   if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+  if (el('previewBody')) el('previewBody').replaceChildren();
+  if (el('previewCopy')) el('previewCopy').hidden = true;
+}
+function closePreview() {
+  previewSeq++;
+  previewCurrentPath = null;
+  clearPreviewMedia();
   const dlg = el('previewModal');
   if (dlg?.open) dlg.close();
-  if (el('previewBody')) el('previewBody').replaceChildren();
 }
 if (el('previewClose')) el('previewClose').onclick = closePreview;
 if (el('previewModal')) el('previewModal').addEventListener('close', () => {
-  if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+  previewSeq++;
+  previewCurrentPath = null;
+  clearPreviewMedia();
 });
+function previewableList() {
+  return (listing?.entries || []).map(f => ({file: f, kind: previewKind(f)})).filter(x => x.kind);
+}
+function stepPreview(delta) {
+  const list = previewableList();
+  const idx = list.findIndex(x => x.file.path === previewCurrentPath);
+  if (idx < 0 || list.length < 2) return;
+  const next = list[(idx + delta + list.length) % list.length];
+  openPreview(next.file, next.kind);
+}
+if (el('previewPrev')) el('previewPrev').onclick = () => stepPreview(-1);
+if (el('previewNext')) el('previewNext').onclick = () => stepPreview(1);
 
 async function openPreview(file, kind) {
   const dlg = el('previewModal');
   if (!dlg) return download(file.path);
-  closePreview();
+  const seq = ++previewSeq;
+  clearPreviewMedia();
+  previewCurrentPath = file.path;
+  const list = previewableList();
+  const multi = list.length > 1;
+  if (el('previewPrev')) el('previewPrev').hidden = !multi;
+  if (el('previewNext')) el('previewNext').hidden = !multi;
   const fileName = file.path.split('/').pop();
   el('previewTitle').textContent = fileName;
   el('previewDownload').onclick = () => download(file.path);
   el('previewBody').textContent = 'Loading preview…';
-  dlg.showModal();
+  if (!dlg.open) dlg.showModal();
+  const controller = previewAbort = new AbortController();
   try {
-    const res = await api('/file?' + new URLSearchParams({path: file.path}));
+    const res = await fetch('/file?' + new URLSearchParams({path: file.path}), {
+      headers: {Authorization: 'Bearer ' + key},
+      redirect: 'error',
+      signal: controller.signal
+    });
+    if (res.status === 401) { forget(); return; }
+    if (!res.ok) throw new Error(await res.text() || 'Preview failed');
+    if (seq !== previewSeq || !dlg.open) return;
     if (kind === 'text') {
       const text = await res.text();
+      if (seq !== previewSeq || !dlg.open) return;
       const pre = document.createElement('pre');
       pre.textContent = text;
       el('previewBody').replaceChildren(pre);
       previewUrl = URL.createObjectURL(new Blob([text], {type: 'text/plain;charset=utf-8'}));
+      if (el('previewCopy')) {
+        el('previewCopy').hidden = false;
+        el('previewCopy').onclick = async () => {
+          try { await navigator.clipboard.writeText(text); flashStatus('Text copied to clipboard.'); }
+          catch { flashStatus('Could not access clipboard.'); }
+        };
+      }
     } else {
       const raw = await res.blob();
+      if (seq !== previewSeq || !dlg.open) return;
       const mime = kind === 'pdf' ? 'application/pdf'
+        : kind === 'audio' ? (raw.type || 'audio/mpeg')
+        : kind === 'video' ? (raw.type || 'video/mp4')
         : /\.svg$/i.test(file.path) ? 'image/svg+xml'
         : /\.png$/i.test(file.path) ? 'image/png'
         : /\.webp$/i.test(file.path) ? 'image/webp'
@@ -161,6 +224,16 @@ async function openPreview(file, kind) {
         frame.src = previewUrl;
         frame.title = file.path;
         el('previewBody').replaceChildren(frame);
+      } else if (kind === 'audio') {
+        const audio = document.createElement('audio');
+        audio.src = previewUrl;
+        audio.controls = true;
+        el('previewBody').replaceChildren(audio);
+      } else if (kind === 'video') {
+        const video = document.createElement('video');
+        video.src = previewUrl;
+        video.controls = true;
+        el('previewBody').replaceChildren(video);
       } else {
         const img = document.createElement('img');
         img.src = previewUrl;
@@ -168,8 +241,6 @@ async function openPreview(file, kind) {
         el('previewBody').replaceChildren(img);
       }
     }
-    // Save directly from the already-fetched Blob instead of re-downloading
-    // from the host (also works when the share used --once).
     el('previewDownload').onclick = () => {
       if (!previewUrl) return download(file.path);
       const a = document.createElement('a');
@@ -180,6 +251,7 @@ async function openPreview(file, kind) {
       a.remove();
     };
   } catch (e) {
+    if (e?.name === 'AbortError' || seq !== previewSeq) return;
     el('previewBody').textContent = 'Preview unavailable: ' + e.message;
   }
 }
@@ -252,12 +324,29 @@ function draw() {
     rows.append(item);
   }
   if (!n) {
-    const empty = document.createElement('p');
-    empty.className = 'empty';
-    empty.textContent = listing.drop_only
-      ? 'Drop-only inbox — upload or drop files above. Existing files stay private.'
-      : term ? (el('deep').checked ? 'No matches here or in subfolders.' : 'No matches in this folder.') : 'No files to show in this folder.';
-    rows.append(empty);
+    if (listing.drop_only && sentThisSession.length) {
+      const hdr = document.createElement('div');
+      hdr.className = 'sent-item';
+      hdr.innerHTML = '<strong>Sent this session (' + sentThisSession.length + ')</strong><span>Existing inbox files stay private</span>';
+      rows.append(hdr);
+      for (const s of sentThisSession) {
+        const row = document.createElement('div');
+        row.className = 'sent-item';
+        const left = document.createElement('span');
+        left.textContent = '✓ ' + s.path;
+        const right = document.createElement('span');
+        right.textContent = size(s.size);
+        row.append(left, right);
+        rows.append(row);
+      }
+    } else {
+      const empty = document.createElement('p');
+      empty.className = 'empty';
+      empty.textContent = listing.drop_only
+        ? 'Drop-only inbox — upload files, folders, or a text note above. Existing files stay private.'
+        : term ? (el('deep').checked ? 'No matches here or in subfolders.' : 'No matches in this folder.') : 'No files to show in this folder.';
+      rows.append(empty);
+    }
   }
   el('rows').replaceChildren(rows);
   el('all').hidden = !listing.entries.length;
@@ -365,7 +454,7 @@ if (el('toggleKey')) {
 }
 el('connect').onsubmit = async event => {
   event.preventDefault();
-  key = el('key').value.trim();
+  key = sanitizeKey(el('key').value);
   el('error').textContent = '';
   await load(folderFromAddress());
 };
@@ -383,6 +472,28 @@ if (el('uploadFolder') && el('folderPicker')) {
     const selected = Array.from(event.target.files);
     event.target.value = '';
     upload(selected, current);
+  };
+}
+if (el('sendNote') && el('noteModal')) {
+  el('sendNote').onclick = () => {
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    el('noteName').value = `note-${stamp}.txt`;
+    el('noteText').value = '';
+    el('noteModal').showModal();
+    el('noteText').focus();
+  };
+  el('noteClose').onclick = () => el('noteModal').close();
+  el('noteForm').onsubmit = async e => {
+    e.preventDefault();
+    let name = el('noteName').value.trim().replace(/[\\/]/g, '-');
+    if (!name) return;
+    if (!/\.[a-z0-9]{1,8}$/i.test(name)) name += '.txt';
+    const text = el('noteText').value;
+    el('noteModal').close();
+    const f = new File([text], name, {type: 'text/plain;charset=utf-8'});
+    await upload([f], current);
   };
 }
 
@@ -451,15 +562,49 @@ function numberedName(rel) {
   return dir + nextStem + ext;
 }
 
+function dropPrefix() {
+  if (!listing?.drop_only || !el('dropPrefix')) return '';
+  return el('dropPrefix').value.trim().replace(/[\\/:*?"<>|]/g, '-').replace(/^\.+|\.+$/g, '').trim();
+}
+async function resolveConflict(c, nextName, row, dir) {
+  const btn = row.querySelector('button');
+  if (btn) btn.disabled = true;
+  const fullPath = dir ? dir + '/' + nextName : nextName;
+  try {
+    const hash = await digest(c.file, () => {});
+    await sendFile(c.file, fullPath, hash, () => {});
+    sentThisSession.unshift({path: fullPath, size: c.file.size});
+    row.remove();
+    flashStatus('Uploaded as ' + nextName);
+    if (current === dir && key) await load(current);
+  } catch (err) {
+    if (err.status === 409) {
+      const again = numberedName(nextName);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Upload as ' + again.split('/').pop();
+        btn.onclick = () => resolveConflict(c, again, row, dir);
+      }
+      flashStatus(nextName + ' also exists — click again to try ' + again.split('/').pop());
+    } else {
+      if (btn) btn.disabled = false;
+      flashStatus(nextName + ' — ' + err.message, 5000);
+    }
+  } finally { active = null; }
+}
 async function upload(files, dir) {
-  if (!files.length || !listing?.write || el('upload').disabled) return;
+  if (!listing?.write || el('upload').disabled) return;
+  if (!files.length) { flashStatus('No files found in the dropped selection.'); return; }
   const failed = [], errors = [], conflicts = [];
   let sent = 0;
+  const prefix = dropPrefix();
+  const targetDir = prefix ? (dir ? dir + '/' + prefix : prefix) : dir;
   // Bytes still to send, for the time estimate of the whole queue.
   let waiting = files.reduce((n, f) => n + f.size, 0);
   cancelled = false;
   el('upload').disabled = true;
   if (el('uploadFolder')) el('uploadFolder').disabled = true;
+  if (el('sendNote')) el('sendNote').disabled = true;
   el('transfers').hidden = el('cancel').hidden = el('progress').hidden = false;
   el('failures').replaceChildren();
   el('retry').hidden = true;
@@ -467,7 +612,7 @@ async function upload(files, dir) {
   for (const file of files) {
     if (cancelled) { failed.push(file); continue; }
     const relName = (file._rel || file.webkitRelativePath || file.name).replace(/\\/g, '/').replace(/^\/+/, '');
-    const path = dir ? dir + '/' + relName : relName;
+    const path = targetDir ? targetDir + '/' + relName : relName;
     const label = (sent + failed.length + conflicts.length + 1) + ' of ' + files.length + ' · ' + path;
     waiting -= file.size;
     el('progressLabel').textContent = label + ' · checking';
@@ -494,6 +639,7 @@ async function upload(files, dir) {
         }
       }
       sent++;
+      sentThisSession.unshift({path, size: file.size});
     }
     catch (error) {
       if (error.status === 409) conflicts.push({file, relName, message: error.message});
@@ -502,7 +648,7 @@ async function upload(files, dir) {
     finally { active = null; el('rate').textContent = ''; }
   }
   el('cancel').hidden = el('progress').hidden = true;
-  el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to /' + dir;
+  el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to /' + targetDir;
   const failBox = el('failures');
   failBox.replaceChildren();
   if (errors.length) {
@@ -519,11 +665,7 @@ async function upload(files, dir) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = 'Upload as ' + nextName.split('/').pop();
-    btn.onclick = () => {
-      const renamed = new File([c.file], nextName.split('/').pop(), {type: c.file.type, lastModified: c.file.lastModified});
-      renamed._rel = nextName;
-      upload([renamed], dir);
-    };
+    btn.onclick = () => resolveConflict(c, nextName, row, targetDir);
     row.append(msg, btn);
     failBox.append(row);
   }
@@ -533,6 +675,7 @@ async function upload(files, dir) {
   }
   el('upload').disabled = false;
   if (el('uploadFolder')) el('uploadFolder').disabled = false;
+  if (el('sendNote')) el('sendNote').disabled = false;
   if (current === dir && key) await load(current);
 }
 el('cancel').onclick = () => { cancelled = true; stopHashing?.(); active?.abort(); };
@@ -575,9 +718,14 @@ document.ondrop = async event => {
     flashStatus('Could not read dropped files: ' + (e?.message || e), 5000);
   }
 };
-// Keyboard shortcuts: / focuses search, Backspace goes up a folder, Esc clears selection.
+// Keyboard shortcuts: / focuses search, Backspace goes up, Left/Right steps preview, Esc closes.
 addEventListener('keydown', event => {
   if (el('browser').hidden) return;
+  if (el('previewModal')?.open) {
+    if (event.key === 'ArrowLeft') { event.preventDefault(); stepPreview(-1); return; }
+    if (event.key === 'ArrowRight') { event.preventDefault(); stepPreview(1); return; }
+    if (event.key === 'Escape') { closePreview(); return; }
+  }
   const tag = document.activeElement?.tagName;
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   if (event.key === '/' && !typing && !listing?.drop_only) {
@@ -589,7 +737,7 @@ addEventListener('keydown', event => {
     parts.pop();
     browse(parts.join('/'));
   } else if (event.key === 'Escape') {
-    if (el('previewModal')?.open) closePreview();
+    if (el('noteModal')?.open) el('noteModal').close();
     else if (picked.size) clearSelection();
   }
 });

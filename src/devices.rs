@@ -95,31 +95,94 @@ fn discover() -> Result<Vec<Device>> {
     Ok(devices)
 }
 
-fn format_devices_json(devices: &[Device]) -> Result<String> {
+/// Probes port 7433 on online peers in parallel (300 ms timeout) to detect
+/// active Jalantol shares on the tailnet.
+fn probe_shares(devices: &[Device]) -> Vec<bool> {
+    let mut results = vec![false; devices.len()];
+    std::thread::scope(|s| {
+        let handles: Vec<_> = devices
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, d)| {
+                if !d.online {
+                    return None;
+                }
+                let ip = d.address()?;
+                Some((
+                    idx,
+                    s.spawn(move || {
+                        std::net::TcpStream::connect_timeout(
+                            &std::net::SocketAddr::V4(SocketAddrV4::new(ip, 7433)),
+                            std::time::Duration::from_millis(300),
+                        )
+                        .is_ok()
+                    }),
+                ))
+            })
+            .collect();
+        for (idx, h) in handles {
+            results[idx] = h.join().unwrap_or(false);
+        }
+    });
+    results
+}
+
+fn format_devices_json(devices: &[Device], sharing: Option<&[bool]>) -> Result<String> {
     let items: Vec<serde_json::Value> = devices
         .iter()
-        .filter_map(|peer| {
+        .enumerate()
+        .filter_map(|(i, peer)| {
             let ip = peer.address()?.to_string();
-            Some(serde_json::json!({
+            let mut obj = serde_json::json!({
                 "name": peer.name(),
                 "ip": ip,
                 "online": peer.online,
-            }))
+            });
+            if let Some(flags) = sharing {
+                obj["sharing"] = serde_json::json!(flags.get(i).copied().unwrap_or(false));
+            }
+            Some(obj)
         })
         .collect();
     Ok(serde_json::to_string(&items)?)
 }
 
-pub fn show(json: bool) -> Result<()> {
+/// Number of currently online Tailscale peers, or `None` if Tailscale CLI is unavailable.
+pub fn online_count() -> Option<usize> {
+    let devices = discover().ok()?;
+    Some(devices.iter().filter(|d| d.online).count())
+}
+
+pub fn show(json: bool, scan: bool) -> Result<()> {
     let devices = discover()?;
+    let sharing = scan.then(|| probe_shares(&devices));
     if json {
-        println!("{}", format_devices_json(&devices)?);
+        println!("{}", format_devices_json(&devices, sharing.as_deref())?);
         return Ok(());
     }
-    println!("Tailscale peers (online status does not check whether Jalantol is running)");
-    for peer in devices {
+    if devices.is_empty() {
         println!(
-            "{:8} {:16} {}",
+            "No other Tailscale peers found yet. Install Tailscale on your other device and sign in with the same account."
+        );
+        return Ok(());
+    }
+    if scan {
+        println!("Tailscale peers (scanned port 7433 for active Jalantol shares)");
+    } else {
+        println!("Tailscale peers (add --scan to check which peers have an active Jalantol share)");
+    }
+    for (i, peer) in devices.iter().enumerate() {
+        let active = sharing
+            .as_deref()
+            .and_then(|s| s.get(i).copied())
+            .unwrap_or(false);
+        let badge = if active {
+            "  [Jalantol share active]"
+        } else {
+            ""
+        };
+        println!(
+            "{:8} {:16} {}{badge}",
             if peer.online { "online" } else { "offline" },
             peer.address().unwrap(),
             peer.name().escape_default()
@@ -199,9 +262,10 @@ mod tests {
             SocketAddrV4::new(Ipv4Addr::new(100, 64, 1, 2), 7433)
         );
         let json: serde_json::Value =
-            serde_json::from_str(&format_devices_json(&[peer()]).unwrap()).unwrap();
+            serde_json::from_str(&format_devices_json(&[peer()], Some(&[true])).unwrap()).unwrap();
         assert_eq!(json[0]["name"], "spark");
         assert_eq!(json[0]["ip"], "100.64.1.2");
+        assert_eq!(json[0]["sharing"], true);
     }
 
     /// PATH wins; without one (launchd), the known places are tried in order.

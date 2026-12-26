@@ -94,11 +94,11 @@ pub fn run(
                         "Resume sharing"
                     });
                 } else if item.id == browser.id() {
-                    if let Err(e) = open::that(&url) {
+                    if let Err(e) = open_clean(&url) {
                         eprintln!("Open {url} manually: {e}")
                     }
                 } else if item.id == directory.id()
-                    && let Err(e) = open::that(&folder)
+                    && let Err(e) = open_clean(folder.to_string_lossy().as_ref())
                 {
                     eprintln!("Could not open folder: {e}")
                 }
@@ -106,4 +106,27 @@ pub fn run(
             _ => {}
         }
     })
+}
+
+/// Opens a URL or folder without letting `JALANTOL_TOKEN` / key env vars leak into
+/// the browser or file manager.
+fn open_clean(target: &str) -> std::io::Result<()> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = crate::child::command("rundll32");
+        c.args(["url.dll,FileProtocolHandler", target]);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = crate::child::command("open");
+        c.arg(target);
+        c
+    } else {
+        let mut c = crate::child::command("xdg-open");
+        c.arg(target);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }

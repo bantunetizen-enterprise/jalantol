@@ -132,7 +132,7 @@ impl Hub {
             {
                 google::valid_id(remote)&&i.parse::<u64>().is_ok()&&!self.db().query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.remote')=? AND state IN ('queued','uploading','review'))",[remote],|r|r.get::<_,bool>(0))?
             } else {
-                (tmp(".plan-") && preview.is_none()) || tmp(".jalantol-")
+                (tmp(".plan-") && preview.is_none()) || tmp(".jalantol-") || tmp(".tmp")
             };
             if orphan {
                 fs::remove_file(e.path())?;
@@ -141,28 +141,59 @@ impl Hub {
         }
         drop(preview);
         drop(_frames);
-        // Also sweep orphaned `.jalantol-*` restore staging files in `self.restore`.
-        if let Ok(entries) = fs::read_dir(&self.restore) {
-            for e in entries.flatten() {
-                let Ok(meta) = e.metadata() else { continue };
-                if !meta.is_file()
-                    || meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .unwrap_or_default()
-                        .as_secs()
-                        < p.stale_hours * 3600
-                {
-                    continue;
-                }
-                let name = e.file_name();
-                if name.to_str().is_some_and(|n| {
+        // Sweep orphaned `.jalantol-*` staging files in `self.restore` and inside
+        // `restore-*` subdirectories (plus empty stale `restore-test-*` canary trees).
+        let stale_secs = p.stale_hours * 3600;
+        let is_stale_tmp = |meta: &fs::Metadata, name: &std::ffi::OsStr| -> bool {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .unwrap_or_default()
+                    .as_secs()
+                    >= stale_secs
+                && name.to_str().is_some_and(|n| {
                     n.strip_prefix(".jalantol-").is_some_and(|tail| {
                         tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
                     })
-                }) && fs::remove_file(e.path()).is_ok()
-                {
+                })
+        };
+        let mut dirs_to_walk = vec![self.restore.clone()];
+        let mut depth_guard = 0usize;
+        while let Some(dir) = dirs_to_walk.pop() {
+            depth_guard += 1;
+            if depth_guard > 4096 {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let Ok(meta) = e.metadata() else { continue };
+                if meta.is_dir() {
+                    let is_root = dir == self.restore;
+                    let name = e.file_name();
+                    let name_str = name.to_str().unwrap_or("");
+                    if !is_root || name_str.starts_with("restore-") {
+                        dirs_to_walk.push(e.path());
+                    }
+                    if is_root
+                        && name_str.starts_with("restore-test-")
+                        && meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .unwrap_or_default()
+                            .as_secs()
+                            >= stale_secs
+                        && fs::read_dir(e.path())
+                            .ok()
+                            .is_some_and(|mut it| it.next().is_none())
+                    {
+                        let _ = fs::remove_dir(e.path());
+                    }
+                } else if is_stale_tmp(&meta, &e.file_name()) && fs::remove_file(e.path()).is_ok() {
                     removed += 1;
                 }
             }
@@ -191,8 +222,10 @@ impl Hub {
         tx.execute_batch("
           DELETE FROM unfinished WHERE snap IN discard_scans;
           DELETE FROM snap_summary WHERE snap IN discard_scans; DELETE FROM snapshots WHERE id IN discard_scans;
-          DELETE FROM jobs WHERE state='cancelled' AND id<(SELECT max(id) FROM jobs) AND json_extract(data,'$.remote')=''
-             AND id NOT IN (SELECT job FROM members) AND id NOT IN(SELECT replacement FROM repairs);
+          DELETE FROM jobs WHERE state='cancelled' AND id<(SELECT max(id) FROM jobs)
+             AND id NOT IN (SELECT job FROM members) AND id NOT IN(SELECT replacement FROM repairs)
+             AND (j_remote='' OR j_remote NOT IN (SELECT remote FROM live_pins));
+          DELETE FROM managed WHERE remote NOT IN (SELECT j_remote FROM jobs WHERE j_remote!='') AND remote NOT IN (SELECT remote FROM retired);
           DELETE FROM pinned WHERE expires IS NOT NULL AND expires<CAST(strftime('%s','now') AS INTEGER);
           DELETE FROM hash_cache WHERE checked<CAST(strftime('%s','now') AS INTEGER)-90*86400;
           DELETE FROM remote_state WHERE remote NOT IN (SELECT j_remote FROM jobs WHERE j_remote!='') AND remote NOT IN (SELECT remote FROM retired);
@@ -568,6 +601,9 @@ impl Hub {
             tx.commit()?;
             queued += 1;
         }
+        if queued > 0 {
+            self.wake_workers();
+        }
         if rows.len() < 32 {
             self.set("repair_cursor", "0")?;
         }
@@ -704,8 +740,20 @@ impl Hub {
                 continue;
             }
             let Some(m) = self.google.meta(&j.remote)? else {
+                // Already deleted externally: retire the zombie row so LIMIT 100 never wedges.
+                self.db()
+                    .execute("DELETE FROM managed WHERE remote=?", [&j.remote])?;
+                self.db()
+                    .execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
                 continue;
             };
+            if m["trashed"] == true {
+                self.db()
+                    .execute("DELETE FROM managed WHERE remote=?", [&j.remote])?;
+                self.db()
+                    .execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
+                continue;
+            }
             if m["appProperties"]["catalog"] != tag || !j.same(&m) {
                 continue;
             }
@@ -887,8 +935,19 @@ pub(super) fn retention_cli(
             for data in &retired_rows {
                 let j: Job = serde_json::from_str(data)?;
                 let Some(m) = google.meta(&j.remote)? else {
+                    if apply {
+                        db.execute("DELETE FROM managed WHERE remote=?", [&j.remote])?;
+                        db.execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
+                    }
                     continue;
                 };
+                if m["trashed"] == true {
+                    if apply {
+                        db.execute("DELETE FROM managed WHERE remote=?", [&j.remote])?;
+                        db.execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
+                    }
+                    continue;
+                }
                 if m["appProperties"]["catalog"] != tag || !j.same(&m) {
                     continue;
                 }

@@ -7,7 +7,7 @@ async function task(text, run) {
   busy=true;
   document.querySelectorAll("button,input").forEach(b=>b.disabled=true);
   el("message").textContent=text;
-  try {await run();el("message").textContent="";}
+  try {await run();if(el("message").textContent===text)el("message").textContent="";}
   catch(e){el("message").textContent=String(e);}
   finally {busy=false;document.querySelectorAll("button,input").forEach(b=>b.disabled=false);ready();}
 }
@@ -62,13 +62,21 @@ function clearCode(){
   clearTimeout(codeTimer);
   codeTimer = null;
   el("code").textContent = "";
+  if(el("copyCode")) el("copyCode").hidden = true;
 }
 async function showCode(){
   el("vault").hidden=false;
   el("code").textContent=await invoke("recovery_code");
+  if(el("copyCode")) el("copyCode").hidden = !el("code").textContent;
   clearTimeout(codeTimer);
   codeTimer = setTimeout(clearCode, 120000);
 }
+if(el("copyCode")) el("copyCode").onclick=async()=>{
+  const text=el("code").textContent;
+  if(!text)return;
+  try{await navigator.clipboard.writeText(text);el("message").textContent="Vault recovery code copied. Store it offline and clear your clipboard after pasting.";}
+  catch{el("message").textContent="Could not access clipboard. Write the code down from the box above.";}
+};
 el("revealCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
 el("showCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
 function hideSecrets(){
@@ -192,14 +200,17 @@ el("runKit").onclick=()=>task("Restoring and verifying every file. Large snapsho
   // Progress and a way out while it runs: everything else stays disabled.
   const stop=el("cancelKit");
   stop.hidden=false;stop.disabled=false;
+  let active = true;
   const timer=setInterval(async()=>{
-    el("kitProgress").textContent=await invoke("restore_progress").catch(()=>"");
+    const p=await invoke("restore_progress").catch(()=>"");
+    if(active) el("kitProgress").textContent=p;
   },1000);
   try{
     const r=await invoke("restore_from_kit",{kit:kitPath,into:el("kitInto").value,snapshot,
       recovery:el("kitRecovery").value,backup:el("kitBackup").value});
     el("kitResult").textContent=r.summary+" · "+r.folder;
   }finally{
+    active = false;
     clearInterval(timer);
     stop.hidden=true;
     el("kitProgress").textContent="";
@@ -213,8 +224,9 @@ el("cancelKit").onclick=async()=>{
 };
 el("sign").onclick=el("change").onclick=()=>task("Select your Desktop OAuth client…",async()=>login(await invoke("pick",{client:true})));
 window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({payload})=>{
-  el("drop").classList.toggle("active",payload.type==="over"||payload.type==="enter");
-  if(!state?.port && payload.type==="drop") task("Checking file…",()=>login(payload.paths[0]));
+  const acceptOAuth = !state?.port && !state?.signedIn;
+  el("drop").classList.toggle("active",acceptOAuth && (payload.type==="over"||payload.type==="enter"));
+  if(acceptOAuth && payload.type==="drop") task("Checking file…",()=>login(payload.paths[0]));
 });
 for(const k of ["source","restore"]) el(k==="source"?"chooseSource":"chooseRestore").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:k});

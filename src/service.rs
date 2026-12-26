@@ -674,6 +674,17 @@ pub fn install(
         crate::check_ip(ip)?;
     }
     check_name(name)?;
+    if let Some(other) = installed()
+        .into_iter()
+        .find(|s| s.name != name && s.port == port)
+    {
+        eprintln!(
+            "Warning: service '{}' is already configured on port {port} ({}). Use --port {} to run both shares at the same time.",
+            other.name,
+            other.folder,
+            port.saturating_add(1)
+        );
+    }
     let folder = folder.canonicalize().context("select an existing folder")?;
     ensure!(folder.is_dir(), "select a folder");
     let exe = std::env::current_exe()?.canonicalize()?;

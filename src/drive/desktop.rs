@@ -25,19 +25,36 @@ fn reap(child: std::io::Result<std::process::Child>) {
     }
 }
 pub fn gpu_busy(limit: u8) -> bool {
-    limit > 0
-        && command("nvidia-smi")
+    if limit == 0 {
+        return false;
+    }
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, u8)>> = std::sync::Mutex::new(None);
+    let max_util = {
+        let guard = CACHE.lock().unwrap();
+        if let Some((at, util)) = *guard
+            && at.elapsed() < std::time::Duration::from_secs(30)
+        {
+            return util >= limit;
+        }
+        drop(guard);
+        let util = command("nvidia-smi")
             .args([
                 "--query-gpu=utilization.gpu",
                 "--format=csv,noheader,nounits",
             ])
             .output()
-            .is_ok_and(|o| {
+            .ok()
+            .and_then(|o| {
                 String::from_utf8_lossy(&o.stdout)
                     .lines()
                     .filter_map(|v| v.trim().parse::<u8>().ok())
-                    .any(|n| n >= limit)
+                    .max()
             })
+            .unwrap_or(0);
+        *CACHE.lock().unwrap() = Some((std::time::Instant::now(), util));
+        util
+    };
+    max_util >= limit
 }
 /// A desktop notification. The text travels in an environment variable, so
 /// folder names never become part of a script. `warn` shows a warning icon.
@@ -65,7 +82,24 @@ fn notify(text: &str, warn: bool) {
         .args(["Jalantol", text])
         .status();
     #[cfg(windows)]
-    let _=command("powershell.exe").env("JT_NOTE", text).env("JT_ICON", if warn {"Warning"} else {"Information"}).args(["-NoProfile","-NonInteractive","-Command",r#"Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::($env:JT_ICON); $n.Visible=$true; $n.ShowBalloonTip(8000,'Jalantol',$env:JT_NOTE,$(if($env:JT_ICON -eq 'Warning'){2}else{1})); Start-Sleep 9; $n.Dispose()"#]).status();
+    {
+        let text = text.to_owned();
+        let icon = if warn { "Warning" } else { "Information" };
+        let _ = std::thread::Builder::new()
+            .name("notify".into())
+            .spawn(move || {
+                let _ = command("powershell.exe")
+                    .env("JT_NOTE", text)
+                    .env("JT_ICON", icon)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        r#"Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::($env:JT_ICON); $n.Visible=$true; $n.ShowBalloonTip(8000,'Jalantol',$env:JT_NOTE,$(if($env:JT_ICON -eq 'Warning'){2}else{1})); Start-Sleep 9; $n.Dispose()"#,
+                    ])
+                    .status();
+            });
+    }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let _ = (text, warn);
 }

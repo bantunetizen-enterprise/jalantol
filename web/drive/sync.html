@@ -15,7 +15,7 @@
 <h2><b>1</b> Choose the share</h2>
 <label for="host">Share address</label><input id="host" list="tailscaleHosts" placeholder="100.64.0.10, or the computer's Tailscale name" autocomplete="off" spellcheck="false"><datalist id="tailscaleHosts"></datalist>
 <small>The other computer shares its folder with <strong>Share a folder</strong> (allow uploads for two-way sync) or <code>jalantol serve</code>. Add <code>:port</code> if it is not 7433.</small>
-<label for="key">Access key</label><div class="path"><input id="key" type="password" autocomplete="off" placeholder="Only once: it is kept in this computer's credential store"><button id="saveKey">Save key</button></div>
+<label for="key">Access key</label><div class="path"><input id="key" type="password" autocomplete="off" placeholder="Only once: it is kept in this computer's credential store"><button id="toggleSyncKey" type="button" aria-pressed="false">Show</button><button id="saveKey">Save key</button></div>
 <small id="keyState" aria-live="polite"></small>
 <h2><b>2</b> Choose a folder here</h2>
 <label for="folder">Folder on this computer</label><div class="path"><input id="folder" readonly placeholder="Choose the folder to sync"><button id="choose">Browse</button></div>
@@ -49,12 +49,12 @@
 <p id="safetyBanner" class="warn-note" hidden></p>
 <div id="bulkConflicts" class="bulk-conflicts" hidden></div>
 <ul id="conflicts" aria-label="Conflicts"></ul>
-<pre id="output" tabindex="0"></pre>
+<pre id="output" tabindex="0" aria-label="Sync output"></pre>
 </div>
 <div id="locked" hidden>
 <h2>Jalantol is locked</h2>
 <p>Unlock with this computer's sign-in to sync a folder.</p>
 <button class="primary" id="unlock">Unlock</button>
 </div>
-<p id="message" role="alert"></p></section></main>
+<p id="message" role="status" aria-live="polite"></p></section></main>
 <script src="sync.js"></script></body></html>

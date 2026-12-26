@@ -205,7 +205,7 @@ pub async fn serve(
         ""
     };
     let client_hint = if opts.drop_only {
-        format!("jalantol send <file> {cli_host}")
+        format!("jalantol send {cli_host} <file>")
     } else {
         format!("jalantol ls {cli_host}  |  jalantol sync {cli_host} <folder>")
     };
@@ -346,12 +346,17 @@ async fn run(
         service::TowerToHyperService,
     };
     let graceful = GracefulShutdown::new();
+    let slots = Arc::new(Semaphore::new(128));
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let Ok((tcp, _)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    drop(tcp);
                     continue;
                 };
                 let _ = tcp.set_nodelay(true);
@@ -361,6 +366,7 @@ async fn run(
                     .serve_connection(TokioIo::new(tcp), TowerToHyperService::new(app.clone()));
                 let connection = graceful.watch(connection);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = connection.await;
                 });
             }
@@ -419,7 +425,12 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Result<Resp
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    h.insert(header::CONTENT_SECURITY_POLICY, "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'self'; img-src 'self' blob:; frame-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
+            .parse()
+            .unwrap(),
+    );
     h.insert("x-jalantol-features", HeaderValue::from_static(FEATURES));
     Ok(response)
 }
@@ -768,9 +779,13 @@ async fn stream(
     }
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     let reached_eof = start.saturating_add(count) == len;
+    let idle = stats_share.idle;
+    let handle = tokio::runtime::Handle::current();
     spawn_blocking(move || {
         let (completed, delivered) = pump(file, start, count, stamp, |item| {
-            tx.blocking_send(item).is_ok()
+            handle
+                .block_on(tokio::time::timeout(idle, tx.send(item)))
+                .is_ok_and(|r| r.is_ok())
         });
         stats_share
             .bytes_sent

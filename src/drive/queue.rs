@@ -96,15 +96,22 @@ fn power_hold(p: &Prefs) -> Option<&'static str> {
     }
     #[cfg(target_os = "macos")]
     {
-        if p.battery
+        static CACHE: Mutex<Option<(Instant, Option<&'static str>)>> = Mutex::new(None);
+        if let Some((at, reason)) = *CACHE.lock().unwrap()
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return reason.filter(|r| {
+                (p.battery && *r == "On battery") || (p.metered && *r == "Metered connection")
+            });
+        }
+        let reason = if p.battery
             && crate::child::command("pmset")
                 .args(["-g", "batt"])
                 .output()
                 .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("Battery Power"))
         {
-            return Some("On battery");
-        }
-        if p.metered
+            Some("On battery")
+        } else if p.metered
             && crate::child::command("scutil")
                 .arg("--nwi")
                 .output()
@@ -114,7 +121,13 @@ fn power_hold(p: &Prefs) -> Option<&'static str> {
                         .contains("expensive")
                 })
         {
-            return Some("Metered connection");
+            Some("Metered connection")
+        } else {
+            None
+        };
+        *CACHE.lock().unwrap() = Some((Instant::now(), reason));
+        if reason.is_some() {
+            return reason;
         }
     }
     #[cfg(target_os = "linux")]
@@ -131,18 +144,28 @@ fn power_hold(p: &Prefs) -> Option<&'static str> {
         {
             return Some("On battery");
         }
-        if p.metered
-            && crate::child::command("nmcli")
-                .args(["-g", "GENERAL.METERED", "device", "show"])
-                .env("LC_ALL", "C")
-                .output()
-                .is_ok_and(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .any(|s| s.starts_with("yes"))
-                })
-        {
-            return Some("Metered connection");
+        if p.metered {
+            static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+            let is_metered = if let Some((at, v)) = *CACHE.lock().unwrap()
+                && at.elapsed() < Duration::from_secs(60)
+            {
+                v
+            } else {
+                let v = crate::child::command("nmcli")
+                    .args(["-g", "GENERAL.METERED", "device", "show"])
+                    .env("LC_ALL", "C")
+                    .output()
+                    .is_ok_and(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .any(|s| s.starts_with("yes"))
+                    });
+                *CACHE.lock().unwrap() = Some((Instant::now(), v));
+                v
+            };
+            if is_metered {
+                return Some("Metered connection");
+            }
         }
     }
     None
@@ -523,6 +546,9 @@ impl Hub {
             let job: Job = serde_json::from_str(&data)?;
             job.discard_parts(self);
         }
+        if matches!(op, "resume" | "priority") {
+            self.wake_workers();
+        }
         self.changed();
         Ok(())
     }
@@ -734,11 +760,14 @@ impl Hub {
     }
     /// A small, recent, verified file for the monthly restore canary.
     pub(super) fn canary_job(&self) -> Result<Option<i64>> {
-        Ok(self.db().query_row(
-            "SELECT id FROM jobs WHERE state='done' AND json_extract(data,'$.size')<=67108864 ORDER BY random() LIMIT 1",
-            [],
-            |r| r.get::<_, i64>(0),
-        ).optional()?)
+        let db = self.reader()?;
+        Ok(db
+            .query_row(
+                "SELECT id FROM (SELECT id FROM jobs WHERE state='done' AND json_extract(data,'$.size')<=67108864 ORDER BY id DESC LIMIT 256) ORDER BY random() LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?)
     }
     /// Stops new uploads, lets running ones reach a checkpoint, and leaves a
     /// clean, checkpointed catalog behind.

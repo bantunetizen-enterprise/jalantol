@@ -223,8 +223,22 @@ fn numbered_original(rel: &str) -> Option<String> {
     })
 }
 
-pub fn empty(folder: &Path, older_than: Option<i64>) -> Result<()> {
+pub fn empty(folder: &Path, older_than: Option<i64>, yes: bool) -> Result<()> {
+    use std::io::{self, IsTerminal, Write};
     let root = root(folder)?;
+    if older_than.is_none() && !yes && io::stdin().is_terminal() {
+        eprint!(
+            "Permanently delete every file in {}'s .jalantol-trash? [y/N] ",
+            folder.display()
+        );
+        let _ = io::stderr().flush();
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Cancelled; trash was not modified.");
+            return Ok(());
+        }
+    }
     let removed = files::empty_trash_ambient(&root, older_than.unwrap_or(0))?;
     match older_than {
         Some(days) => println!(

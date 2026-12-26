@@ -40,6 +40,8 @@ pub struct Listing {
     pub share_uid: Option<String>,
     pub folder: String,
     pub write: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_only: bool,
     pub entries: Vec<Entry>,
     pub skipped: usize,
     /// Files that vanished, were locked or kept changing while they were scanned.
@@ -767,6 +769,7 @@ pub fn list_from(
         share_uid: None,
         folder: source.folder_name(root),
         write,
+        drop_only: false,
         entries,
         skipped,
         unreadable,

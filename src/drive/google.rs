@@ -267,7 +267,11 @@ impl Google {
                 }
             };
             ensure!(valid_id(&id), "bad folder id");
-            self.folders.lock().unwrap().insert(tag, id.clone());
+            let mut folders = self.folders.lock().unwrap();
+            if folders.len() >= 10_000 {
+                folders.clear();
+            }
+            folders.insert(tag, id.clone());
             parent = id;
         }
         Ok(parent)

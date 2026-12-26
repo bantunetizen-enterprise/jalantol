@@ -48,7 +48,7 @@
       <p>Enter the access key from Jalantol on <strong class="host"></strong>.</p>
       <label for="key">Access key</label>
       <div class="key-field">
-        <input id="key" type="password" autocomplete="off" required placeholder="Paste access key">
+        <input id="key" type="password" autocomplete="off" autofocus required placeholder="Paste access key">
         <button type="button" id="toggleKey" aria-label="Show access key">Show</button>
       </div>
       <p id="error" role="alert"></p>
@@ -61,6 +61,7 @@
       <div class="upload-actions">
         <button id="upload" class="primary" hidden><svg class="icon"><use href="#up"/></svg>Upload files</button>
         <button id="uploadFolder" hidden><svg class="icon"><use href="#folder"/></svg>Upload folder</button>
+        <button id="sendNote" hidden>Send note</button>
       </div>
       <input id="picker" type="file" multiple hidden>
       <input id="folderPicker" type="file" webkitdirectory multiple hidden>
@@ -74,7 +75,11 @@
       </select>
     </div>
     <label class="deep"><input type="checkbox" id="deep"> Include subfolders in search</label>
-    <div id="drop" hidden>Drop files here to upload to this folder</div>
+    <div id="dropInbox" class="card" hidden>
+      <label for="dropPrefix">Your name or subfolder (optional)</label>
+      <input id="dropPrefix" type="text" maxlength="64" autocomplete="off" placeholder="e.g. Alex — saves files into Alex/">
+    </div>
+    <div id="drop" hidden>Drop files or folders here to upload</div>
     <div id="transfers" class="card" hidden>
       <div class="bar">
         <strong id="progressLabel" role="status"></strong>
@@ -86,8 +91,8 @@
       <div id="failures"></div>
     </div>
     <p id="status" role="status"></p>
-    <div class="panel card">
-      <div class="bar"><nav id="crumbs" aria-label="Folder path"></nav>
+    <div class="panel card" id="filePanel">
+      <div class="bar" id="panelHead"><nav id="crumbs" aria-label="Folder path"></nav>
         <button id="all">Select page</button><button id="reload" title="Refresh" aria-label="Refresh"><svg class="icon"><use href="#refresh"/></svg></button>
       </div>
       <div id="selection" class="bar" hidden>
@@ -95,7 +100,8 @@
         <div><button id="clear">Clear</button><button id="zip" class="primary">Download ZIP</button></div>
       </div>
       <div id="rows"></div>
-      <footer class="bar"><span id="count"></span>
+      <footer class="bar" id="panelFoot"><span id="count"></span>
+        <span class="shortcuts" aria-hidden="true">Shortcuts: <code>/</code> search · <code>Backspace</code> up · <code>Esc</code> close</span>
         <div id="pages" hidden>
           <button id="previous">Previous</button><button id="next">Next</button>
         </div>
@@ -108,11 +114,31 @@
     <div class="bar preview-head">
       <strong id="previewTitle"></strong>
       <div class="upload-actions">
+        <button type="button" id="previewPrev" title="Previous file (Left arrow)" hidden>← Prev</button>
+        <button type="button" id="previewNext" title="Next file (Right arrow)" hidden>Next →</button>
+        <button type="button" id="previewCopy" hidden>Copy text</button>
         <button type="button" id="previewDownload" class="primary">Download</button>
         <button type="button" id="previewClose">Close</button>
       </div>
     </div>
     <div id="previewBody"></div>
+  </dialog>
+  <dialog id="noteModal" aria-labelledby="noteTitle">
+    <form id="noteForm">
+      <div class="bar preview-head">
+        <strong id="noteTitle">Send a text note</strong>
+        <button type="button" id="noteClose">Close</button>
+      </div>
+      <div class="note-body">
+        <label for="noteName">File name</label>
+        <input id="noteName" type="text" autocomplete="off" required>
+        <label for="noteText">Note text</label>
+        <textarea id="noteText" rows="7" required placeholder="Paste a link, command, or note to send privately to this folder…"></textarea>
+        <div class="upload-actions" style="justify-content:flex-end;margin-top:12px">
+          <button type="submit" class="primary">Send note</button>
+        </div>
+      </div>
+    </form>
   </dialog>
 </main>
 </body>

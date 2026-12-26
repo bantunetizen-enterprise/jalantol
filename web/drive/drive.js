@@ -672,10 +672,15 @@ $("filters").onclick = (e) => {
     render();
   }
 };
+let locking = false;
 $("reset").onclick = async () => {
+  if (locking) return;
+  locking = true;
+  if (typeof stream !== "undefined") stream?.abort();
   try {
     await api("lock");
   } finally {
+    owner = "";
     if (nativeDrive) location.replace("setup.html?locked");
     else location.reload();
   }
@@ -706,6 +711,10 @@ $("pause").onclick = () =>
     }
   });
 $("close").onclick = () => $("dialog").close();
+$("dialog").addEventListener("close", () => {
+  $("form").onclick = null;
+  $("form").replaceChildren();
+});
 function modal(title, html, label, submit) {
   $("form").onclick = null;
   $("dialog").classList.toggle("drawer", title.includes("details"));
@@ -950,6 +959,7 @@ $("new").onclick = () => {
       $("problem").textContent = "";
     } catch (e) {
       if (sourceEl.isConnected && version === browseSeq) {
+        sourceEl.disabled = false;
         $("problem").textContent = e.message + " · Choose Root to start again.";
       }
     }

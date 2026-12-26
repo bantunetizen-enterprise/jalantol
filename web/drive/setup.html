@@ -17,7 +17,7 @@
 <p id="hint">Choose the Desktop app OAuth JSON from Google Cloud. Sign in on Google’s page in your browser.</p>
 <details id="oauthHelp"><summary>How to get your Desktop OAuth JSON (4 steps)</summary>
 <ol style="margin:8px 0 0 18px;padding:0;font-size:13px;line-height:1.5">
-<li>Open <strong>console.cloud.google.com</strong> and create (or pick) a personal project.</li>
+<li>Open <a href="https://console.cloud.google.com" target="_blank" rel="noopener noreferrer"><strong>console.cloud.google.com</strong></a> and create (or pick) a personal project.</li>
 <li>Enable the <strong>Google Drive API</strong> under <em>APIs &amp; Services → Library</em>.</li>
 <li>Under <em>OAuth consent screen</em>, add your own Gmail address as a <strong>Test user</strong>.</li>
 <li>Under <em>Credentials → Create Credentials → OAuth client ID</em>, choose <strong>Desktop app</strong> and download the JSON file.</li>
@@ -26,7 +26,7 @@
 <div id="verified" hidden>✓ Saved Google sign-in <button id="change">Reconnect</button></div>
 <div id="vault" class="notice" hidden><strong>Write down your vault recovery code</strong>
 <p>If this computer's keyring is ever reset, this code is the only way to reopen its backup catalog and Google sign-in. Keep it offline, apart from the computer.</p>
-<code id="code"></code><div class="row"><button id="revealCode">Show code</button><button id="codeSaved">I wrote it down</button></div></div>
+<code id="code"></code><div class="row"><button id="revealCode">Show code</button><button id="copyCode" type="button" hidden>Copy code</button><button id="codeSaved">I wrote it down</button></div></div>
 <h2><b>2</b> Choose folders</h2>
 <label for="device">Device name</label><input id="device" maxlength="32" autocomplete="off">
 <label for="source">Backup source</label><div class="path"><input id="source" readonly placeholder="Choose the folder you want to back up"><button id="chooseSource">Browse</button></div>
@@ -61,5 +61,5 @@
 <button class="primary" id="runKit" disabled>Restore snapshot</button>
 <small id="kitProgress" aria-live="polite"></small><button id="cancelKit" hidden>Stop restore</button>
 <small id="kitResult" aria-live="polite"></small></details>
-<p id="message" role="alert"></p></section></main>
+<p id="message" role="status" aria-live="polite"></p></section></main>
 <script src="setup.js"></script></body></html>

@@ -45,7 +45,7 @@ impl Drop for Reader<'_> {
     fn drop(&mut self) {
         if let Some(db) = self.db.take() {
             let mut idle = self.pool.idle.lock().unwrap();
-            if idle.len() < 4 && db.is_autocommit() {
+            if idle.len() < 12 && db.is_autocommit() {
                 idle.push(db);
             }
         }

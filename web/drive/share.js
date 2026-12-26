@@ -1,17 +1,17 @@
 "use strict";
 const el = id => document.getElementById(id);
 const invoke = window.__TAURI__.core.invoke;
-let busy = false, windows = false, filled = false;
+let busy = false, windows = false, filled = false, refreshing = false;
 async function task(text, run) {
   if (busy) return;
   busy = true;
-  document.querySelectorAll("button,input").forEach(b => b.disabled = true);
+  document.querySelectorAll("button,input,select").forEach(b => b.disabled = true);
   el("message").textContent = text;
-  try { await run(); el("message").textContent = ""; }
+  try { await run(); if (el("message").textContent === text) el("message").textContent = ""; }
   catch (e) { el("message").textContent = String(e); }
   finally {
     busy = false;
-    document.querySelectorAll("button,input").forEach(b => b.disabled = false);
+    document.querySelectorAll("button,input,select").forEach(b => b.disabled = false);
     ready();
   }
 }
@@ -19,6 +19,15 @@ function ready() {
   // Coming back after a restart needs the same key, or nobody could connect.
   el("resume").disabled = busy || !el("keep").checked;
   if (!el("keep").checked) el("resume").checked = false;
+  if (el("dropOnly") && el("write")) {
+    if (el("dropOnly").checked) {
+      el("write").checked = true;
+      el("write").disabled = true;
+      if (el("autoStop")?.value === "once") el("autoStop").value = "";
+    }
+    const onceOpt = el("autoStop")?.querySelector('option[value="once"]');
+    if (onceOpt) onceOpt.disabled = el("dropOnly").checked;
+  }
   el("start").disabled = busy || !el("folder").value;
   el("missing").textContent = el("folder").value ? "" : "To continue: choose a folder.";
 }
@@ -58,7 +67,9 @@ function show(state) {
     return;
   }
   el("name").textContent = base(share.folder);
-  el("mode").textContent = (share.write ? "Read and write" : "Read only") + " · " + share.folder;
+  const modeLabel = share.drop_only ? "Drop-only inbox" : share.write ? "Read and write" : "Read only";
+  const extras = [share.once && "stops after 1 download", share.auto_stop && `stops after ${share.auto_stop}`].filter(Boolean);
+  el("mode").textContent = modeLabel + (extras.length ? " · " + extras.join(" · ") : "") + " · " + share.folder;
   el("url").value = share.url;
   el("key").value = share.key;
   if (el("qrHint")) {
@@ -102,20 +113,28 @@ async function pollStats() {
   }
 }
 async function refresh() {
-  const state = await invoke("share_status");
-  if (!state.available) throw Error("Place the Jalantol agent executable next to the desktop app.");
-  // Offer the last folder once, as soon as the page is unlocked.
-  if (!filled && !state.locked) filled = true;
-  else state.saved = null;
-  if (state.saved && !state.running) {
-    el("folder").value = state.saved.folder;
-    el("write").checked = !!state.saved.write;
-    el("tailscale").checked = !!state.saved.tailscale;
-    el("keep").checked = !!state.saved.keep;
-    el("resume").checked = !!state.saved.resume;
-    ready();
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const state = await invoke("share_status");
+    if (!state.available) throw Error("Place the Jalantol agent executable next to the desktop app.");
+    // Offer the last folder once, as soon as the page is unlocked.
+    if (!filled && !state.locked) filled = true;
+    else state.saved = null;
+    if (state.saved && !state.running) {
+      el("folder").value = state.saved.folder;
+      el("write").checked = !!state.saved.write;
+      if (el("dropOnly")) el("dropOnly").checked = !!state.saved.drop_only;
+      if (el("autoStop")) el("autoStop").value = state.saved.once ? "once" : (state.saved.auto_stop || "");
+      el("tailscale").checked = !!state.saved.tailscale;
+      el("keep").checked = !!state.saved.keep;
+      el("resume").checked = !!state.saved.resume;
+      ready();
+    }
+    show(state);
+  } finally {
+    refreshing = false;
   }
-  show(state);
 }
 async function copy(id) {
   const text = el(id).value;
@@ -135,6 +154,10 @@ el("choose").onclick = () => task("", async () => {
 });
 el("start").onclick = () => task("Starting the share…", async () => {
   const options = { folder: el("folder").value, write: el("write").checked, tailscale: el("tailscale").checked, keep: el("keep").checked, resume: el("resume").checked };
+  if (el("dropOnly")?.checked) options.drop_only = true;
+  const stopVal = el("autoStop")?.value || "";
+  if (stopVal === "once" && !options.drop_only) options.once = true;
+  else if (stopVal && stopVal !== "once") options.auto_stop = stopVal;
   await invoke("start_share", { options });
   await refresh();
 });
@@ -149,6 +172,7 @@ el("unlock").onclick = () => task("Waiting for this computer's sign-in…", asyn
 });
 el("tailscale").onchange = firewall;
 el("keep").onchange = ready;
+if (el("dropOnly")) el("dropOnly").onchange = ready;
 // Using this page counts as activity for the dashboard's inactivity lock.
 let pinged = 0;
 for (const type of ["pointerdown", "keydown"]) addEventListener(type, () => {
@@ -163,7 +187,8 @@ if (el("copySync")) {
   el("copySync").onclick = async () => {
     const raw = el("url").value.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
     if (!raw) return;
-    const cmd = `jalantol sync ${raw} ./local-folder`;
+    const isDrop = el("mode").textContent.startsWith("Drop-only");
+    const cmd = isDrop ? `jalantol send ${raw} ./file` : `jalantol sync ${raw} ./local-folder`;
     try { await navigator.clipboard.writeText(cmd); }
     catch {
       const ta = document.createElement("textarea");
@@ -173,13 +198,15 @@ if (el("copySync")) {
       document.execCommand("copy");
       ta.remove();
     }
-    el("message").textContent = "Sync command copied (access key is kept separate).";
+    const localNote = raw.startsWith("127.0.0.1") ? " Note: 127.0.0.1 is local-only; turn on Tailscale to use this from another computer." : "";
+    el("message").textContent = (isDrop ? "Send" : "Sync") + " command copied (access key is kept separate)." + localNote;
   };
 }
 if (window.__TAURI__?.webview?.getCurrentWebview) {
   window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async e => {
-    if (e.payload?.type !== "drop" || !e.payload.paths?.length) return;
-    if (el("setup").hidden || !el("locked").hidden || busy) return;
+    const canDrop = !el("setup").hidden && el("locked").hidden && !busy;
+    el("folder").style.outline = canDrop && (e.payload?.type === "over" || e.payload?.type === "enter") ? "2px dashed var(--accent)" : "";
+    if (e.payload?.type !== "drop" || !e.payload.paths?.length || !canDrop) return;
     try {
       const folder = await invoke("check_folder", { path: e.payload.paths[0] });
       el("folder").value = folder;

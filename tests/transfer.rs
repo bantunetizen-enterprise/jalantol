@@ -1627,3 +1627,52 @@ fn serve_once_stops_after_first_download() {
     };
     assert!(status.success(), "{status}");
 }
+
+#[test]
+fn multi_folder_deep_search_zip_and_preview_csp() {
+    let host = tempdir().unwrap();
+    fs::create_dir_all(host.path().join("a/deep")).unwrap();
+    fs::create_dir_all(host.path().join("b")).unwrap();
+    fs::write(host.path().join("a/deep/one.txt"), "first").unwrap();
+    fs::write(host.path().join("b/two.txt"), "second").unwrap();
+    let share = Server::start(host.path(), false);
+    let c = client();
+
+    // CSP must allow blob: URLs for inline image, PDF, audio and video previews.
+    let home = c.get(&share.1).send().unwrap();
+    let csp = home
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("img-src 'self' blob:"), "{csp}");
+    assert!(csp.contains("frame-src 'self' blob:"), "{csp}");
+    assert!(csp.contains("media-src 'self' blob:"), "{csp}");
+
+    // Archiving selections from different subfolders (deeper item first) must succeed cleanly.
+    let bytes = c
+        .post(format!("{}/archive", share.1))
+        .form(&[("key", KEY), ("paths", r#"["a/deep/one.txt","b/two.txt"]"#)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index(i).unwrap().name().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a/deep/one.txt", "b/two.txt"]);
+    let st: serde_json::Value = c
+        .get(format!("{}/stats", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st["downloads"], 1);
+    assert!(st["bytes_sent"].as_u64().unwrap() > 0);
+}

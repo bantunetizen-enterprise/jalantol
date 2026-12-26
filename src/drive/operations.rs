@@ -142,6 +142,7 @@ impl Hub {
             }
             "retry_all" => {
                 self.db().execute("UPDATE jobs SET state='queued',error='',hold=0,next=0,data=json_set(data,'$.retries',0) WHERE state='review'",[])?;
+                self.wake_workers();
             }
             "open" => {
                 let j = self.version(id)?;
@@ -207,6 +208,7 @@ impl Hub {
                     "INSERT INTO jobs(data,state) VALUES (?,'queued')",
                     [serde_json::to_string(&j)?],
                 )?;
+                self.wake_workers();
             }
             "manifest" => return self.snapshot_manifest(id, v["after"].as_i64().unwrap_or(0)),
             "version" => return Ok(json!(self.version(id)?)),

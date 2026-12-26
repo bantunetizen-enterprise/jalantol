@@ -780,7 +780,7 @@ impl Hub {
         };
         let mut queue = self.runtime.restores.lock().unwrap();
         if queue.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<RestoreRequest>();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<RestoreRequest>(64);
             let h = self.clone();
             std::thread::spawn(move || {
                 while let Ok(r) = rx.recv() {
@@ -792,13 +792,24 @@ impl Hub {
         queue
             .as_ref()
             .unwrap()
-            .send(RestoreRequest {
+            .try_send(RestoreRequest {
                 id,
                 job,
                 verify,
                 canary,
             })
-            .map_err(|_| anyhow::anyhow!("restore worker stopped"))?;
+            .map_err(|e| match e {
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    let _ = self.db().execute(
+                        "UPDATE jobs SET state='done' WHERE id=? AND state='restoring'",
+                        [id],
+                    );
+                    anyhow::anyhow!("Too many restores queued; wait for current restores to finish")
+                }
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    anyhow::anyhow!("restore worker stopped")
+                }
+            })?;
         Ok(())
     }
     /// Checks a read-back's Drive digest against the stored checksum. Versions

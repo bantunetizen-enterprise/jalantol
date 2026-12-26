@@ -353,9 +353,11 @@ const { createInterface } = require("node:readline");
     assert.equal(await desktop.textContent("#code"), "");
     await desktop.click("#revealCode");
     await desktop.getByText(/0000aaaa-1111bbbb/).waitFor();
+    assert(await desktop.locator("#copyCode").isVisible());
     await desktop.click("#codeSaved");
     await desktop.waitForSelector("#vault[hidden]", { state: "attached" });
     assert.equal(await desktop.textContent("#code"), "");
+    assert(await desktop.locator("#copyCode").isHidden());
     // The 4-step OAuth guide is collapsible and separate from Advanced options.
     assert(await desktop.locator("#oauthHelp").isVisible());
     // A backup key is stored through the agent and cleared from the form.
@@ -505,6 +507,10 @@ const { createInterface } = require("node:readline");
     await desktop.dispatchEvent("#host", "change");
     await desktop.getByText(/No key stored/).waitFor();
     await desktop.fill("#key", "cd".repeat(24));
+    await desktop.click("#toggleSyncKey");
+    assert.equal(await desktop.getAttribute("#key", "type"), "text");
+    await desktop.evaluate(() => dispatchEvent(new Event("blur")));
+    assert.equal(await desktop.getAttribute("#key", "type"), "password");
     await desktop.click("#saveKey");
     await desktop.getByText(/Saved the key/).waitFor();
     assert.equal(await desktop.inputValue("#key"), "");
@@ -543,10 +549,11 @@ const { createInterface } = require("node:readline");
     await desktop.waitForSelector("#trashList li button");
     await desktop.click("#trashList li button");
     await desktop.getByText(/Restored Desain\/logo-lama\.png/).waitFor();
-    // Switching to another host clears the previous target's schedule state.
+    // Switching to another host clears the previous target's schedule state and stale results.
     await desktop.fill("#host", "other-host");
     await desktop.dispatchEvent("#host", "change");
     await desktop.waitForSelector("#viewLog[hidden]", { state: "attached" });
+    assert(await desktop.locator("#result").isHidden());
     assert(!(await desktop.isChecked("#hourly")));
     await desktop.fill("#host", "100.64.0.10");
     await desktop.dispatchEvent("#host", "change");

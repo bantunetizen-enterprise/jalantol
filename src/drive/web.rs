@@ -108,6 +108,54 @@ impl Hub {
         }
         Ok(result)
     }
+    /// Lightweight tray monitor summary: reads only counters and active alerts
+    /// from the WAL reader pool without deserializing job/history/event rows.
+    pub(super) fn tray_summary(&self) -> Result<Value> {
+        let db = self.reader()?;
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM jobs WHERE state NOT IN ('done','restoring','cancelled')",
+            [],
+            |r| r.get(0),
+        )?;
+        let remaining: u64 =
+            db.query_row("SELECT remaining FROM backlog WHERE id=1", [], |r| r.get(0))?;
+        let invalid: u64 = db.query_row("SELECT count(*) FROM invalid", [], |r| r.get(0))?;
+        let count_reason = |reason: &str| -> rusqlite::Result<u64> {
+            db.query_row(
+                "SELECT count(*) FROM invalid WHERE reason=?",
+                [reason],
+                |r| r.get(0),
+            )
+        };
+        let (trashed, deleted) = (
+            count_reason(catalog::TRASHED)?,
+            count_reason(catalog::DELETED)?,
+        );
+        let schedules = db
+            .prepare("SELECT source,dest,error FROM schedules WHERE error!=''")?
+            .query_map([], |r| {
+                Ok(json!({
+                    "source": r.get::<_, String>(0)?,
+                    "dest": r.get::<_, String>(1)?,
+                    "error": r.get::<_, String>(2)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(db);
+        let health = self.config("health")?.unwrap_or_default();
+        Ok(json!({
+            "count": count,
+            "info": {
+                "remaining": remaining,
+                "held": self.holds()?,
+                "health": health,
+                "trashed": trashed,
+                "deleted": deleted,
+                "invalid": invalid,
+            },
+            "schedules": schedules,
+        }))
+    }
     pub(super) fn snapshot(&self, query: &Value) -> Result<Value> {
         let last = self
             .config("last_dest")?
@@ -215,6 +263,7 @@ impl Hub {
                 | "receive"
                 | "inventory"
                 | "matches"
+                | "tray_summary"
         ) {
             ensure!(
                 op.len() <= 32 && op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
@@ -228,6 +277,7 @@ impl Hub {
         let id = v["id"].as_i64().unwrap_or(-1);
         match op {
             "status" => return self.snapshot(v),
+            "tray_summary" => return self.tray_summary(),
             "inventory" => return self.inventory(v["after"].as_i64().unwrap_or(0)),
             "matches" => return self.local_matches(v),
             "browse" => {
@@ -731,6 +781,7 @@ fn read_only(op: &str) -> bool {
     matches!(
         op,
         "status"
+            | "tray_summary"
             | "overview"
             | "inventory"
             | "matches"
