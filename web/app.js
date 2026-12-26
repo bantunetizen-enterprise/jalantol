@@ -252,14 +252,22 @@ function clearPreviewMedia() {
   }
   if (el('previewCopy')) el('previewCopy').hidden = true;
 }
+function syncMediaSessionAfterPreview() {
+  if (!el('miniPlayer')?.hidden && miniCurrentPath && el('miniAudio')) {
+    attachMediaSession(el('miniTitle')?.textContent || miniCurrentPath.split('/').pop(), el('miniAudio'), stepMini);
+  } else {
+    clearMediaSession();
+  }
+}
 function closePreview() {
   previewSeq++;
   previewCurrentPath = null;
   clearPreviewMedia();
+  syncMediaSessionAfterPreview();
   const dlg = el('previewModal');
   if (dlg?.open) dlg.close();
 }
-let miniCurrentPath = null, miniSeq = 0;
+let miniCurrentPath = null, miniSeq = 0, miniQueue = [];
 function clearMediaSession() {
   if (!('mediaSession' in navigator)) return;
   try {
@@ -272,6 +280,7 @@ function clearMediaSession() {
 function closeMiniPlayer() {
   miniSeq++;
   miniCurrentPath = null;
+  miniQueue = [];
   const bar = el('miniPlayer'), audio = el('miniAudio');
   if (audio) {
     audio.onloadedmetadata = null;
@@ -298,15 +307,17 @@ function startMiniTrack(filePath, fileName, streamUrl, pos = 0, rate = 1, playin
   attachMediaSession(fileName, mini, stepMini);
 }
 async function stepMini(delta) {
-  const tracks = previewableList().filter(x => x.kind === 'audio');
-  const idx = tracks.findIndex(x => x.file.path === miniCurrentPath);
+  const tracks = miniQueue.length
+    ? miniQueue
+    : previewableList().filter(x => x.kind === 'audio').map(x => x.file.path);
+  const idx = tracks.indexOf(miniCurrentPath);
   if (idx < 0 || tracks.length < 2) return;
-  const next = tracks[(idx + delta + tracks.length) % tracks.length];
+  const nextPath = tracks[(idx + delta + tracks.length) % tracks.length];
   const seq = ++miniSeq;
   const rate = el('miniAudio')?.playbackRate || 1;
-  const url = await issueMediaUrl(next.file.path).catch(() => null);
+  const url = await issueMediaUrl(nextPath).catch(() => null);
   if (!url || seq !== miniSeq || el('miniPlayer')?.hidden) return;
-  startMiniTrack(next.file.path, next.file.path.split('/').pop(), url, 0, rate, true);
+  startMiniTrack(nextPath, nextPath.split('/').pop(), url, 0, rate, true);
 }
 if (el('miniAudio')) {
   el('miniAudio').addEventListener('play', () => {
@@ -356,6 +367,7 @@ function buildMediaControls(mediaEl, fileName, streamUrl, allowMini, filePath = 
       const pos = mediaEl.currentTime || 0;
       const rate = mediaEl.playbackRate || 1;
       const playing = !mediaEl.paused;
+      miniQueue = previewableList().filter(x => x.kind === 'audio').map(x => x.file.path);
       closePreview();
       startMiniTrack(filePath, fileName, streamUrl, pos, rate, playing);
     }));
@@ -421,6 +433,7 @@ if (el('previewModal')) el('previewModal').addEventListener('close', () => {
   previewSeq++;
   previewCurrentPath = null;
   clearPreviewMedia();
+  syncMediaSessionAfterPreview();
 });
 function visibleEntries() {
   const entries = listing?.entries || [];
