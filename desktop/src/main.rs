@@ -2283,20 +2283,32 @@ fn reveal(folder: &Path) {
     }
 }
 #[tauri::command]
-async fn start_drive(state: tauri::State<'_, Shared>, config: Config) -> Result<()> {
+async fn start_drive(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    config: Config,
+) -> Result<()> {
     let shared = state.inner().clone();
     unlocked(&shared, "start Drive backup")?;
-    tauri::async_runtime::spawn_blocking(move || launch(&shared, config, true))
+    let res = tauri::async_runtime::spawn_blocking(move || launch(&shared, config, true))
         .await
-        .map_err(error)?
+        .map_err(error)?;
+    emit_status(&app, state.inner());
+    res
 }
 #[tauri::command]
-async fn drive_request(state: tauri::State<'_, Shared>, body: Value) -> Result<Value> {
+async fn drive_request(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    body: Value,
+) -> Result<Value> {
     let op = body["op"].as_str().ok_or("Invalid request")?.to_owned();
     let (port, owner) = {
         let mut s = state.lock().unwrap();
         if op == "lock" {
             s.locked = true;
+            drop(s);
+            emit_status(&app, state.inner());
             return Ok(json!({}));
         }
         if s.lock_now() {
@@ -2548,7 +2560,7 @@ fn resumed_share() -> Option<ShareOptions> {
 
 /// Starts the remembered share in the background. Its key stays hidden until
 /// someone unlocks with this computer's sign-in.
-fn resume_share(shared: Shared) {
+fn resume_share(app: tauri::AppHandle, shared: Shared) {
     let Some(options) = resumed_share() else {
         return;
     };
@@ -2561,19 +2573,22 @@ fn resume_share(shared: Shared) {
     thread::spawn(move || {
         let folder = options.folder.display().to_string();
         let result = start_sharing(options, &log);
-        let mut s = shared.lock().unwrap();
-        s.share_starting = false;
-        match result {
-            Ok(sharing) if !s.quitting => {
-                s.share = Some(sharing);
-                if s.idle_seconds == 0 {
-                    s.idle_seconds = SHARE_IDLE_SECONDS;
+        {
+            let mut s = shared.lock().unwrap();
+            s.share_starting = false;
+            match result {
+                Ok(sharing) if !s.quitting => {
+                    s.share = Some(sharing);
+                    if s.idle_seconds == 0 {
+                        s.idle_seconds = SHARE_IDLE_SECONDS;
+                    }
+                    record(&log, &format!("share: shared {folder} again at startup"));
                 }
-                record(&log, &format!("share: shared {folder} again at startup"));
+                Ok(_) => {}
+                Err(e) => s.share_notice = format!("Could not share {folder} again: {e}"),
             }
-            Ok(_) => {}
-            Err(e) => s.share_notice = format!("Could not share {folder} again: {e}"),
         }
+        emit_status(&app, &shared);
     });
 }
 
@@ -3767,7 +3782,7 @@ fn main() {
                 let _ = app.autolaunch().enable();
             }
             // "Share this folder again when Jalantol starts".
-            resume_share(app.state::<Shared>().inner().clone());
+            resume_share(app.handle().clone(), app.state::<Shared>().inner().clone());
             let show_item = MenuItem::with_id(app, "show", "Open Jalantol", true, None::<&str>)?;
             let progress =
                 MenuItem::with_id(app, "progress", "Checking connection…", false, None::<&str>)?;

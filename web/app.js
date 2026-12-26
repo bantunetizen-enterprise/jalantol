@@ -181,8 +181,9 @@ function render(data) {
 const PREVIEW_IMG = /\.(png|jpe?g|webp|gif|svg)$/i;
 const PREVIEW_TXT = /\.(txt|md|json|csv|log|ya?ml|toml|ini|conf|sh|ps1|py|rs|js|ts|css|html?)$/i;
 const PREVIEW_PDF = /\.pdf$/i;
-const PREVIEW_AUD = /\.(mp3|wav|m4a|ogg|flac|aac)$/i;
+const PREVIEW_AUD = /\.(mp3|wav|m4a|ogg|opus|flac|aac)$/i;
 const PREVIEW_VID = /\.(mp4|webm|mov)$/i;
+const VOICE_WEBM = /(?:^|\/)voice-[^/]+\.webm$/i;
 function previewMime(path, kind) {
   if (kind === 'pdf') return 'application/pdf';
   const ext = (path.match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
@@ -190,8 +191,8 @@ function previewMime(path, kind) {
     svg: 'image/svg+xml', png: 'image/png', webp: 'image/webp', gif: 'image/gif',
     jpg: 'image/jpeg', jpeg: 'image/jpeg',
     mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg',
-    flac: 'audio/flac', aac: 'audio/aac',
-    mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime'
+    opus: 'audio/ogg', flac: 'audio/flac', aac: 'audio/aac',
+    mp4: 'video/mp4', webm: kind === 'audio' ? 'audio/webm' : 'video/webm', mov: 'video/quicktime'
   };
   return map[ext] || (kind === 'audio' ? 'audio/mpeg' : kind === 'video' ? 'video/mp4' : 'image/jpeg');
 }
@@ -201,30 +202,39 @@ function previewKind(file) {
   if (PREVIEW_PDF.test(file.path) && file.size <= 50 * 1024 * 1024) return 'pdf';
   if (PREVIEW_TXT.test(file.path) && file.size <= 1024 * 1024) return 'text';
   // Audio & video stream via scoped Range tickets with zero browser RAM buffering.
-  if (PREVIEW_AUD.test(file.path)) return 'audio';
+  if (PREVIEW_AUD.test(file.path) || VOICE_WEBM.test(file.path)) return 'audio';
   if (PREVIEW_VID.test(file.path)) return 'video';
   return null;
 }
 
 const ticketCache = new Map();
+const ticketPending = new Map();
 async function issueMediaUrl(path, signal) {
   const cached = ticketCache.get(path);
   if (cached && cached.exp > Date.now() + 30000) return cached.url;
-  const res = await fetch('/media-ticket', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-    redirect: 'error',
-    body: JSON.stringify({ path }),
-    signal,
-  });
-  if (res.status === 401) { forget(); return null; }
-  if (!res.ok) return null;
-  const data = await res.json();
-  if (!data.ticket) return null;
-  const url = '/stream/' + data.ticket;
-  if (ticketCache.size >= 48) ticketCache.delete(ticketCache.keys().next().value);
-  ticketCache.set(path, { url, exp: Date.now() + ((data.ttl_secs || 900) * 1000) });
-  return url;
+  if (!signal && ticketPending.has(path)) return ticketPending.get(path);
+  const task = (async () => {
+    const res = await fetch('/media-ticket', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      redirect: 'error',
+      body: JSON.stringify({ path }),
+      signal,
+    });
+    if (res.status === 401) { forget(); return null; }
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data.ticket) return null;
+    const url = '/stream/' + data.ticket;
+    if (ticketCache.size >= 128) ticketCache.delete(ticketCache.keys().next().value);
+    ticketCache.set(path, { url, exp: Date.now() + ((data.ttl_secs || 900) * 1000) });
+    return url;
+  })();
+  if (!signal) {
+    ticketPending.set(path, task);
+    task.finally(() => { if (ticketPending.get(path) === task) ticketPending.delete(path); });
+  }
+  return task;
 }
 
 let previewUrl = null, previewSeq = 0, previewAbort = null, previewCurrentPath = null;
@@ -355,8 +365,15 @@ function attachAudioVisualizer(audioEl, container) {
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     if (!raf) raf = requestAnimationFrame(drawFrame);
   });
+  const onVis = () => {
+    if (alive && analyser && !audioEl.paused && !document.hidden && !raf) {
+      raf = requestAnimationFrame(drawFrame);
+    }
+  };
+  document.addEventListener('visibilitychange', onVis);
   previewVizStop = () => {
     alive = false;
+    document.removeEventListener('visibilitychange', onVis);
     if (raf) cancelAnimationFrame(raf);
     if (ctx) { ctx.close().catch(() => {}); ctx = null; }
   };
@@ -524,7 +541,7 @@ function downloadZipPaths(paths) {
 
 const CAT_IMG = /\.(png|jpe?g|webp|gif|svg|heic|heif|bmp|tiff?)$/i;
 const CAT_DOC = /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|txt|md|csv|json|ya?ml|toml|rtf|epub)$/i;
-const CAT_MEDIA = /\.(mp3|wav|m4a|ogg|flac|aac|mp4|webm|mov|mkv|avi)$/i;
+const CAT_MEDIA = /\.(mp3|wav|m4a|ogg|opus|flac|aac|mp4|webm|mov|mkv|avi)$/i;
 function fileCategory(file) {
   if (file.dir) return 'dir';
   if (CAT_IMG.test(file.path)) return 'images';
@@ -565,8 +582,10 @@ function clearThumbs() {
   thumbObserver?.disconnect();
   thumbObserver = null;
   ticketCache.clear();
+  ticketPending.clear();
 }
 function observeThumb(img, path) {
+  img.onerror = () => { ticketCache.delete(path); };
   if (!thumbObserver && window.IntersectionObserver) {
     thumbObserver = new IntersectionObserver(entries => {
       for (const e of entries) {
@@ -793,6 +812,7 @@ async function load(path) {
   if (el('takePhoto')) el('takePhoto').disabled = false;
   if (el('uploadFolder')) el('uploadFolder').disabled = false;
   if (el('sendNote')) el('sendNote').disabled = false;
+  if (el('recordVoice')) el('recordVoice').disabled = false;
   hideKey();
     el('browser').hidden = el('leave').hidden = false;
     el('status').textContent = '';
@@ -1042,7 +1062,7 @@ function sendChunk(blob, query, offset, totalSize, sending) {
       if (!e.lengthComputable || !totalSize) return;
       const done = offset + e.loaded;
       el('progress').value = Math.min(1, done / totalSize);
-      sending(done);
+      sending(e.loaded, done);
     };
     xhr.onload = () => {
       if (xhr.status === 201) return resolve();
@@ -1056,11 +1076,13 @@ function sendChunk(blob, query, offset, totalSize, sending) {
     xhr.send(blob);
   });
 }
-async function sendFile(file, path, hash, sending) {
-  if (hash && file.size >= RESUME_MIN) {
-    for (let attempt = 0; ; attempt++) {
-      if (cancelled) throw new Error('Cancelled');
-      let offset = 0;
+async function sendFile(file, path, hash, sending, onAttempt) {
+  for (let attempt = 0; ; attempt++) {
+    if (cancelled) throw new Error('Cancelled');
+    onAttempt?.();
+    let offset = 0;
+    const resumable = !!(hash && file.size >= RESUME_MIN);
+    if (resumable) {
       try {
         const r = await api('/resume?' + new URLSearchParams({ path, hash }));
         const data = await r.json();
@@ -1069,17 +1091,19 @@ async function sendFile(file, path, hash, sending) {
       if (offset > 0 && attempt === 0) {
         flashStatus(`Resuming ${file.name} from ${size(offset)}…`, 3000);
       }
-      const slice = offset > 0 ? file.slice(offset) : file;
-      try {
-        await sendChunk(slice, { path, hash, size: file.size, offset }, offset, file.size, sending);
-        return;
-      } catch (err) {
-        if (!err.retry || attempt >= 3 || cancelled) throw err;
-        await pause(1000 * 2 ** attempt);
-      }
+    }
+    const slice = offset > 0 ? file.slice(offset) : file;
+    const query = resumable
+      ? { path, hash, size: file.size, offset }
+      : (hash ? { path, hash } : { path });
+    try {
+      await sendChunk(slice, query, offset, file.size, sending);
+      return;
+    } catch (err) {
+      if (!err.retry || attempt >= 3 || cancelled) throw err;
+      await pause(1000 * 2 ** attempt);
     }
   }
-  await sendChunk(file, hash ? { path, hash } : { path }, 0, file.size, sending);
 }
 
 function numberedName(rel) {
@@ -1184,22 +1208,14 @@ async function upload(files, dir) {
     el('progressLabel').textContent = label;
     el('progress').value = 0;
     let started = performance.now();
-    const sending = loaded => {
+    const sending = (attemptLoaded, totalDone) => {
       const seconds = (performance.now() - started) / 1000;
-      if (seconds < 0.5) return;
-      const rate = loaded / seconds;
-      el('rate').textContent = size(rate) + '/s · ' + duration((file.size - loaded + waiting) / rate) + ' left';
+      if (seconds < 0.5 || attemptLoaded <= 0) return;
+      const rate = attemptLoaded / seconds;
+      el('rate').textContent = size(rate) + '/s · ' + duration((file.size - totalDone + waiting) / rate) + ' left';
     };
     try {
-      // The host may be busy with other uploads; wait a little and try again.
-      for (let attempt = 0; ; attempt++) {
-        started = performance.now();
-        try { await sendFile(file,path,hash,sending); break; }
-        catch (error) {
-          if (!error.retry || attempt >= 3 || cancelled) throw error;
-          await pause(1000 * 2 ** attempt);
-        }
-      }
+      await sendFile(file, path, hash, sending, () => { started = performance.now(); });
       sent++;
       recordSent(path, file.size);
     }

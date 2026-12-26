@@ -1605,6 +1605,43 @@ fn serve_once_stops_after_first_download() {
     assert_eq!(st["downloads"], 0);
     assert_eq!(st["bytes_sent"], 4);
 
+    // An inline media-ticket preview (e.g. Grid thumbnail or audio/PDF preview)
+    // must NOT count as a download or trigger --once shutdown.
+    let issued: serde_json::Value = c
+        .post(format!("{url}/media-ticket"))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "one.txt"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let ticket = issued["ticket"].as_str().unwrap();
+    let preview_body = c
+        .get(format!("{url}/stream/{ticket}"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(preview_body, "once-only");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "serve --once stopped on an inline /stream preview"
+    );
+    let st2: serde_json::Value = c
+        .get(format!("{url}/stats"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st2["downloads"], 0);
+    assert_eq!(st2["bytes_sent"], 4 + 9);
+
     // Completing the full download triggers --once cleanly.
     let body = c
         .get(format!("{url}/file?path=one.txt"))
@@ -1884,4 +1921,17 @@ fn sync_json_plan_and_execution() {
         fs::read_to_string(local.path().join("dest/hello.txt")).unwrap(),
         "world"
     );
+
+    // Large file delta sync with --json must keep stdout strictly pure JSON (no DELTA/RESUME lines).
+    let mut big = vec![b'A'; 5 * 1024 * 1024];
+    fs::write(host.path().join("big.bin"), &big).unwrap();
+    let first_big = share.run(local.path(), "sync", &["dest", "--json"], true);
+    let first_json: serde_json::Value = serde_json::from_str(first_big.trim()).unwrap();
+    assert_eq!(first_json["copied"], 1);
+    big[0] = b'B';
+    fs::write(host.path().join("big.bin"), &big).unwrap();
+    let delta_raw = share.run(local.path(), "sync", &["dest", "--replace", "--json"], true);
+    let delta_json: serde_json::Value = serde_json::from_str(delta_raw.trim()).unwrap();
+    assert_eq!(delta_json["copied"], 1);
+    assert_eq!(delta_json["failures"].as_array().unwrap().len(), 0);
 }

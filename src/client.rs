@@ -308,6 +308,7 @@ pub struct Peer {
     url: String,
     token: String,
     features: Mutex<Option<Features>>,
+    json_out: AtomicBool,
 }
 
 /// An HTTP error status from the peer.
@@ -697,6 +698,7 @@ impl Peer {
             url: format!("http://{addr}"),
             token: key,
             features: Mutex::new(None),
+            json_out: AtomicBool::new(false),
         })
     }
 
@@ -1250,7 +1252,9 @@ impl Peer {
                     "invalid range response"
                 );
                 let total = total.parse()?;
-                item!("RESUME  {path}  ({have} of {total} bytes kept)");
+                if !self.json_out.load(Ordering::Relaxed) {
+                    item!("RESUME  {path}  ({have} of {total} bytes kept)");
+                }
                 total
             }
             StatusCode::OK => {
@@ -1406,7 +1410,9 @@ impl Peer {
         if let Ok(new_stamp) = Stamp::of_path(dest) {
             cache.put(rel, new_stamp, hash.to_owned());
         }
-        item!("DELTA  {path}  ({reused} of {} bytes reused)", remote.size);
+        if !self.json_out.load(Ordering::Relaxed) {
+            item!("DELTA  {path}  ({reused} of {} bytes reused)", remote.size);
+        }
         Ok(())
     }
 
@@ -1538,7 +1544,7 @@ impl Peer {
             .json::<Offset>()?
             .offset;
             let offset = if offset > size { 0 } else { offset };
-            if offset > 0 && attempt == 0 {
+            if offset > 0 && attempt == 0 && !self.json_out.load(Ordering::Relaxed) {
                 item!("RESUME  {path}  ({offset} of {size} bytes kept)");
             }
             let mut input = File::open(file)?;
@@ -1625,7 +1631,9 @@ impl Peer {
                 .header("content-length", length)
                 .body(Body::sized(Counted(body), length)),
         )?;
-        item!("DELTA  {path}  ({reused} of {} bytes reused)", local.size);
+        if !self.json_out.load(Ordering::Relaxed) {
+            item!("DELTA  {path}  ({reused} of {} bytes reused)", local.size);
+        }
         Ok(())
     }
 
@@ -2150,6 +2158,14 @@ impl Peer {
         exclude_junk: bool,
         json_out: bool,
     ) -> Result<()> {
+        struct JsonGuard<'a>(&'a AtomicBool);
+        impl Drop for JsonGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+        self.json_out.store(json_out, Ordering::Relaxed);
+        let _json_guard = JsonGuard(&self.json_out);
         let tree = self.features().tree;
         let first = if tree {
             self.list_tree("")?

@@ -50,11 +50,12 @@ pub fn shown(path: &Path) -> String {
 pub const FEATURES: &str = "tree,range,resume,delta,small,trash,ping,media";
 /// Scoped single-file media stream ticket limits.
 const MEDIA_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
-const MEDIA_TICKET_CAP: usize = 64;
+const MEDIA_TICKET_CAP: usize = 256;
 
 struct MediaTicket {
     path: String,
     expires_at: Instant,
+    last_used: Instant,
 }
 /// Upload slots. A small file takes one; anything else takes `LARGE_SLOTS`, so
 /// four large uploads or 32 small ones can run at once.
@@ -673,7 +674,7 @@ async fn issue_media_ticket(
         if map.len() >= MEDIA_TICKET_CAP
             && let Some(oldest) = map
                 .iter()
-                .min_by_key(|(_, v)| v.expires_at)
+                .min_by_key(|(_, v)| v.last_used)
                 .map(|(k, _)| k.clone())
         {
             map.remove(&oldest);
@@ -683,6 +684,7 @@ async fn issue_media_ticket(
             MediaTicket {
                 path: verified_path,
                 expires_at: now + MEDIA_TICKET_TTL,
+                last_used: now,
             },
         );
     }
@@ -711,8 +713,12 @@ async fn stream_ticket(
             .media_tickets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match map.get(&ticket) {
-            Some(entry) if entry.expires_at > now => entry.path.clone(),
+        match map.get_mut(&ticket) {
+            Some(entry) if entry.expires_at > now => {
+                entry.last_used = now;
+                entry.expires_at = now + MEDIA_TICKET_TTL;
+                entry.path.clone()
+            }
             Some(_) => {
                 map.remove(&ticket);
                 return Err(DENIED);
@@ -990,6 +996,7 @@ async fn stream_inner(
     let reached_eof = start.saturating_add(count) == len;
     let idle = stats_share.idle;
     let handle = tokio::runtime::Handle::current();
+    let is_download = inline_mime.is_none();
     spawn_blocking(move || {
         let (completed, delivered) = pump(file, start, count, stamp, |item| {
             handle
@@ -999,7 +1006,7 @@ async fn stream_inner(
         stats_share
             .bytes_sent
             .fetch_add(delivered, Ordering::Relaxed);
-        if completed && reached_eof {
+        if completed && reached_eof && is_download {
             stats_share.downloads.fetch_add(1, Ordering::Relaxed);
             if let Some(once) = &stats_share.once {
                 once.notify_one();

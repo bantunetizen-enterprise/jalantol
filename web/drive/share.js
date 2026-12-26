@@ -181,6 +181,7 @@ el("start").onclick = () => task("Starting the share…", async () => {
   else if (stopVal && stopVal !== "once") options.auto_stop = stopVal;
   await invoke("start_share", { options });
   await refresh();
+  await loadSharePresets();
 });
 el("stop").onclick = el("lockedStop").onclick = () => task("Letting open transfers finish…", async () => {
   await invoke("stop_share");
@@ -190,6 +191,7 @@ el("unlock").onclick = () => task("Waiting for this computer's sign-in…", asyn
   await invoke("unlock");
   await refresh();
   await checkCliServices();
+  await loadSharePresets();
 });
 el("tailscale").onchange = firewall;
 el("keep").onchange = ready;

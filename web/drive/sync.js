@@ -433,8 +433,15 @@ async function openCompare(path) {
           const copyRel = await invoke("keep_both_conflict", { options: options(), path });
           watch();
           try {
-            report(await invoke("run_sync", { options: options(), dry: false, keep: "remote", path }), false);
-            el("message").textContent = `Saved your copy as ${copyRel} and kept the share's version.`;
+            const res = await invoke("run_sync", { options: options(), dry: false, keep: "remote", path });
+            report(res, false);
+            if (res?.ok && !(res.conflicts?.length)) {
+              el("message").textContent = `Saved your copy as ${copyRel} and kept the share's version.`;
+            } else {
+              const prev = el("message").textContent;
+              el("message").textContent = (prev ? prev + " " : "") + `(Your local copy was saved as ${copyRel}.)`;
+            }
+            loadSyncPresets().catch(() => {});
           } finally { unwatch(); }
         });
       };
@@ -520,8 +527,10 @@ if (el("compareClose")) el("compareClose").onclick = () => el("compareModal")?.c
 // The run reports its result through `watch`, also after leaving the page.
 async function sync(dry) {
   watch();
-  try { report(await invoke("run_sync", { options: options(), dry }), dry); }
-  finally { shown = true; unwatch(); }
+  try {
+    report(await invoke("run_sync", { options: options(), dry }), dry);
+    loadSyncPresets().catch(() => {});
+  } finally { shown = true; unwatch(); }
 }
 el("preview").onclick = () => task("Asking the share what would change…", () => sync(true));
 el("run").onclick = () => task("Syncing… Large folders take a while.", () => sync(false));
