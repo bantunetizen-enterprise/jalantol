@@ -126,9 +126,9 @@ This starts a **read-only** share. Keep the terminal open and the PC awake. Pres
   <img src="docs/screenshots/studio.png" width="80%" alt="A shared Studio folder in the browser, with two files ticked and a Download ZIP button">
 </p>
 
-Open the exact URL printed by the host in a browser and paste the access key from the same terminal. Click a folder to browse (or **ZIP** to download that folder in one click), click a file to download, or click **Preview** to inspect images, PDFs and text files inline. Tick several files or folders to download them as one ZIP. Search covers the current folder, or its subfolders too when you tick **Include subfolders in search** (press `/` to search, `Backspace` to go up, `Esc` to close preview or clear selection). Sort by name, size, or modification time. The folder is part of the address, so Back and refresh keep your place. The browser keeps the key for that tab until you close it, choose **Disconnect**, or sit idle for 30 minutes.
+Open the exact URL printed by the host in a browser and paste the access key from the same terminal. Click a folder to browse (or **ZIP** to download that folder in one click), click a file to download, or click **Preview** to inspect images (click to toggle 1:1 zoom), PDFs, text, audio and video inline with `←` / `→` gallery navigation. When a page contains multiple file types, category filter pills (**Images**, **Docs**, **Media**, **Other**) let you narrow the list in one click. Tick several files or folders to download them as one ZIP. Search covers the current folder, or its subfolders too when you tick **Include subfolders in search** (press `/` to search, `Backspace` to go up, `Esc` to close preview or clear selection). Sort by name, size, or modification time. The folder is part of the address, so Back and refresh keep your place. The browser keeps the key for that tab until you close it, choose **Disconnect**, or sit idle for 30 minutes.
 
-To send files or whole folders back, stop the host and restart it with `--write` (or `--drop-only` for a private upload-only inbox). Use the new key, then drag and drop files/folders or choose **Upload files** / **Upload folder**.
+To send files or whole folders back, stop the host and restart it with `--write` (or `--drop-only` for a private upload-only inbox). Use the new key, then drag and drop files/folders, paste a screenshot or text from your clipboard (`Ctrl+V` / `Cmd+V`), tap **Take photo** on a phone, click **Send note**, or choose **Upload files** / **Upload folder**.
 
 ```powershell
 .\jalantol.exe serve "D:\Studio" --tailscale --write
@@ -146,7 +146,7 @@ To send files or whole folders back, stop the host and restart it with `--write`
 
 ### Share from the desktop app
 
-Prefer not to use a terminal? From Jalantol 0.8.0, open `jalantol-desktop`, choose **Share a folder**, pick the folder and choose whether your Tailscale devices can reach it and whether they may upload. **Start sharing** shows the address and a fresh access key with **Copy** and **Open** buttons. **Stop sharing**, or **Quit and stop agent** in the tray, lets open transfers finish and makes the key useless. Closing the window keeps the share running: the tray shows it and can stop it after asking first. The computer stays awake while a folder is shared, also on battery; closing a laptop's lid can still put it to sleep. After 15 minutes without input (or the dashboard's own limit when Drive is set up) Jalantol locks: the share page hides the address and key until you unlock with this computer's sign-in, but **Stop sharing** still works. The key is also hidden again whenever the window loses focus. The app remembers the folder and options, never the key, unless you tick **Keep the same access key next time** (0.8.5): then the folder keeps its key in this computer's credential store, so devices that sync on a schedule keep working after the share restarts; untick it to retire that key. It refuses an entire drive and Jalantol's own data folder. On Windows, allow `jalantol.exe` through the firewall on private networks, or other devices cannot connect.
+Prefer not to use a terminal? From Jalantol 0.8.0, open `jalantol-desktop`, choose **Share a folder**, pick the folder and choose whether your Tailscale devices can reach it and whether they may upload (or enable **Drop-only inbox** and optional **Auto-stop** timer). **Start sharing** shows the address, a scannable **QR** code, live transfer stats & countdown, **Copy**, **Invite** (key-free share message), **Sync cmd**, **Open** buttons, and a hidden access key. **Stop sharing**, or **Quit and stop agent** in the tray, lets open transfers finish and makes the key useless. Closing the window keeps the share running: the tray shows it and can stop it after asking first. The computer stays awake while a folder is shared, also on battery; closing a laptop's lid can still put it to sleep. After 15 minutes without input (or the dashboard's own limit when Drive is set up) Jalantol locks: the share page hides the address and key until you unlock with this computer's sign-in, but **Stop sharing** still works. The key is also hidden again whenever the window loses focus. The app remembers the folder and options, never the key, unless you tick **Keep the same access key next time** (0.8.5): then the folder keeps its key in this computer's credential store, so devices that sync on a schedule keep working after the share restarts; untick it to retire that key. It refuses an entire drive and Jalantol's own data folder. On Windows, allow `jalantol.exe` through the firewall on private networks, or other devices cannot connect.
 
 <p align="center">
   <img src="docs/screenshots/desktop-share.png" width="90%" alt="The desktop app sharing a folder on Tailscale, with its address, a hidden access key and a Stop sharing button">
@@ -271,12 +271,17 @@ Use `jalantol devices` to see your Tailscale peers. The **online** label describ
 In these shell examples, replace `studio-pc` with the verified host name or Tailscale IPv4 address. Add a port if you changed the default of `7433`. Use forward slashes for remote paths.
 
 ```sh
-jalantol devices
+jalantol devices --scan
 PC=studio-pc
 
-jalantol ls "$PC"
+jalantol ping "$PC"                            # measure latency & speed (detects Tailscale DERP relays)
+jalantol ls "$PC" --human
 jalantol get "$PC" "Shot list.csv" ./shots.csv
 jalantol send "$PC" ./preview.jpg "Inbox/preview.jpg"
+
+# Stream directly through stdin / stdout (SHA-256 verified)
+dmesg | jalantol send "$PC" - "logs/dmesg.txt"
+jalantol get "$PC" "logs/dmesg.txt" - | tail -n 50
 ```
 
 The CLI prompts for the host key without showing what you type (from 0.8.1; earlier releases echo it). For repeated transfers, you can supply the key through the environment.
@@ -379,9 +384,9 @@ jalantol sync "$PC" ~/datasets --dry-run
 jalantol sync "$PC" ~/datasets
 ```
 
-The desktop app (0.8.5) runs the same syncs from its **Sync a folder** page, with **Keep mine** and **Keep theirs** for conflicts and an hourly schedule.
+The desktop app (0.8.5) runs the same syncs from its **Sync a folder** page, with **Test link** speed checks, **Compare** side-by-side conflict previews, **Keep mine** / **Keep theirs** (single or bulk), **Skip OS & build junk**, `.jalantol-trash` restore, and background scheduling.
 
-By default, Jalantol adds missing files, skips differing copies, and keeps extra files at the destination. **Deletions never propagate**, except in a two-way sync with `--delete` (below).
+By default, Jalantol adds missing files, skips differing copies, and keeps extra files at the destination. **Deletions never propagate**, except in a two-way sync with `--delete` (below). Drop a `.jalantolignore` file into a synced folder (one glob or folder pattern per line, e.g. `*.log`, `build/`) or pass `--exclude PATTERN` / `--exclude-junk` to skip OS metadata (`Thumbs.db`, `desktop.ini`) and build artifacts (`node_modules/`, `target/`, `__pycache__/`).
 
 | Goal | Command |
 | --- | --- |

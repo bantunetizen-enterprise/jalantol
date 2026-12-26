@@ -693,7 +693,7 @@ impl IgnoreRules {
         if let Ok(file) = File::open(root.join(".jalantolignore")) {
             let mut raw = String::new();
             if file.take(256 * 1024).read_to_string(&mut raw).is_ok() {
-                for line in raw.lines() {
+                for line in raw.strip_prefix('\u{FEFF}').unwrap_or(&raw).lines() {
                     out.push(line);
                 }
             }
@@ -750,18 +750,14 @@ impl IgnoreRules {
         for rule in &self.rules {
             let pat = rule.pattern.as_bytes();
             if rule.has_slash {
-                if rule.dir_only {
-                    if is_dir && glob_match(pat, rel.as_bytes()) {
+                if (!rule.dir_only || is_dir) && glob_match(pat, rel.as_bytes()) {
+                    return true;
+                }
+                // Match any file inside an ignored directory prefix (with or without trailing `/`).
+                for (idx, _) in rel.match_indices('/') {
+                    if glob_match(pat, &rel.as_bytes()[..idx]) {
                         return true;
                     }
-                    // Also match any file inside an ignored directory prefix.
-                    for (idx, _) in rel.match_indices('/') {
-                        if glob_match(pat, &rel.as_bytes()[..idx]) {
-                            return true;
-                        }
-                    }
-                } else if glob_match(pat, rel.as_bytes()) {
-                    return true;
                 }
             } else {
                 // Segment match: a dir-only rule matches any directory segment (or this entry if dir).
@@ -2282,16 +2278,17 @@ mod tests {
         let d = tempfile::tempdir()?;
         fs::write(
             d.path().join(".jalantolignore"),
-            "# comment\n*.log\nbuild/\ndocs/draft-*.md\n",
+            "\u{FEFF}*.log\n# comment\nbuild/\ndocs/drafts\ndocs/draft-*.md\n",
         )?;
         fs::create_dir_all(d.path().join("node_modules/pkg"))?;
         fs::create_dir_all(d.path().join("build"))?;
-        fs::create_dir_all(d.path().join("docs"))?;
+        fs::create_dir_all(d.path().join("docs/drafts"))?;
         fs::write(d.path().join("keep.txt"), "ok")?;
         fs::write(d.path().join("debug.log"), "skip")?;
         fs::write(d.path().join("thumbs.db"), "skip")?;
         fs::write(d.path().join("node_modules/pkg/index.js"), "skip")?;
         fs::write(d.path().join("build/out.bin"), "skip")?;
+        fs::write(d.path().join("docs/drafts/wip.md"), "skip")?;
         fs::write(d.path().join("docs/draft-1.md"), "skip")?;
         fs::write(d.path().join("docs/final.md"), "ok")?;
         fs::write(d.path().join("extra.bak"), "skip")?;
@@ -2304,6 +2301,8 @@ mod tests {
         assert!(rules.is_ignored("node_modules/pkg/index.js", false));
         assert!(rules.is_ignored("build", true));
         assert!(rules.is_ignored("build/out.bin", false));
+        assert!(rules.is_ignored("docs/drafts", true));
+        assert!(rules.is_ignored("docs/drafts/wip.md", false));
         assert!(rules.is_ignored("docs/draft-1.md", false));
         assert!(rules.is_ignored("extra.bak", false));
         assert!(!rules.is_ignored("keep.txt", false));

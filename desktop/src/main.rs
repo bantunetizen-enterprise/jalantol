@@ -2885,7 +2885,13 @@ async fn compare_conflict(
         };
 
         let local_text = if local_size <= MAX_PREVIEW {
-            std::fs::read(&local_real).ok().and_then(|b| to_text(&b))
+            std::fs::File::open(&local_real).ok().and_then(|f| {
+                let mut buf = Vec::new();
+                f.take(MAX_PREVIEW + 1).read_to_end(&mut buf).ok()?;
+                (buf.len() as u64 <= MAX_PREVIEW)
+                    .then(|| to_text(&buf))
+                    .flatten()
+            })
         } else {
             None
         };
