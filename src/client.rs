@@ -780,7 +780,7 @@ impl Peer {
         first: Listing,
         local: &Listing,
         ignore: Option<&files::IgnoreRules>,
-    ) -> Result<Listing> {
+    ) -> Result<(Listing, usize)> {
         let files: BTreeMap<&str, &files::Entry> = local
             .entries
             .iter()
@@ -815,6 +815,7 @@ impl Peer {
         };
         let mut pending = vec![(String::new(), first)];
         let mut requests = 1;
+        let mut excluded = 0usize;
         while let Some((dir, listing)) = pending.pop() {
             out.skipped += listing.skipped;
             out.unreadable.extend(listing.unreadable);
@@ -830,6 +831,7 @@ impl Peer {
                     entry.path
                 );
                 if ignore.is_some_and(|rules| rules.is_ignored(&entry.path, entry.dir)) {
+                    excluded += 1;
                     continue;
                 }
                 if !entry.dir {
@@ -846,7 +848,7 @@ impl Peer {
         if std::env::var_os("JALANTOL_DEBUG").is_some() {
             eprintln!("Merkle comparison: {requests} listing requests");
         }
-        Ok(out)
+        Ok((out, excluded))
     }
 
     pub fn ls(&self, path: &str, human: bool) -> Result<()> {
@@ -2139,17 +2141,19 @@ impl Peer {
             };
             (folder.to_owned(), local, HashCache::memory())
         };
-        let mut remote = match first.tree {
-            Some(_) if local.entries.is_empty() && ignore_ref.is_none() => self.list("", true)?,
+        let (mut remote, mut excluded_remote) = match first.tree {
+            Some(_) if local.entries.is_empty() && ignore_ref.is_none() => {
+                (self.list("", true)?, 0)
+            }
             Some(_) => self.descend(first, &local, ignore_ref)?,
-            None => first,
+            None => (first, 0),
         };
         if let Some(rules) = ignore_ref {
             let before = remote.entries.len();
             remote.entries.retain(|e| !rules.is_ignored(&e.path, e.dir));
-            let dropped = before - remote.entries.len();
-            if dropped > 0 {
-                eprintln!("Excluded {dropped} remote entries via ignore rules");
+            excluded_remote += before - remote.entries.len();
+            if excluded_remote > 0 {
+                eprintln!("Excluded {excluded_remote} remote entries via ignore rules");
             }
         }
         if !dry_run {

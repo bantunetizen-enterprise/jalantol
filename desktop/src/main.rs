@@ -262,14 +262,18 @@ fn run_bounded_bytes(
     let out = child.stdout.take().map(|pipe| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.take(cap).read_to_end(&mut buf);
+            let mut limited = pipe.take(cap);
+            let _ = limited.read_to_end(&mut buf);
+            let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
             buf
         })
     });
     let err = child.stderr.take().map(|pipe| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            let mut limited = pipe.take(64 * 1024);
+            let _ = limited.read_to_end(&mut buf);
+            let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
             String::from_utf8_lossy(&buf).into_owned()
         })
     });
@@ -305,7 +309,9 @@ fn run_bounded(mut cmd: Command, limit: Duration) -> Result<Output> {
                 return String::new();
             };
             let mut buf = Vec::new();
-            let _ = pipe.take(1 << 20).read_to_end(&mut buf);
+            let mut limited = pipe.take(1 << 20);
+            let _ = limited.read_to_end(&mut buf);
+            let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
             String::from_utf8_lossy(&buf).into_owned()
         })
     };
@@ -491,7 +497,7 @@ mod awake {
 }
 #[cfg(not(windows))]
 mod awake {
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Stdio};
     use std::time::{Duration, Instant};
     /// An inhibitor process that also ends on its own when the share exits.
     pub struct Awake(Child);
@@ -2886,9 +2892,27 @@ async fn compare_conflict(
         let remote_text = if local_text.is_some() && remote_size.is_some_and(|s| s <= MAX_PREVIEW) {
             let mut get_cmd = executable()?;
             get_cmd.args(["get", &host, &rel, "-"]);
-            let (ok, raw, _) =
+            let (ok, raw, err_out) =
                 run_bounded_bytes(get_cmd, Duration::from_secs(15), MAX_PREVIEW + 1)?;
-            if ok { to_text(&raw) } else { None }
+            if !ok {
+                let line = err_out
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_start_matches("Error: ");
+                return Err(if line.is_empty() {
+                    "Could not fetch the remote file for comparison.".into()
+                } else {
+                    redact(line)
+                });
+            }
+            if raw.len() as u64 <= MAX_PREVIEW {
+                to_text(&raw)
+            } else {
+                None
+            }
         } else {
             None
         };
