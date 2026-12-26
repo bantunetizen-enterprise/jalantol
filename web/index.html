@@ -63,6 +63,7 @@
         <button id="takePhoto" hidden>Take photo</button>
         <button id="uploadFolder" hidden><svg class="icon"><use href="#folder"/></svg>Upload folder</button>
         <button id="sendNote" hidden>Send note</button>
+        <button id="recordVoice" hidden>Voice note</button>
       </div>
       <input id="picker" type="file" multiple hidden>
       <input id="cameraPicker" type="file" accept="image/*" capture="environment" hidden>
@@ -96,7 +97,7 @@
     <p id="status" role="status"></p>
     <div class="panel card" id="filePanel">
       <div class="bar" id="panelHead"><nav id="crumbs" aria-label="Folder path"></nav>
-        <button id="all">Select page</button><button id="reload" title="Refresh" aria-label="Refresh"><svg class="icon"><use href="#refresh"/></svg></button>
+        <button id="viewMode" title="Switch list/grid view">Grid</button><button id="all">Select page</button><button id="reload" title="Refresh" aria-label="Refresh"><svg class="icon"><use href="#refresh"/></svg></button>
       </div>
       <div id="selection" class="bar" hidden>
         <strong id="selected" role="status"></strong>
@@ -113,6 +114,32 @@
     <form id="save" method="post" action="/download" hidden><input name="path"><input name="key" type="password" autocomplete="off"></form>
     <form id="archive" method="post" action="/archive" hidden><input name="paths"><input name="key" type="password" autocomplete="off"></form>
   </section>
+  <div id="dropOverlay" class="drop-overlay" hidden aria-hidden="true">
+    <div class="drop-card"><strong>Drop files or folders to upload</strong><small id="dropTarget"></small></div>
+  </div>
+  <div id="miniPlayer" class="mini-player" hidden role="region" aria-label="Audio player">
+    <strong id="miniTitle"></strong>
+    <audio id="miniAudio" controls preload="metadata"></audio>
+    <div class="mini-controls">
+      <button type="button" id="miniBack" title="Back 10 seconds">−10s</button>
+      <button type="button" id="miniFwd" title="Forward 10 seconds">+10s</button>
+      <button type="button" id="miniSpeed" title="Playback speed">1×</button>
+      <button type="button" id="miniClose" title="Close audio player" aria-label="Close audio player">✕</button>
+    </div>
+  </div>
+  <dialog id="voiceModal" aria-labelledby="voiceTitle">
+    <div class="bar preview-head">
+      <strong id="voiceTitle">Record voice note</strong>
+      <button type="button" id="voiceCancel">Cancel</button>
+    </div>
+    <div class="note-body voice-body">
+      <div class="voice-status"><span class="rec-dot" aria-hidden="true"></span><strong id="voiceTimer">00:00</strong><small id="voiceHint">Recording private Opus audio…</small></div>
+      <canvas id="voiceMeter" width="360" height="44" aria-hidden="true"></canvas>
+      <div class="upload-actions note-actions">
+        <button type="button" id="voiceStop" class="primary">Stop &amp; send</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="previewModal" aria-labelledby="previewTitle">
     <div class="bar preview-head">
       <strong id="previewTitle"></strong>

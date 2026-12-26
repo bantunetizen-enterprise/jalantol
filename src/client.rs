@@ -1655,6 +1655,7 @@ impl Peer {
         root: &Path,
         jobs: &[Job],
         cache: &HashCache,
+        json_out: bool,
         done: impl Fn(&Job) + Sync,
     ) -> Vec<String> {
         let failures = Mutex::new(vec![]);
@@ -1727,7 +1728,7 @@ impl Peer {
             }
         });
         let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before);
-        if moved > 0 {
+        if moved > 0 && !json_out {
             let seconds = began.elapsed().as_secs_f64();
             println!(
                 "Transferred {} in {seconds:.1} s ({}/s)",
@@ -1817,6 +1818,7 @@ impl Peer {
         cache: &HashCache,
         max_change: Option<u8>,
         options: &TwoWay,
+        json_out: bool,
     ) -> Result<()> {
         type Hashes = BTreeMap<String, String>;
         fn hashes(list: Listing) -> Result<(Hashes, HashMap<String, u64>)> {
@@ -1857,6 +1859,8 @@ impl Peer {
         // Printed once --max-change allows the run, so a stopped run does not
         // list transfers as if they had happened.
         let mut plan = vec![];
+        let mut json_items: Vec<serde_json::Value> = vec![];
+        let mut conflict_paths: Vec<String> = vec![];
         let mut used = HashSet::new();
         let (mut sent, mut received, mut conflicts) = (0, 0, 0);
         let restored = "deletions are not synced without --delete";
@@ -1865,8 +1869,11 @@ impl Peer {
             let here = local.get(path);
             let there = remote.get(path);
             if !(here.is_some() && there.is_some()) && collides(path, &clashes) {
-                println!("CONFLICT  {path}  (name differs only by case or Unicode form)");
+                if !json_out {
+                    println!("CONFLICT  {path}  (name differs only by case or Unicode form)");
+                }
                 conflicts += 1;
+                conflict_paths.push(path.clone());
                 if let Some(b) = baseline {
                     next.insert(path.clone(), b.clone());
                 }
@@ -1899,10 +1906,19 @@ impl Peer {
                     };
                     match baseline {
                         Some(b) if b == a && options.delete => {
-                            plan.push(format!(
-                                "DELETE  {path}  ({deleted}; moved to the trash {})",
+                            let del_note = format!(
+                                "{deleted}; moved to the trash {}",
                                 if push { "here" } else { "on the share" }
-                            ));
+                            );
+                            plan.push(format!("DELETE  {path}  ({del_note})"));
+                            if json_out {
+                                json_items.push(serde_json::json!({
+                                    "action": "DELETE",
+                                    "path": path,
+                                    "size": 0,
+                                    "note": del_note,
+                                }));
+                            }
                             deletions.push(Deletion {
                                 path: path.clone(),
                                 here: push,
@@ -1939,8 +1955,11 @@ impl Peer {
                             "  (conflict: keeping the share's version)".into(),
                         )
                     } else {
-                        println!("CONFLICT  {path}  (both versions kept)");
+                        if !json_out {
+                            println!("CONFLICT  {path}  (both versions kept)");
+                        }
                         conflicts += 1;
+                        conflict_paths.push(path.clone());
                         // Keep a conflict unresolved until both contents agree.
                         continue;
                     }
@@ -1960,12 +1979,21 @@ impl Peer {
                 next.insert(path.clone(), b.clone());
             }
             let sizes = if push { &local_sizes } else { &remote_sizes };
+            let fsize = sizes.get(path).copied().unwrap_or_default();
+            if json_out {
+                json_items.push(serde_json::json!({
+                    "action": direction,
+                    "path": path,
+                    "size": fsize,
+                    "note": note.trim(),
+                }));
+            }
             jobs.push(Job {
                 path: path.clone(),
                 push,
                 hash: hash.clone(),
                 old: old.cloned(),
-                size: sizes.get(path).copied().unwrap_or_default(),
+                size: fsize,
             });
         }
         for (list, here) in [(&options.keep_local, true), (&options.keep_remote, false)] {
@@ -1994,9 +2022,13 @@ impl Peer {
         if allowed.is_err() && !dry {
             return allowed;
         }
-        for line in &plan {
-            item!("{line}");
+        if !json_out {
+            for line in &plan {
+                item!("{line}");
+            }
         }
+        let began = Instant::now();
+        let before_moved = MOVED.load(Ordering::Relaxed);
         let mut failures = vec![];
         if !dry {
             crate::state::create(root)?;
@@ -2020,7 +2052,7 @@ impl Peer {
             }
             let progress = Mutex::new((next, Instant::now()));
             let saving = AtomicBool::new(false);
-            failures.extend(self.run(root, &jobs, cache, |job| {
+            failures.extend(self.run(root, &jobs, cache, json_out, |job| {
                 let snapshot = {
                     let mut guard = progress.lock().unwrap_or_else(PoisonError::into_inner);
                     let (map, saved) = &mut *guard;
@@ -2052,24 +2084,43 @@ impl Peer {
                 let _ = files::empty_trash_ambient(root, files::TRASH_DAYS);
             }
         }
-        let mut summary = if dry {
-            format!("Plan: {sent} to send, {received} to receive")
+        if json_out {
+            let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before_moved);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "mode": "two-way",
+                    "dry_run": dry,
+                    "sent": sent,
+                    "received": received,
+                    "deleted": deletions.len(),
+                    "conflicts": conflict_paths,
+                    "failures": failures,
+                    "items": json_items,
+                    "moved_bytes": moved,
+                    "seconds": (began.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                })
+            );
         } else {
-            format!("Sync: {sent} sent, {received} received")
-        };
-        if !deletions.is_empty() {
-            let n = deletions.len();
-            summary += &if dry {
-                format!(", {n} to delete")
+            let mut summary = if dry {
+                format!("Plan: {sent} to send, {received} to receive")
             } else {
-                format!(", {n} deleted")
+                format!("Sync: {sent} sent, {received} received")
             };
+            if !deletions.is_empty() {
+                let n = deletions.len();
+                summary += &if dry {
+                    format!(", {n} to delete")
+                } else {
+                    format!(", {n} deleted")
+                };
+            }
+            summary += &format!(", {}", count(conflicts, "conflict", "conflicts"));
+            if !failures.is_empty() {
+                summary += &format!(", {} failed", failures.len());
+            }
+            println!("{summary}");
         }
-        summary += &format!(", {}", count(conflicts, "conflict", "conflicts"));
-        if !failures.is_empty() {
-            summary += &format!(", {} failed", failures.len());
-        }
-        println!("{summary}");
         allowed?;
         ensure!(
             failures.is_empty(),
@@ -2097,6 +2148,7 @@ impl Peer {
         max_change: Option<u8>,
         excludes: &[String],
         exclude_junk: bool,
+        json_out: bool,
     ) -> Result<()> {
         let tree = self.features().tree;
         let first = if tree {
@@ -2171,10 +2223,12 @@ impl Peer {
             }
         }
         let result = if let Some(options) = two_way {
-            self.reconcile(&root, local, remote, dry_run, &cache, max_change, options)
+            self.reconcile(
+                &root, local, remote, dry_run, &cache, max_change, options, json_out,
+            )
         } else {
             self.one_way(
-                &root, local, remote, push, replace, dry_run, &cache, max_change,
+                &root, local, remote, push, replace, dry_run, &cache, max_change, json_out,
             )
         };
         if !dry_run {
@@ -2194,6 +2248,7 @@ impl Peer {
         dry_run: bool,
         cache: &HashCache,
         max_change: Option<u8>,
+        json_out: bool,
     ) -> Result<()> {
         let (src, dst) = if push {
             (local, remote)
@@ -2217,6 +2272,7 @@ impl Peer {
         let mut jobs = vec![];
         // Printed once --max-change allows the run.
         let mut plan = vec![];
+        let mut json_items: Vec<serde_json::Value> = vec![];
         for entry in src.entries {
             let path = entry.path;
             let hash = entry.hash.context("missing source hash")?;
@@ -2226,17 +2282,28 @@ impl Peer {
                 continue;
             }
             if old.is_none() && collides(&path, &clashes) {
-                println!("SKIP collision  {path}  (name differs only by case or Unicode form)");
+                if !json_out {
+                    println!("SKIP collision  {path}  (name differs only by case or Unicode form)");
+                }
                 skipped += 1;
                 continue;
             }
             if old.is_some() && !replace {
-                println!("SKIP changed  {path}");
+                if !json_out {
+                    println!("SKIP changed  {path}");
+                }
                 skipped += 1;
                 continue;
             }
             let action = if old.is_some() { "UPDATE" } else { "ADD" };
             plan.push(format!("{action}  {path}  ({})", size(entry.size)));
+            if json_out {
+                json_items.push(serde_json::json!({
+                    "action": action,
+                    "path": path,
+                    "size": entry.size,
+                }));
+            }
             jobs.push(Job {
                 old: old.cloned(),
                 path,
@@ -2258,26 +2325,48 @@ impl Peer {
         if allowed.is_err() && !dry_run {
             return allowed;
         }
-        for line in &plan {
-            item!("{line}");
+        if !json_out {
+            for line in &plan {
+                item!("{line}");
+            }
         }
+        let began = Instant::now();
+        let before_moved = MOVED.load(Ordering::Relaxed);
         let failures = if dry_run {
             vec![]
         } else {
-            self.run(root, &jobs, cache, |_| {})
+            self.run(root, &jobs, cache, json_out, |_| {})
         };
-        let mut summary = if dry_run {
-            format!("Plan: {} to copy", jobs.len())
+        if json_out {
+            let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before_moved);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "mode": if push { "push" } else { "pull" },
+                    "dry_run": dry_run,
+                    "copied": if dry_run { jobs.len() } else { jobs.len() - failures.len() },
+                    "identical": same,
+                    "skipped": skipped,
+                    "failures": failures,
+                    "items": json_items,
+                    "moved_bytes": moved,
+                    "seconds": (began.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                })
+            );
         } else {
-            format!("Sync: {} copied", jobs.len() - failures.len())
-        };
-        summary += &format!(", {same} identical, {skipped} skipped");
-        if !failures.is_empty() {
-            summary += &format!(", {} failed", failures.len());
-        }
-        println!("{summary}");
-        if skipped > 0 && !replace {
-            eprintln!("Use --replace to update changed files from the source.")
+            let mut summary = if dry_run {
+                format!("Plan: {} to copy", jobs.len())
+            } else {
+                format!("Sync: {} copied", jobs.len() - failures.len())
+            };
+            summary += &format!(", {same} identical, {skipped} skipped");
+            if !failures.is_empty() {
+                summary += &format!(", {} failed", failures.len());
+            }
+            println!("{summary}");
+            if skipped > 0 && !replace {
+                eprintln!("Use --replace to update changed files from the source.")
+            }
         }
         allowed?;
         ensure!(

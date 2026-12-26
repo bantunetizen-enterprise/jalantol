@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use axum::{
     Form, Json, Router,
     body::{Body, Bytes},
-    extract::{Query, Request, State},
+    extract::{Path as AxumPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::Response,
@@ -24,7 +24,7 @@ use std::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -47,7 +47,15 @@ pub fn shown(path: &Path) -> String {
 
 /// Advertised on every response so newer clients can use optional protocol
 /// features while older peers keep working.
-pub const FEATURES: &str = "tree,range,resume,delta,small,trash,ping";
+pub const FEATURES: &str = "tree,range,resume,delta,small,trash,ping,media";
+/// Scoped single-file media stream ticket limits.
+const MEDIA_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
+const MEDIA_TICKET_CAP: usize = 64;
+
+struct MediaTicket {
+    path: String,
+    expires_at: Instant,
+}
 /// Upload slots. A small file takes one; anything else takes `LARGE_SLOTS`, so
 /// four large uploads or 32 small ones can run at once.
 const UPLOAD_SLOTS: u32 = 32;
@@ -96,6 +104,7 @@ struct Share {
     /// This share's identity on this computer, sent with every listing.
     uid: Option<String>,
     chunks: std::sync::Mutex<VecDeque<(String, Stamp, files::Chunks)>>,
+    media_tickets: std::sync::Mutex<HashMap<String, MediaTicket>>,
     idle: Duration,
 }
 type Shared = Arc<Share>;
@@ -193,6 +202,7 @@ pub async fn serve(
         uploads: Arc::new(Semaphore::new(UPLOAD_SLOTS as usize)),
         locks: LockMap::default(),
         chunks: Default::default(),
+        media_tickets: Default::default(),
         idle: Duration::from_secs(idle),
     });
     let key = match fixed {
@@ -317,6 +327,8 @@ pub async fn serve(
         .route("/delta", post(delta))
         .route("/download", post(browser_download))
         .route("/archive", post(web::archive))
+        .route("/media-ticket", post(issue_media_ticket))
+        .route("/stream/{ticket}", get(stream_ticket))
         .layer(web::compression())
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state.clone());
@@ -405,17 +417,19 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Result<Resp
             "Use the address printed by Jalantol",
         ));
     }
-    if !matches!(
-        req.uri().path(),
-        "/" | "/app.js"
-            | "/hash-worker.js"
-            | "/style.css"
-            | "/tokens.css"
-            | "/components.css"
-            | "/favicon.svg"
-            | "/download"
-            | "/archive"
-    ) {
+    if !req.uri().path().starts_with("/stream/")
+        && !matches!(
+            req.uri().path(),
+            "/" | "/app.js"
+                | "/hash-worker.js"
+                | "/style.css"
+                | "/tokens.css"
+                | "/components.css"
+                | "/favicon.svg"
+                | "/download"
+                | "/archive"
+        )
+    {
         let key = bearer(headers).ok_or(DENIED)?;
         if !bool::from(s.token.as_bytes().ct_eq(key.as_bytes())) {
             return Err(DENIED);
@@ -599,6 +613,126 @@ async fn browser_download(
     stream(s, body.path, HeaderMap::new(), false).await
 }
 
+/// Safe inline media MIME type by extension (never returns HTML or JS).
+fn media_mime(path: &str) -> &'static str {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "ogg" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+#[derive(Deserialize)]
+struct MediaTicketRequest {
+    path: String,
+}
+
+/// Issues a short-lived, single-file, path-bound stream ticket for native `<audio>`/`<video>`/`<img>` Range playback.
+async fn issue_media_ticket(
+    State(s): State<Shared>,
+    Json(body): Json<MediaTicketRequest>,
+) -> Result<Json<serde_json::Value>, Failure> {
+    if s.drop_only {
+        return Err(DROP_ONLY);
+    }
+    let share = s.clone();
+    let path = body.path;
+    let verified_path = blocking(move || {
+        open(&share, &path)?;
+        Ok(path)
+    })
+    .await?;
+    let mut raw = [0u8; 24];
+    getrandom::fill(&mut raw).map_err(|_| IO_ERROR)?;
+    let ticket = hex::encode(raw);
+    let mime = media_mime(&verified_path);
+    let now = Instant::now();
+    {
+        let mut map = s
+            .media_tickets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= MEDIA_TICKET_CAP
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(
+            ticket.clone(),
+            MediaTicket {
+                path: verified_path,
+                expires_at: now + MEDIA_TICKET_TTL,
+            },
+        );
+    }
+    Ok(Json(serde_json::json!({
+        "ticket": ticket,
+        "mime": mime,
+        "ttl_secs": MEDIA_TICKET_TTL.as_secs(),
+    })))
+}
+
+async fn stream_ticket(
+    State(s): State<Shared>,
+    AxumPath(ticket): AxumPath<String>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    if s.drop_only {
+        return Err(DROP_ONLY);
+    }
+    if ticket.len() != 48 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DENIED);
+    }
+    let path = {
+        let now = Instant::now();
+        let mut map = s
+            .media_tickets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match map.get(&ticket) {
+            Some(entry) if entry.expires_at > now => entry.path.clone(),
+            Some(_) => {
+                map.remove(&ticket);
+                return Err(DENIED);
+            }
+            None => return Err(DENIED),
+        }
+    };
+    crate::awake::touch();
+    let mime = media_mime(&path);
+    stream_inner(
+        s,
+        path,
+        headers,
+        method == axum::http::Method::HEAD,
+        Some(mime),
+        false,
+    )
+    .await
+}
+
 async fn download(
     State(s): State<Shared>,
     method: axum::http::Method,
@@ -716,9 +850,17 @@ fn pump(
     let mut left = count;
     let mut sent = 0u64;
     let mut held: Option<Bytes> = None;
+    // Reuse one read buffer across the entire transfer instead of zero-filling
+    // a new 256 KiB Vec on every chunk; use 512 KiB chunks for large streams.
+    let chunk_cap = if count >= 4 * 1024 * 1024 {
+        512 * 1024
+    } else {
+        256 * 1024
+    };
+    let mut buf = vec![0u8; count.min(chunk_cap) as usize];
     while left > 0 {
-        let mut buf = vec![0; left.min(256 * 1024) as usize];
-        let n = match file.read(&mut buf) {
+        let want = left.min(buf.len() as u64) as usize;
+        let n = match file.read(&mut buf[..want]) {
             Ok(0) => {
                 send(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -733,9 +875,8 @@ fn pump(
                 return (false, sent);
             }
         };
-        buf.truncate(n);
         left -= n as u64;
-        if let Some(previous) = held.replace(Bytes::from(buf)) {
+        if let Some(previous) = held.replace(Bytes::copy_from_slice(&buf[..n])) {
             let chunk_len = previous.len() as u64;
             if !send(Ok(previous)) {
                 return (false, sent);
@@ -763,13 +904,33 @@ async fn stream(
     headers: HeaderMap,
     head_only: bool,
 ) -> Result<Response, Failure> {
+    // Skip blocking full-file SHA-256 on uncached plain Range reads that have
+    // no hash preconditions, so media/range clients get instant TTFB.
+    let hash_on_demand = !(headers.contains_key(header::RANGE)
+        && !headers.contains_key(header::IF_MATCH)
+        && !headers.contains_key(header::IF_RANGE));
+    stream_inner(s, path, headers, head_only, None, hash_on_demand).await
+}
+
+async fn stream_inner(
+    s: Shared,
+    path: String,
+    headers: HeaderMap,
+    head_only: bool,
+    inline_mime: Option<&'static str>,
+    hash_on_demand: bool,
+) -> Result<Response, Failure> {
     if s.drop_only {
         return Err(DROP_ONLY);
     }
     let stats_share = s.clone();
     let (file, stamp, hash, path) = blocking(move || {
         let (mut file, stamp) = open(&s, &path)?;
-        let hash = digest(&s, &path, &mut file, &stamp);
+        let hash = if hash_on_demand {
+            digest(&s, &path, &mut file, &stamp)
+        } else {
+            s.cache.get(&path, &stamp)
+        };
         Ok((file, stamp, hash, path))
     })
     .await?;
@@ -780,7 +941,10 @@ async fn stream(
     let len = stamp.size;
     let mut response = Response::builder()
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_TYPE, "application/octet-stream");
+        .header(
+            header::CONTENT_TYPE,
+            inline_mime.unwrap_or("application/octet-stream"),
+        );
     if let (Some(hash), Some(etag)) = (&hash, &etag) {
         let raw = hex::decode(hash).unwrap_or_default();
         response = response
@@ -811,11 +975,13 @@ async fn stream(
         }
     };
     let name = utf8_percent_encode(path.rsplit('/').next().unwrap(), NON_ALPHANUMERIC);
+    let disposition = if inline_mime.is_some() {
+        format!("inline; filename*=UTF-8''{name}")
+    } else {
+        format!("attachment; filename*=UTF-8''{name}")
+    };
     let response = response
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename*=UTF-8''{name}"),
-        )
+        .header(header::CONTENT_DISPOSITION, disposition)
         .header(header::CONTENT_LENGTH, count);
     if head_only {
         return Ok(response.body(Body::empty()).unwrap());

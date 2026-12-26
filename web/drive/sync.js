@@ -209,9 +209,11 @@ async function refresh() {
     if (el("compareLocal")) el("compareLocal").textContent = "";
     if (el("compareRemote")) el("compareRemote").textContent = "";
     if (el("compareMeta")) el("compareMeta").replaceChildren();
+    if (el("syncPresets")) { el("syncPresets").replaceChildren(); el("syncPresets").hidden = true; }
     if (el("tailscaleHosts")) el("tailscaleHosts").replaceChildren();
     return;
   }
+  loadSyncPresets();
   if (el("tailscaleHosts") && !el("tailscaleHosts").children.length) loadTailscaleDevices();
   if (state.running) watch();
   else if (state.last && !shown) { shown = true; report(state.last, !!state.last.dry); }
@@ -319,6 +321,67 @@ function fmtSize(n) {
   while (v >= 1024 && i < 4) { v /= 1024; i++; }
   return (i ? v.toFixed(1) : String(v)) + " " + ["B", "KB", "MB", "GB", "TB"][i];
 }
+function computeLineDiff(aText, bText) {
+  const a = (aText || "").split(/\r?\n/);
+  const b = (bText || "").split(/\r?\n/);
+  // Cap LCS DP matrix at 300x300 lines to keep UI instant; fall back to index compare past that.
+  if (a.length <= 300 && b.length <= 300) {
+    const m = a.length, n = b.length;
+    const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const left = [], right = [];
+    let i = 0, j = 0;
+    while (i < m || j < n) {
+      if (i < m && j < n && a[i] === b[j]) {
+        left.push({ kind: "same", num: i + 1, text: a[i] });
+        right.push({ kind: "same", num: j + 1, text: b[j] });
+        i++; j++;
+      } else if (j < n && (i === m || dp[i][j + 1] >= dp[i + 1][j])) {
+        left.push({ kind: "gap", num: "", text: "" });
+        right.push({ kind: "add", num: j + 1, text: b[j] });
+        j++;
+      } else {
+        left.push({ kind: "del", num: i + 1, text: a[i] });
+        right.push({ kind: "gap", num: "", text: "" });
+        i++;
+      }
+    }
+    return { left, right };
+  }
+  const max = Math.max(a.length, b.length), left = [], right = [];
+  for (let i = 0; i < max; i++) {
+    const same = a[i] === b[i];
+    left.push({ kind: same ? "same" : a[i] === undefined ? "gap" : "del", num: a[i] === undefined ? "" : i + 1, text: a[i] ?? "" });
+    right.push({ kind: same ? "same" : b[i] === undefined ? "gap" : "add", num: b[i] === undefined ? "" : i + 1, text: b[i] ?? "" });
+  }
+  return { left, right };
+}
+function renderDiffPane(pre, rows, onlyDiff) {
+  const frag = document.createDocumentFragment();
+  let shownRows = 0;
+  for (const r of rows) {
+    if (onlyDiff && r.kind === "same") continue;
+    shownRows++;
+    const line = document.createElement("span");
+    line.className = "diff-line" + (r.kind === "del" ? " diff-del" : r.kind === "add" ? " diff-add" : r.kind === "gap" ? " diff-gap" : "");
+    const ln = document.createElement("span");
+    ln.className = "ln";
+    ln.textContent = r.num ? String(r.num) : "";
+    line.append(ln, r.text + "\n");
+    frag.append(line);
+  }
+  if (!shownRows) {
+    const line = document.createElement("span");
+    line.className = "diff-line diff-gap";
+    line.textContent = "No differing lines in preview.";
+    frag.append(line);
+  }
+  pre.replaceChildren(frag);
+}
 async function openCompare(path) {
   const dlg = el("compareModal");
   if (!dlg) return;
@@ -334,13 +397,25 @@ async function openCompare(path) {
     right.textContent = `Share: ${fmtSize(info.remote_size)}` + (info.text_preview ? "" : " (binary or >256 KB — preview skipped)");
     meta.append(left, right);
     const grid = el("compareGrid");
+    const diffBar = el("compareDiffBar");
     if (info.text_preview) {
-      el("compareLocal").textContent = info.local_text || "";
-      el("compareRemote").textContent = info.remote_text || "";
+      const diff = computeLineDiff(info.local_text, info.remote_text);
+      const drawDiff = () => {
+        const only = !!el("compareOnlyDiff")?.checked;
+        renderDiffPane(el("compareLocal"), diff.left, only);
+        renderDiffPane(el("compareRemote"), diff.right, only);
+      };
+      if (el("compareOnlyDiff")) {
+        el("compareOnlyDiff").checked = false;
+        el("compareOnlyDiff").onchange = drawDiff;
+      }
+      if (diffBar) diffBar.hidden = false;
+      drawDiff();
       grid.hidden = false;
     } else {
       el("compareLocal").textContent = "";
       el("compareRemote").textContent = "";
+      if (diffBar) diffBar.hidden = true;
       grid.hidden = true;
     }
     const resolve = (side) => {
@@ -351,11 +426,96 @@ async function openCompare(path) {
         finally { unwatch(); }
       });
     };
+    if (el("compareKeepBoth")) {
+      el("compareKeepBoth").onclick = () => {
+        dlg.close();
+        task("Copying your version and keeping both…", async () => {
+          const copyRel = await invoke("keep_both_conflict", { options: options(), path });
+          watch();
+          try {
+            report(await invoke("run_sync", { options: options(), dry: false, keep: "remote", path }), false);
+            el("message").textContent = `Saved your copy as ${copyRel} and kept the share's version.`;
+          } finally { unwatch(); }
+        });
+      };
+    }
     el("compareKeepLocal").onclick = () => resolve("local");
     el("compareKeepRemote").onclick = () => resolve("remote");
     if (!dlg.open) dlg.showModal();
   });
 }
+async function loadSyncPresets() {
+  const bar = el("syncPresets");
+  if (!bar) return;
+  const list = await invoke("sync_presets").catch(() => []);
+  if (!Array.isArray(list) || list.length < 2) {
+    bar.replaceChildren();
+    bar.hidden = true;
+    return;
+  }
+  const label = document.createElement("small");
+  label.textContent = "Recent:";
+  bar.replaceChildren(label, ...list.map(p => {
+    const chip = document.createElement("span");
+    chip.className = "preset-chip";
+    const pick = document.createElement("button");
+    pick.type = "button";
+    const folderBase = (p.folder || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p.folder;
+    pick.textContent = `${p.host} · ${folderBase}`;
+    pick.onclick = async () => {
+      el("host").value = p.host || "";
+      el("folder").value = p.folder || "";
+      const radio = document.querySelector(`input[name=mode][value="${p.mode}"]`);
+      if (radio) radio.checked = true;
+      el("delete").checked = !!p.delete;
+      el("replace").checked = !!p.replace;
+      if (el("maxChange")) el("maxChange").value = p.max_change ? String(p.max_change) : "0";
+      if (el("interval") && p.interval) el("interval").value = p.interval;
+      if (el("excludeJunk")) el("excludeJunk").checked = !!p.exclude_junk;
+      clearStaleResult();
+      ready();
+      await keyState().catch(() => {});
+      await scheduleState().catch(() => {});
+    };
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "preset-del";
+    del.title = "Remove preset";
+    del.textContent = "×";
+    del.onclick = async () => {
+      await invoke("delete_sync_preset", { host: p.host, folder: p.folder }).catch(() => {});
+      loadSyncPresets();
+    };
+    chip.append(pick, del);
+    return chip;
+  }));
+  bar.hidden = false;
+}
+function paintNavBadges(summary) {
+  if (!summary) return;
+  const map = {
+    "setup.html": !!summary.drive_running,
+    "share.html": !!summary.sharing,
+    "sync.html": !!summary.syncing,
+  };
+  document.querySelectorAll("header nav a").forEach(a => {
+    const on = !!map[a.getAttribute("href")];
+    let dot = a.querySelector(".nav-dot");
+    if (on && !dot) {
+      dot = document.createElement("span");
+      dot.className = "nav-dot";
+      dot.title = "Active";
+      a.append(dot);
+    } else if (!on && dot) {
+      dot.remove();
+    }
+  });
+}
+invoke("desktop_summary").then(paintNavBadges).catch(() => {});
+window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
+  paintNavBadges(payload);
+  if (payload?.locked && el("locked")?.hidden) refresh().catch(() => {});
+})?.catch?.(() => {});
 if (el("compareClose")) el("compareClose").onclick = () => el("compareModal")?.close();
 // The run reports its result through `watch`, also after leaving the page.
 async function sync(dry) {

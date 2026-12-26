@@ -209,7 +209,7 @@ function settingsFields(p) {
     '<label>Appearance on this browser<select id="theme">' +
     options(["system", "light", "dark"], localStorage.jtTheme || "system") +
     '</select></label><div class="settings">' +
-    ["Compact", "Sound"]
+    ["Compact", "Sound", "Speech"]
       .map(
         (x) =>
           '<label><input type="checkbox" id="' +
@@ -217,14 +217,23 @@ function settingsFields(p) {
           '" ' +
           (localStorage["jt" + x] === "1" ? "checked" : "") +
           ">" +
-          x +
-          (x === "Sound" ? " on completion" : " layout") +
+          (x === "Sound"
+            ? "Sound on completion"
+            : x === "Speech"
+              ? "Spoken status announcements (local speech)"
+              : "Compact layout") +
           "</label>",
       )
       .join("") +
+    '<button type="button" class="outline tiny" id="testSound">Test sound</button>' +
     "</div>"
   );
 }
+document.addEventListener("click", (e) => {
+  if (e.target?.id === "testSound") {
+    playTone("complete", true);
+  }
+});
 document.addEventListener("change", (e) => {
   if (e.target.id === "profile" && e.target.selectedIndex) {
     $("speedInput").value = [0, 40, 100, 2][e.target.selectedIndex];
@@ -233,12 +242,12 @@ document.addEventListener("change", (e) => {
   if (e.target.dataset.pick) {
     const k = e.target.dataset.pick;
     e.target.checked ? selected.add(k) : selected.delete(k);
-    $("bulk").textContent = "Selected (" + selected.size + ")";
+    if ($("bulk")) $("bulk").textContent = "Selected (" + selected.size + ")";
   }
 });
 function readSettings() {
   localStorage.jtTheme = $("theme").value;
-  for (const key of ["Compact", "Sound"]) localStorage["jt" + key] = $(key).checked ? "1" : "0";
+  for (const key of ["Compact", "Sound", "Speech"]) localStorage["jt" + key] = $(key)?.checked ? "1" : "0";
   appearance();
   return {
     ...Object.fromEntries(["workers", "readers", "hashers", "gpu", "settle", "archive_days", "keep_models", ...protectionFields.map(([k])=>k)].map((k) => [k, +$(k).value])),
@@ -248,17 +257,68 @@ function readSettings() {
       .filter(Boolean),
   };
 }
+// Lazy singleton AudioContext unlocked on first user gesture, with smooth ADSR
+// envelopes (zero speaker pops, zero leaked contexts).
+let audioCtx = null, audioIdle = null;
+function ensureAudio() {
+  if (!window.AudioContext) return null;
+  if (!audioCtx || audioCtx.state === "closed") audioCtx = new AudioContext();
+  if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  clearTimeout(audioIdle);
+  audioIdle = setTimeout(() => {
+    if (audioCtx && audioCtx.state === "running") audioCtx.suspend().catch(() => {});
+  }, 15000);
+  return audioCtx;
+}
+function closeAudio() {
+  clearTimeout(audioIdle);
+  audioIdle = null;
+  if (audioCtx && audioCtx.state !== "closed") {
+    audioCtx.close().catch(() => {});
+  }
+  audioCtx = null;
+}
+addEventListener("pagehide", closeAudio);
+for (const ev of ["pointerdown", "keydown"]) {
+  addEventListener(ev, () => {
+    if (audioCtx?.state === "suspended") audioCtx.resume().catch(() => {});
+  }, { passive: true });
+}
+function playTone(kind = "complete", force = false) {
+  if (!force && localStorage.jtSound !== "1") return;
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  const notes = kind === "alert"
+    ? [[330, 0, 0.14], [262, 0.16, 0.18]]
+    : kind === "attention"
+      ? [[440, 0, 0.11], [440, 0.14, 0.11]]
+      : [[523.25, 0, 0.12], [783.99, 0.11, 0.18]];
+  const now = ctx.currentTime;
+  for (const [freq, offset, dur] of notes) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(freq, now + offset);
+    gain.gain.setValueAtTime(0.0001, now + offset);
+    gain.gain.linearRampToValueAtTime(0.045, now + offset + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now + offset);
+    osc.stop(now + offset + dur + 0.01);
+  }
+}
+function speakStatus(text) {
+  if (localStorage.jtSpeech !== "1" || !window.speechSynthesis || !text) return;
+  try {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = 1.05;
+    window.speechSynthesis.speak(u);
+  } catch {}
+}
 function completionSound() {
-  if (localStorage.jtSound !== "1" || !window.AudioContext) return;
-  const ctx = new AudioContext(),
-    tone = ctx.createOscillator(),
-    gain = ctx.createGain();
-  gain.gain.value = 0.04;
-  tone.connect(gain).connect(ctx.destination);
-  tone.frequency.value = 660;
-  tone.start();
-  tone.stop(ctx.currentTime + 0.22);
-  tone.onended = () => ctx.close();
+  playTone("complete");
+  speakStatus("Jalantol upload queue is complete.");
 }
 function planDetails(r) {
   const p = prefs(),

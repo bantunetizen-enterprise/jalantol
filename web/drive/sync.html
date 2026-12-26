@@ -12,6 +12,7 @@
 <details><summary>Before the first sync</summary><p>Back up both folders. Run the sync from this computer only, every time: it remembers which versions both sides agreed on. Preview first to see what would happen.</p></details></aside>
 <section>
 <div id="setup">
+<div id="syncPresets" class="preset-bar" hidden></div>
 <h2><b>1</b> Choose the share</h2>
 <label for="host">Share address</label><div class="path"><input id="host" list="tailscaleHosts" placeholder="100.64.0.10, or the computer's Tailscale name" autocomplete="off" spellcheck="false"><button id="testLink" type="button" disabled>Test link</button></div><datalist id="tailscaleHosts"></datalist>
 <small id="linkState" aria-live="polite"></small>
@@ -65,11 +66,13 @@
     <button type="button" id="compareClose">Close</button>
   </div>
   <div id="compareMeta" class="compare-meta"></div>
+  <label id="compareDiffBar" class="diff-toggle" hidden><input type="checkbox" id="compareOnlyDiff"> Show only differences</label>
   <div id="compareGrid" class="compare-grid" hidden>
     <div><strong>This computer</strong><pre id="compareLocal"></pre></div>
     <div><strong>Share</strong><pre id="compareRemote"></pre></div>
   </div>
   <div class="compare-actions">
+    <button type="button" id="compareKeepBoth">Keep both</button>
     <button type="button" id="compareKeepLocal" class="primary">Keep mine</button>
     <button type="button" id="compareKeepRemote">Keep theirs</button>
   </div>

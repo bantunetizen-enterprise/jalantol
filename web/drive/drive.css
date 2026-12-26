@@ -401,6 +401,8 @@ dialog .stack {
   gap: 15px;
   padding: 20px 23px;
   border-top: 1px solid var(--line);
+  content-visibility: auto;
+  contain-intrinsic-size: 68px;
 }
 .job {
   display: flex;
@@ -408,6 +410,8 @@ dialog .stack {
   gap: 10px;
   padding: 16px;
   border-top: 1px solid var(--line);
+  content-visibility: auto;
+  contain-intrinsic-size: 68px;
 }
 .line .grow {
   min-width: 150px;

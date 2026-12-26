@@ -169,6 +169,12 @@ enum Action {
         /// Print the plan without writing files.
         #[arg(long)]
         dry_run: bool,
+        /// Emit the plan or sync summary as JSON on stdout (for scripts and the desktop app).
+        #[arg(
+            long,
+            conflicts_with_all = ["every", "schedule", "unschedule", "schedule_status"]
+        )]
+        json: bool,
         /// Skip files or folders matching PATTERN (e.g. `node_modules/`, `*.tmp`). Repeatable.
         /// `.jalantolignore` inside the folder is always respected automatically.
         #[arg(long, value_name = "PATTERN")]
@@ -698,6 +704,7 @@ fn run(action: Action) -> Result<()> {
             keep_remote,
             replace,
             dry_run,
+            json,
             exclude,
             exclude_junk,
             max_change,
@@ -783,6 +790,9 @@ fn run(action: Action) -> Result<()> {
                 if runlog::stamped() {
                     eprintln!("[{}] Sync started", runlog::now());
                 }
+                if json {
+                    runlog::set_quiet(true);
+                }
                 let result = peer.sync(
                     &folder,
                     push,
@@ -792,6 +802,7 @@ fn run(action: Action) -> Result<()> {
                     max_change,
                     &exclude,
                     exclude_junk,
+                    json,
                 );
                 if runlog::stopping() {
                     return Err(runlog::TimedOut.into());

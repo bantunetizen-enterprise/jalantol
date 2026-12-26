@@ -1797,3 +1797,91 @@ fn sync_respects_jalantolignore_and_exclude_junk() {
         String::from_utf8_lossy(&bad.stderr)
     );
 }
+
+#[test]
+fn media_ticket_range_streaming_and_isolation() {
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("track.mp3"), b"ID3-audio-payload-123456").unwrap();
+    let share = Server::start(host.path(), false);
+    let c = client();
+
+    // Issuing a ticket requires Bearer auth.
+    let unauth = c
+        .post(format!("{}/media-ticket", share.1))
+        .json(&serde_json::json!({"path": "track.mp3"}))
+        .send()
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Authenticated ticket mint returns a 48-hex capability token and safe MIME.
+    let issued: serde_json::Value = c
+        .post(format!("{}/media-ticket", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "track.mp3"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let ticket = issued["ticket"].as_str().unwrap();
+    assert_eq!(ticket.len(), 48);
+    assert_eq!(issued["mime"], "audio/mpeg");
+
+    // Ticket streams directly with Range support and no Bearer header required.
+    let part = c
+        .get(format!("{}/stream/{ticket}", share.1))
+        .header("Range", "bytes=0-3")
+        .send()
+        .unwrap();
+    assert_eq!(part.status(), 206);
+    assert_eq!(
+        part.headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "audio/mpeg"
+    );
+    assert!(
+        part.headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("inline;")
+    );
+    assert_eq!(part.bytes().unwrap().as_ref(), b"ID3-");
+
+    // Bogus ticket is rejected.
+    let bogus = c
+        .get(format!("{}/stream/{}", share.1, "0".repeat(48)))
+        .send()
+        .unwrap();
+    assert_eq!(bogus.status(), 401);
+}
+
+#[test]
+fn sync_json_plan_and_execution() {
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    fs::write(host.path().join("hello.txt"), "world").unwrap();
+    let share = Server::start(host.path(), true);
+
+    let plan_raw = share.run(local.path(), "sync", &["dest", "--dry-run", "--json"], true);
+    let plan: serde_json::Value = serde_json::from_str(plan_raw.trim()).unwrap();
+    assert_eq!(plan["mode"], "pull");
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["copied"], 1);
+    assert_eq!(plan["items"][0]["path"], "hello.txt");
+
+    let run_raw = share.run(local.path(), "sync", &["dest", "--json"], true);
+    let done: serde_json::Value = serde_json::from_str(run_raw.trim()).unwrap();
+    assert_eq!(done["dry_run"], false);
+    assert_eq!(done["copied"], 1);
+    assert_eq!(done["failures"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        fs::read_to_string(local.path().join("dest/hello.txt")).unwrap(),
+        "world"
+    );
+}

@@ -51,6 +51,7 @@ function show(state) {
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
     if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
     if (el("serviceNotice")) { el("serviceNotice").hidden = true; if (el("serviceNoticeText")) el("serviceNoticeText").textContent = ""; cliServiceName = null; }
+    if (el("sharePresets")) { el("sharePresets").replaceChildren(); el("sharePresets").hidden = true; }
     el("lockedStop").hidden = !share;
     el("lockedText").textContent = share
       ? `${base(share.folder)} is still shared. Unlock to see its address and key, or stop sharing now.`
@@ -323,4 +324,71 @@ function back() { if (!busy) refresh().catch(() => {}); }
 document.addEventListener("visibilitychange", () => document.hidden ? away() : back());
 addEventListener("blur", away);
 addEventListener("focus", back);
-task("", async () => { await refresh(); await checkCliServices(); });
+async function loadSharePresets() {
+  const bar = el("sharePresets");
+  if (!bar || !el("locked").hidden) return;
+  const list = await invoke("share_presets").catch(() => []);
+  if (!Array.isArray(list) || list.length < 2) {
+    bar.replaceChildren();
+    bar.hidden = true;
+    return;
+  }
+  const label = document.createElement("small");
+  label.textContent = "Recent:";
+  bar.replaceChildren(label, ...list.map(p => {
+    const chip = document.createElement("span");
+    chip.className = "preset-chip";
+    const pick = document.createElement("button");
+    pick.type = "button";
+    pick.textContent = base(p.folder || "");
+    pick.onclick = () => {
+      el("folder").value = p.folder || "";
+      el("write").checked = !!p.write;
+      if (el("dropOnly")) el("dropOnly").checked = !!p.drop_only;
+      if (el("autoStop")) el("autoStop").value = p.once ? "once" : (p.auto_stop || "");
+      el("tailscale").checked = !!p.tailscale;
+      el("keep").checked = !!p.keep;
+      el("resume").checked = !!p.resume;
+      firewall();
+      ready();
+    };
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "preset-del";
+    del.title = "Remove preset";
+    del.textContent = "×";
+    del.onclick = async () => {
+      await invoke("delete_share_preset", { folder: p.folder }).catch(() => {});
+      loadSharePresets();
+    };
+    chip.append(pick, del);
+    return chip;
+  }));
+  bar.hidden = false;
+}
+function paintNavBadges(summary) {
+  if (!summary) return;
+  const map = {
+    "setup.html": !!summary.drive_running,
+    "share.html": !!summary.sharing,
+    "sync.html": !!summary.syncing,
+  };
+  document.querySelectorAll("header nav a").forEach(a => {
+    const on = !!map[a.getAttribute("href")];
+    let dot = a.querySelector(".nav-dot");
+    if (on && !dot) {
+      dot = document.createElement("span");
+      dot.className = "nav-dot";
+      dot.title = "Active";
+      a.append(dot);
+    } else if (!on && dot) {
+      dot.remove();
+    }
+  });
+}
+invoke("desktop_summary").then(paintNavBadges).catch(() => {});
+window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
+  paintNavBadges(payload);
+  if (!busy && !document.hidden) refresh().catch(() => {});
+})?.catch?.(() => {});
+task("", async () => { await refresh(); await checkCliServices(); await loadSharePresets(); });

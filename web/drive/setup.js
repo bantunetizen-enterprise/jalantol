@@ -266,4 +266,28 @@ document.addEventListener("click", e => {
   e.preventDefault();
   invoke("open_external", { url: a.href }).catch(err => { el("message").textContent = String(err); });
 });
+function paintNavBadges(summary) {
+  if (!summary) return;
+  const map = {
+    "setup.html": !!summary.drive_running,
+    "share.html": !!summary.sharing,
+    "sync.html": !!summary.syncing,
+  };
+  document.querySelectorAll("header nav a").forEach(a => {
+    const on = !!map[a.getAttribute("href")];
+    let dot = a.querySelector(".nav-dot");
+    if (on && !dot) {
+      dot = document.createElement("span");
+      dot.className = "nav-dot";
+      dot.title = "Active";
+      a.append(dot);
+    } else if (!on && dot) {
+      dot.remove();
+    }
+  });
+}
+invoke("desktop_summary").then(paintNavBadges).catch(() => {});
+window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
+  paintNavBadges(payload);
+})?.catch?.(() => {});
 task("",async()=>{await inspect(true);await keyStatus();});

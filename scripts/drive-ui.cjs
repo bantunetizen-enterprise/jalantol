@@ -331,6 +331,12 @@ const { createInterface } = require("node:readline");
         }
         case "open_share": assert(sharing); opened=true; return;
         case "open_external": assert(args.url.startsWith("https://")); openedUrl=args.url; return;
+        case "desktop_summary": return {locked,sharing:!!sharing,share_name:sharing?"shared":null,syncing,sync_progress:progress,drive_running:port>0,drive_port:port||null};
+        case "share_presets": return [];
+        case "delete_share_preset": return [];
+        case "sync_presets": return [];
+        case "delete_sync_preset": return [];
+        case "keep_both_conflict": assert(!locked); return "notes (local copy 1).md";
         case "test_sync_link":
           assert(!locked);
           assert.equal(args.host,"100.64.0.10");
@@ -554,6 +560,9 @@ const { createInterface } = require("node:readline");
     await desktop.waitForSelector("#compareModal[open]");
     await desktop.getByText("local version line").waitFor();
     await desktop.getByText("remote version line").waitFor();
+    assert(await desktop.locator("#compareKeepBoth").isVisible());
+    await desktop.check("#compareOnlyDiff");
+    await desktop.getByText("local version line").waitFor();
     // Locking while the compare modal is open closes and scrubs it immediately.
     locked = true;
     await desktop.evaluate(() => dispatchEvent(new Event("focus")));

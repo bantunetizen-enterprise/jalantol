@@ -17,7 +17,7 @@ use std::{
 #[cfg(not(target_os = "macos"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{
-    Manager,
+    Emitter, Manager,
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
 };
@@ -714,6 +714,72 @@ impl ShareOptions {
 }
 fn share_settings() -> Result<PathBuf> {
     Ok(base()?.join("share.json"))
+}
+fn share_presets_path() -> Result<PathBuf> {
+    Ok(base()?.join("share-presets.json"))
+}
+fn sync_presets_path() -> Result<PathBuf> {
+    Ok(base()?.join("sync-presets.json"))
+}
+const MAX_PRESETS: usize = 8;
+
+fn load_share_presets() -> Vec<ShareOptions> {
+    share_presets_path()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+fn record_share_preset(opt: &ShareOptions) {
+    let Ok(path) = share_presets_path() else {
+        return;
+    };
+    let mut list = load_share_presets();
+    list.retain(|x| x.folder != opt.folder);
+    list.insert(0, opt.clone());
+    list.truncate(MAX_PRESETS);
+    let _ = save(&path, &serde_json::to_vec(&list).unwrap_or_default());
+}
+fn load_sync_presets() -> Vec<SyncOptions> {
+    sync_presets_path()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+fn record_sync_preset(opt: &SyncOptions) {
+    let Ok(path) = sync_presets_path() else {
+        return;
+    };
+    let mut list = load_sync_presets();
+    list.retain(|x| !(x.host == opt.host && x.folder == opt.folder));
+    list.insert(0, opt.clone());
+    list.truncate(MAX_PRESETS);
+    let _ = save(&path, &serde_json::to_vec(&list).unwrap_or_default());
+}
+fn summary_json(s: &mut Supervisor) -> Value {
+    s.reap_share();
+    let locked = s.lock_now();
+    let share_name = (!locked && !s.key_hidden)
+        .then(|| s.share.as_ref().map(Sharing::name))
+        .flatten();
+    let syncing = s.sync_starting
+        || s.sync
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+    json!({
+        "locked": locked,
+        "sharing": s.share.is_some(),
+        "share_name": share_name,
+        "syncing": syncing,
+        "sync_progress": if locked { "" } else { &s.sync_progress },
+        "drive_running": s.running.is_some(),
+        "drive_port": if locked { None } else { s.running.as_ref().map(|r| r.port) },
+    })
+}
+fn emit_status(app: &tauri::AppHandle, state: &Shared) {
+    let payload = summary_json(&mut state.lock().unwrap());
+    let _ = app.emit("jalantol:status", payload);
 }
 
 struct Sharing {
@@ -2268,7 +2334,7 @@ async fn drive_request(state: tauri::State<'_, Shared>, body: Value) -> Result<V
     Ok(result)
 }
 #[tauri::command]
-async fn unlock(state: tauri::State<'_, Shared>) -> Result<()> {
+async fn unlock(app: tauri::AppHandle, state: tauri::State<'_, Shared>) -> Result<()> {
     let shared = state.inner().clone();
     let busy = claim(&shared, "unlock", false)?;
     let mut cmd = agent()?;
@@ -2288,10 +2354,13 @@ async fn unlock(state: tauri::State<'_, Shared>) -> Result<()> {
                 .into(),
         );
     }
-    let mut s = shared.lock().unwrap();
-    s.last_input = Some(Instant::now());
-    s.locked = false;
-    s.key_hidden = false;
+    {
+        let mut s = shared.lock().unwrap();
+        s.last_input = Some(Instant::now());
+        s.locked = false;
+        s.key_hidden = false;
+    }
+    emit_status(&app, &shared);
     Ok(())
 }
 
@@ -2367,9 +2436,53 @@ async fn stop_cli_service(state: tauri::State<'_, Shared>, name: String) -> Resu
     .map_err(error)?
 }
 #[tauri::command]
-async fn start_share(state: tauri::State<'_, Shared>, options: ShareOptions) -> Result<Value> {
+fn desktop_summary(state: tauri::State<Shared>) -> Value {
+    summary_json(&mut state.lock().unwrap())
+}
+#[tauri::command]
+fn share_presets(state: tauri::State<Shared>) -> Vec<ShareOptions> {
+    if state.lock().unwrap().lock_now() {
+        return Vec::new();
+    }
+    load_share_presets()
+}
+#[tauri::command]
+fn delete_share_preset(state: tauri::State<Shared>, folder: PathBuf) -> Result<Vec<ShareOptions>> {
+    unlocked(state.inner(), "remove a saved share preset")?;
+    let path = share_presets_path()?;
+    let mut list = load_share_presets();
+    list.retain(|x| x.folder != folder);
+    let _ = save(&path, &serde_json::to_vec(&list).unwrap_or_default());
+    Ok(list)
+}
+#[tauri::command]
+fn sync_presets(state: tauri::State<Shared>) -> Vec<SyncOptions> {
+    if state.lock().unwrap().lock_now() {
+        return Vec::new();
+    }
+    load_sync_presets()
+}
+#[tauri::command]
+fn delete_sync_preset(
+    state: tauri::State<Shared>,
+    host: String,
+    folder: PathBuf,
+) -> Result<Vec<SyncOptions>> {
+    unlocked(state.inner(), "remove a saved sync preset")?;
+    let path = sync_presets_path()?;
+    let mut list = load_sync_presets();
+    list.retain(|x| !(x.host == host && x.folder == folder));
+    let _ = save(&path, &serde_json::to_vec(&list).unwrap_or_default());
+    Ok(list)
+}
+#[tauri::command]
+async fn start_share(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    options: ShareOptions,
+) -> Result<Value> {
     let shared = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let log = {
             let mut s = shared.lock().unwrap();
             if s.quitting {
@@ -2400,10 +2513,13 @@ async fn start_share(state: tauri::State<'_, Shared>, options: ShareOptions) -> 
         if let Ok(path) = share_settings() {
             let _ = save(&path, &serde_json::to_vec(&options).unwrap_or_default());
         }
+        record_share_preset(&options);
         Ok(info)
     })
     .await
-    .map_err(error)?
+    .map_err(error)?;
+    emit_status(&app, state.inner());
+    res
 }
 /// Input on the share page keeps the desktop unlocked, as on the dashboard.
 #[tauri::command]
@@ -2415,8 +2531,9 @@ fn share_activity(state: tauri::State<Shared>) {
 }
 /// Stopping is always allowed, even while locked: it only takes access away.
 #[tauri::command]
-async fn stop_share(state: tauri::State<'_, Shared>) -> Result<()> {
+async fn stop_share(app: tauri::AppHandle, state: tauri::State<'_, Shared>) -> Result<()> {
     let sharing = state.lock().unwrap().share.take();
+    emit_status(&app, state.inner());
     // Open transfers get a few seconds to finish; stopping blocks, so not here.
     tauri::async_runtime::spawn_blocking(move || drop(sharing))
         .await
@@ -2736,6 +2853,7 @@ fn keep_args(
 /// `path` (or `paths` for bulk resolution) settles conflicts with one side's version.
 #[tauri::command]
 async fn run_sync(
+    app: tauri::AppHandle,
     state: tauri::State<'_, Shared>,
     options: SyncOptions,
     dry: bool,
@@ -2744,7 +2862,8 @@ async fn run_sync(
     paths: Option<Vec<String>>,
 ) -> Result<Value> {
     let shared = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let app_clone = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
         unlocked(&shared, "sync")?;
         let mut cmd = executable()?;
         cmd.args(options.args()?);
@@ -2755,6 +2874,8 @@ async fn run_sync(
         if let Ok(path) = sync_settings() {
             let _ = save(&path, &serde_json::to_vec(&options).unwrap_or_default());
         }
+        record_sync_preset(&options);
+        emit_status(&app_clone, &shared);
         let result = run_tracked_sync(&shared, cmd)?;
         let value = json!({"ok": result.ok, "code": result.code, "out": result.out, "err": result.err,
             "conflicts": conflicts(&result.out), "dry": dry});
@@ -2762,11 +2883,96 @@ async fn run_sync(
         Ok(value)
     })
     .await
+    .map_err(error)?;
+    emit_status(&app, state.inner());
+    res
+}
+/// Copies a conflicted local file to a non-clobbering sibling `(local copy ...)`
+/// so the user can accept the remote version without losing local edits.
+#[tauri::command]
+async fn keep_both_conflict(
+    state: tauri::State<'_, Shared>,
+    options: SyncOptions,
+    path: String,
+) -> Result<String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "keep both versions of a conflicted file")?;
+        if !options.folder.is_absolute() || !options.folder.is_dir() {
+            return Err("Choose an existing local folder.".into());
+        }
+        let rel = path.trim().replace('\\', "/");
+        if rel.is_empty()
+            || rel.starts_with('-')
+            || rel.starts_with('/')
+            || rel
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err("Invalid file path.".into());
+        }
+        let base = options.folder.canonicalize().map_err(error)?;
+        let candidate = base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let local_real = candidate
+            .canonicalize()
+            .map_err(|_| "Local file not found.".to_owned())?;
+        if !local_real.starts_with(&base) || !local_real.is_file() {
+            return Err("Local file is outside the synced folder.".into());
+        }
+        let parent = local_real.parent().ok_or("Invalid file parent.")?;
+        let fname = local_real
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Invalid file name.")?;
+        let (stem, ext) = match fname.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+            _ => (fname, String::new()),
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut dest_path = None;
+        for n in 0..100u32 {
+            let suffix = if n == 0 {
+                format!(" (local copy {stamp})")
+            } else {
+                format!(" (local copy {stamp}-{n})")
+            };
+            let try_path = parent.join(format!("{stem}{suffix}{ext}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&try_path)
+            {
+                Ok(mut out) => {
+                    let mut src = std::fs::File::open(&local_real).map_err(error)?;
+                    if let Err(e) = std::io::copy(&mut src, &mut out).and_then(|_| out.sync_all()) {
+                        drop(out);
+                        let _ = std::fs::remove_file(&try_path);
+                        return Err(error(e));
+                    }
+                    dest_path = Some(try_path);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(error(e)),
+            }
+        }
+        let saved = dest_path.ok_or("Could not choose a copy name.")?;
+        let rel_saved = saved
+            .strip_prefix(&base)
+            .unwrap_or(&saved)
+            .to_string_lossy()
+            .replace('\\', "/");
+        Ok(rel_saved)
+    })
+    .await
     .map_err(error)?
 }
 /// Stops the running sync. Finished files stay; the next sync continues.
 #[tauri::command]
-fn cancel_sync(state: tauri::State<Shared>) {
+fn cancel_sync(app: tauri::AppHandle, state: tauri::State<Shared>) {
     let mut s = state.lock().unwrap();
     if s.lock_now() {
         return;
@@ -2775,6 +2981,8 @@ fn cancel_sync(state: tauri::State<Shared>) {
         let _ = child.kill();
         let _ = child.wait();
     }
+    drop(s);
+    emit_status(&app, state.inner());
 }
 /// Tests latency and throughput to a Jalantol share (`jalantol ping HOST --json`).
 #[tauri::command]
@@ -3284,6 +3492,7 @@ fn monitor(
 ) {
     let mut probed: Option<Instant> = None;
     let mut last_tip = String::from("Jalantol Drive");
+    let mut last_summary = Value::Null;
     let mut set_tip = |tip: &str| {
         if last_tip != tip {
             if let Some(t) = &tray {
@@ -3295,7 +3504,7 @@ fn monitor(
     };
     loop {
         thread::sleep(POLL);
-        let (restart, probe) = {
+        let (restart, probe, pushed) = {
             let mut s = state.lock().unwrap();
             if s.quitting {
                 return;
@@ -3338,8 +3547,18 @@ fn monitor(
                 .as_ref()
                 .zip(s.config.as_ref())
                 .map(|(r, c)| (r.port, r.owner.clone(), c.device.clone()));
-            (restart, probe)
+            let summary = summary_json(&mut s);
+            let pushed = if summary != last_summary {
+                last_summary = summary.clone();
+                Some(summary)
+            } else {
+                None
+            };
+            (restart, probe, pushed)
         };
+        if let Some(payload) = pushed {
+            let _ = app.emit("jalantol:status", payload);
+        }
         if let Some(cfg) = restart {
             let _ = label.set_text("Restarting agent…");
             let _ = launch(&state, cfg, false);
@@ -3519,6 +3738,11 @@ fn main() {
             stop_cli_service,
             start_share,
             stop_share,
+            desktop_summary,
+            share_presets,
+            delete_share_preset,
+            sync_presets,
+            delete_sync_preset,
             open_share,
             open_external,
             sync_status,
@@ -3526,6 +3750,7 @@ fn main() {
             cancel_sync,
             test_sync_link,
             compare_conflict,
+            keep_both_conflict,
             sync_key_status,
             save_sync_key,
             sync_schedule,
