@@ -91,7 +91,7 @@ pub fn open_checked(root: &std::path::Path, rel: &str) -> Result<fs::File> {
     ensure!(
         f.metadata()?.is_file()
             && same_file::Handle::from_file(f.try_clone()?)?
-                == same_file::Handle::from_path(files::resolve(root, rel)?)?,
+                == same_file::Handle::from_path(&path)?,
         "source replaced during open"
     );
     Ok(f)

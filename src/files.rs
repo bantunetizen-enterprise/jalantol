@@ -372,6 +372,7 @@ impl HashCache {
     }
 
     pub fn put(&self, rel: &str, stamp: Stamp, hash: String) {
+        const MAX_ENTRIES: usize = 50_000;
         if !stamp.settled() {
             return;
         }
@@ -380,6 +381,14 @@ impl HashCache {
             .get(rel)
             .is_none_or(|c| c.stamp != stamp || c.hash != hash)
         {
+            if map.len() >= MAX_ENTRIES && !map.contains_key(rel) {
+                // Evict excess entries to bound memory on long-lived shares.
+                let drop_count = map.len() - (MAX_ENTRIES * 9 / 10);
+                let keys: Vec<String> = map.keys().take(drop_count).cloned().collect();
+                for k in keys {
+                    map.remove(&k);
+                }
+            }
             map.insert(rel.to_owned(), Cached { stamp, hash });
             self.dirty.store(true, Ordering::Release);
         }
@@ -398,6 +407,30 @@ impl HashCache {
         if map.len() != before {
             self.dirty.store(true, Ordering::Release);
         }
+    }
+
+    /// Prune entries whose path no longer exists under `source`, so long-lived
+    /// browser shares never accumulate stale paths in memory or on disk.
+    pub fn prune_missing(&self, source: &Source<'_>) {
+        let keys: Vec<String> = self.map().keys().cloned().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let gone: Vec<String> = keys
+            .into_iter()
+            .filter(|rel| match source {
+                Source::Confined(dir) => dir.symlink_metadata(rel).is_err(),
+                Source::Ambient => false,
+            })
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        let mut map = self.map();
+        for k in gone {
+            map.remove(&k);
+        }
+        self.dirty.store(true, Ordering::Release);
     }
 
     /// Hash `path` (known as `rel`), reusing the cached value when the file is

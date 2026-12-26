@@ -7,6 +7,7 @@ mod drive;
 mod files;
 mod keystore;
 mod prompt;
+mod qr;
 mod runlog;
 mod schedule;
 mod server;
@@ -48,6 +49,8 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Run a quick health check: Tailscale, port 7433, stored keys, services and schedules.
+    Doctor,
     /// Store, check or forget the access key for a share on this computer.
     #[command(subcommand)]
     Key(KeyAction),
@@ -76,6 +79,18 @@ enum Action {
         /// Allow authenticated uploads and explicit replacements.
         #[arg(long)]
         write: bool,
+        /// Quick-drop inbox: allow uploads only; hide existing files and block downloads.
+        #[arg(long)]
+        drop_only: bool,
+        /// Automatically stop the share after DURATION (e.g. 30m, 2h).
+        #[arg(long = "for", value_name = "DURATION", value_parser = runlog::duration)]
+        auto_stop: Option<std::time::Duration>,
+        /// Automatically stop the share after one completed download.
+        #[arg(long, conflicts_with = "drop_only")]
+        once: bool,
+        /// Print a QR code for the share URL in the terminal (great over SSH).
+        #[arg(long)]
+        qr: bool,
         /// Read a fixed access key from FILE instead of making a new one; the
         /// banner shows only its fingerprint. `service install` uses this.
         #[arg(long, value_name = "FILE")]
@@ -422,8 +437,10 @@ fn main() -> ExitCode {
         eprintln!(
             "Error: {e:#}. A share makes a new key each time it starts, unless the host gives it a fixed one (`jalantol service install`, or JALANTOL_TOKEN): copy the current key from the host, and store it with `jalantol key save HOST`"
         );
-    } else {
+    } else if std::env::var_os("JALANTOL_DEBUG").is_some() {
         eprintln!("Error: {e:?}");
+    } else {
+        eprintln!("Error: {e:#}");
     }
     if runlog::logging() {
         eprintln!("{}", runlog::finished(code, Some(&format!("{e:#}"))));
@@ -437,6 +454,7 @@ fn run(action: Action) -> Result<()> {
         #[cfg(feature = "drive")]
         Action::Drive(action) => drive::run(*action),
         Action::Devices { json } => devices::show(json),
+        Action::Doctor => doctor(),
         Action::Key(action) => key_command(action),
         Action::Schedules => list_schedules(),
         Action::Trash(action) => match action {
@@ -476,6 +494,10 @@ fn run(action: Action) -> Result<()> {
             bind,
             port,
             write,
+            drop_only,
+            auto_stop,
+            once,
+            qr,
             key_file,
             log,
             #[cfg(feature = "tray")]
@@ -497,6 +519,12 @@ fn run(action: Action) -> Result<()> {
             let listener = runtime.block_on(tokio::net::TcpListener::bind((ip, port)))?;
             let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (token, fixed) = server_key(key_file.as_deref())?;
+            let serve_opts = server::ServeOptions {
+                write,
+                drop_only,
+                once,
+                qr,
+            };
             // A sleeping computer drops the share. The desktop app holds its own.
             let _awake = (!desktop_child).then(awake::start);
             #[cfg(feature = "tray")]
@@ -508,7 +536,16 @@ fn run(action: Action) -> Result<()> {
                 runtime.spawn({
                     let stop = stop.clone();
                     async move {
-                        stop_signal().await;
+                        if let Some(dur) = auto_stop {
+                            tokio::select! {
+                                () = stop_signal() => {}
+                                () = tokio::time::sleep(dur) => {
+                                    eprintln!("Share time limit reached (--for); stopping.");
+                                }
+                            }
+                        } else {
+                            stop_signal().await;
+                        }
                         stop.notify_one();
                     }
                 });
@@ -516,8 +553,15 @@ fn run(action: Action) -> Result<()> {
                     let stop = stop.clone();
                     async move { stop.notified().await }
                 };
-                let server =
-                    server::serve(root, listener, token, fixed, write, paused.clone(), signal);
+                let server = server::serve(
+                    root,
+                    listener,
+                    token,
+                    fixed,
+                    serve_opts,
+                    paused.clone(),
+                    signal,
+                );
                 let task = runtime.spawn({
                     let quitting = quitting.clone();
                     async move {
@@ -551,6 +595,15 @@ fn run(action: Action) -> Result<()> {
             #[cfg(windows)]
             let event_waiter = _stop_event.as_ref().map(service::WindowsStopEvent::waiter);
             let stop = async move {
+                let timer = async {
+                    match auto_stop {
+                        Some(dur) => {
+                            tokio::time::sleep(dur).await;
+                            eprintln!("Share time limit reached (--for); stopping.");
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 if desktop_child {
                     // Windows cannot send Ctrl+C to a windowless child, so the
                     // desktop app asks for a stop by closing our stdin.
@@ -560,6 +613,7 @@ fn run(action: Action) -> Result<()> {
                     tokio::select! {
                         _ = stop_signal() => {}
                         _ = eof => {}
+                        _ = timer => {}
                     }
                 } else {
                     #[cfg(windows)]
@@ -567,14 +621,18 @@ fn run(action: Action) -> Result<()> {
                         tokio::select! {
                             _ = stop_signal() => {}
                             _ = ev => {}
+                            _ = timer => {}
                         }
                         return;
                     }
-                    stop_signal().await;
+                    tokio::select! {
+                        _ = stop_signal() => {}
+                        _ = timer => {}
+                    }
                 }
             };
             let result = runtime.block_on(server::serve(
-                root, listener, token, fixed, write, paused, stop,
+                root, listener, token, fixed, serve_opts, paused, stop,
             ));
             runtime.shutdown_timeout(std::time::Duration::from_secs(5));
             // Drop the named stop event only after `serve` and its listener have stopped.
@@ -916,6 +974,66 @@ fn schedule_sync(
         "Check it: jalantol sync {host} {} --schedule-status",
         schedule::quote(&shown.to_string_lossy())
     );
+    Ok(())
+}
+
+/// One-shot health check for beginners: binary location, Tailscale, port 7433,
+/// stored keys, services and scheduled syncs.
+fn doctor() -> Result<()> {
+    println!(
+        "Jalantol {} ({}/{})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
+        let shown = server::shown(&exe);
+        if service::fragile_exe(&exe) {
+            println!(
+                "  Binary:    {shown}  [WARN: temporary/Downloads folder — move to a permanent folder]"
+            );
+        } else {
+            println!("  Binary:    {shown}  [ok]");
+        }
+    }
+    let ts_out = devices::tailscale().args(["ip", "-4"]).output();
+    let ts_ip: Option<Ipv4Addr> = ts_out
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok());
+    match ts_ip {
+        Some(ip) => println!("  Tailscale: connected ({ip})  [ok]"),
+        None => println!(
+            "  Tailscale: not connected or CLI not installed  [hint: install & sign in at tailscale.com to share across devices]"
+        ),
+    }
+    let port_busy = |ip: Ipv4Addr| std::net::TcpListener::bind((ip, 7433)).is_err();
+    if let Some(ip) = ts_ip {
+        if port_busy(ip) {
+            println!("  Port 7433: in use on {ip} (a Jalantol share may already be running)");
+        } else {
+            println!("  Port 7433: available on {ip}  [ok]");
+        }
+    } else if port_busy(Ipv4Addr::LOCALHOST) {
+        println!(
+            "  Port 7433: in use on 127.0.0.1 (a local Jalantol share may already be running)"
+        );
+    } else {
+        println!("  Port 7433: available on 127.0.0.1  [ok]");
+    }
+    let keys = keystore::list();
+    println!("  Saved keys: {} host(s)", keys.len());
+    let tasks = schedule::list();
+    println!("  Scheduled syncs: {}", tasks.len());
+    if cfg!(target_os = "linux") {
+        println!(
+            "  Firewall hint (Linux): if peers time out, run `sudo ufw allow in on tailscale0 to any port 7433 proto tcp`"
+        );
+    } else if cfg!(windows) {
+        println!(
+            "  Firewall hint (Windows): if peers time out, allow Jalantol on Private networks in Windows Defender Firewall"
+        );
+    }
     Ok(())
 }
 

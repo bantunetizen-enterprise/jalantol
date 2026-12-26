@@ -15,6 +15,13 @@
 <div id="setup">
 <h2><b>1</b> Google Drive</h2>
 <p id="hint">Choose the Desktop app OAuth JSON from Google Cloud. Sign in on Google’s page in your browser.</p>
+<details id="oauthHelp"><summary>How to get your Desktop OAuth JSON (4 steps)</summary>
+<ol style="margin:8px 0 0 18px;padding:0;font-size:13px;line-height:1.5">
+<li>Open <strong>console.cloud.google.com</strong> and create (or pick) a personal project.</li>
+<li>Enable the <strong>Google Drive API</strong> under <em>APIs &amp; Services → Library</em>.</li>
+<li>Under <em>OAuth consent screen</em>, add your own Gmail address as a <strong>Test user</strong>.</li>
+<li>Under <em>Credentials → Create Credentials → OAuth client ID</em>, choose <strong>Desktop app</strong> and download the JSON file.</li>
+</ol></details>
 <div id="drop"><button id="sign">Connect Google Drive</button><small>or drop your client JSON here</small></div>
 <div id="verified" hidden>✓ Saved Google sign-in <button id="change">Reconnect</button></div>
 <div id="vault" class="notice" hidden><strong>Write down your vault recovery code</strong>
@@ -27,9 +34,9 @@
 <details><summary>Encryption and paired devices</summary>
 <label class="check"><input type="checkbox" id="encrypt">Encrypt uploads with the configured backup key</label>
 <small id="keyStatus">Checking stored keys…</small>
-<label for="backupKey">Backup key</label><div class="path"><input id="backupKey" type="password" autocomplete="off" spellcheck="false" placeholder="64 characters from jalantol drive keygen"><button id="storeBackup">Store</button></div>
-<label for="recoveryKey">Recovery key</label><div class="path"><input id="recoveryKey" type="password" autocomplete="off" spellcheck="false" placeholder="A second, different key for recovery kits"><button id="storeRecovery">Store</button></div>
-<label for="pairKey">Pairing key</label><div class="path"><input id="pairPeer" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Peer (optional)" style="flex:0 0 142px;min-width:0"><input id="pairKey" type="password" autocomplete="off" spellcheck="false" placeholder="Shared or per-peer pairing key"><button id="storePair">Store</button><button id="forgetPair">Forget</button></div>
+<label for="backupKey">Backup key</label><div class="path"><input id="backupKey" type="password" autocomplete="off" spellcheck="false" placeholder="64 characters from jalantol drive keygen"><button id="genBackup" type="button" title="Generate a random 256-bit key">Generate</button><button id="storeBackup">Store</button></div>
+<label for="recoveryKey">Recovery key</label><div class="path"><input id="recoveryKey" type="password" autocomplete="off" spellcheck="false" placeholder="A second, different key for recovery kits"><button id="genRecovery" type="button" title="Generate a random 256-bit key">Generate</button><button id="storeRecovery">Store</button></div>
+<label for="pairKey">Pairing key</label><div class="path"><input id="pairPeer" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Peer (optional)" style="flex:0 0 142px;min-width:0"><input id="pairKey" type="password" autocomplete="off" spellcheck="false" placeholder="Shared or per-peer pairing key"><button id="genPair" type="button" title="Generate a random 256-bit key">Generate</button><button id="storePair">Store</button><button id="forgetPair">Forget</button></div>
 <small>Stored keys are sealed in this computer's vault, so backups and paired agents also run when Jalantol starts at sign-in. Keep copies in your password manager: without the backup key, encrypted backups cannot be opened. Keys set in the environment take precedence.</small>
 <label for="peers">Paired agents, separated by commas</label><input id="peers" placeholder="spark=spark:7440, mac=mac:7440">
 <small>Adding agents enables paired requests on Tailscale port 7440. Leave empty for one computer.</small>

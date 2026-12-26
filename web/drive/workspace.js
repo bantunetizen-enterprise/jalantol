@@ -789,6 +789,13 @@ function thumbPump() {
       });
   }
 }
+function clearThumbnails() {
+  for (const [, controller] of thumbLoading) controller.abort();
+  thumbLoading.clear();
+  for (const el of thumbObserved) thumbObserver?.unobserve(el);
+  thumbObserved.clear();
+  thumbWanted.length = 0;
+}
 function thumbnails() {
   // Forget tiles removed by the last render.
   for (const [el, controller] of thumbLoading) if (!el.isConnected) controller.abort();

@@ -17,9 +17,12 @@ async function task(text, run) {
   }
 }
 const mode = () => document.querySelector("input[name=mode]:checked").value;
+function normalizeHost(raw) {
+  return raw.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
 function options() {
   const mc = el("maxChange") ? Number(el("maxChange").value) : 30;
-  return { host: el("host").value.trim(), folder: el("folder").value, mode: mode(),
+  return { host: normalizeHost(el("host").value), folder: el("folder").value, mode: mode(),
     delete: mode() === "two-way" && el("delete").checked, replace: mode() !== "two-way" && el("replace").checked,
     max_change: mc > 0 ? mc : null, interval: el("interval") ? el("interval").value : "1h" };
 }
@@ -36,6 +39,29 @@ function ready() {
   if (el("checkTrash")) el("checkTrash").disabled = busy || !el("folder").value;
   el("saveKey").disabled = busy || !el("host").value.trim() || !el("key").value;
 }
+function renderChips(outText, conflictsCount) {
+  const box = el("syncChips");
+  if (!box) return;
+  const lines = (outText || "").split(/\r?\n/);
+  let gets = 0, sends = 0, dels = 0;
+  for (const l of lines) {
+    if (/^\s*(GET|COPY|DELTA)\s+/.test(l)) gets++;
+    else if (/^\s*SEND\s+/.test(l)) sends++;
+    else if (/^\s*(DELETE|TRASH)\s+/.test(l)) dels++;
+  }
+  const chips = [];
+  if (gets) chips.push({ text: `+${gets} to receive` });
+  if (sends) chips.push({ text: `↑${sends} to send` });
+  if (dels) chips.push({ text: `−${dels} to trash`, warn: true });
+  if (conflictsCount) chips.push({ text: `${conflictsCount} ${conflictsCount === 1 ? "conflict" : "conflicts"}`, warn: true });
+  box.replaceChildren(...chips.map(c => {
+    const s = document.createElement("span");
+    s.textContent = c.text;
+    if (c.warn) s.className = "warn";
+    return s;
+  }));
+  box.hidden = !chips.length;
+}
 function show(title, result, banner = "") {
   hasResult = true;
   el("result").hidden = false;
@@ -44,14 +70,40 @@ function show(title, result, banner = "") {
     el("safetyBanner").textContent = banner;
     el("safetyBanner").hidden = !banner;
   }
-  el("output").textContent = [result.out, result.err].filter(t => t && t.trim()).join("\n").trim() || "Nothing to report.";
+  const combined = [result.out, result.err].filter(t => t && t.trim()).join("\n").trim() || "Nothing to report.";
+  el("output").textContent = combined;
+  renderChips(result.out, (result.conflicts || []).length);
+  const bulk = el("bulkConflicts");
+  const conflictList = result.conflicts || [];
+  if (bulk) {
+    bulk.replaceChildren();
+    bulk.hidden = conflictList.length < 2;
+    if (conflictList.length >= 2) {
+      for (const [side, label] of [["local", "Keep all mine"], ["remote", "Keep all theirs"]]) {
+        const btn = document.createElement("button");
+        btn.textContent = label;
+        btn.onclick = () => task(`Keeping ${side === "local" ? "this computer's" : "the share's"} versions for all conflicts…`, async () => {
+          watch();
+          try { report(await invoke("run_sync", { options: options(), dry: false, keep: side, path: "" }), false); }
+          finally { unwatch(); }
+        });
+        bulk.append(btn);
+      }
+    }
+  }
   const list = el("conflicts");
   list.replaceChildren();
-  for (const path of result.conflicts || []) {
+  for (const path of conflictList) {
     const item = document.createElement("li");
     const name = document.createElement("code");
     name.textContent = path;
     item.append(name);
+    if (el("folder").value) {
+      const openBtn = document.createElement("button");
+      openBtn.textContent = "Show in folder";
+      openBtn.onclick = () => invoke("reveal_path", { path: el("folder").value }).catch(() => {});
+      item.append(openBtn);
+    }
     for (const [side, label] of [["local", "Keep mine"], ["remote", "Keep theirs"]]) {
       const button = document.createElement("button");
       button.textContent = label;
@@ -117,6 +169,7 @@ async function refresh() {
   el("result").hidden = state.locked || !hasResult;
   if (state.locked) {
     el("status").textContent = "Locked";
+    el("key").value = "";
     if (el("tailscaleHosts")) el("tailscaleHosts").replaceChildren();
     return;
   }
@@ -333,8 +386,18 @@ function loadTailscaleDevices() {
   }).catch(() => {}).finally(() => { loadingDevices = false; });
 }
 if (el("host")) {
+  el("host").addEventListener("blur", () => {
+    const clean = normalizeHost(el("host").value);
+    if (clean !== el("host").value) { el("host").value = clean; ready(); }
+  });
   el("host").addEventListener("focus", () => {
     if (el("tailscaleHosts") && !el("tailscaleHosts").children.length && !el("setup").hidden) loadTailscaleDevices();
   });
 }
+window.__TAURI__?.webview?.getCurrentWebview?.()?.onDragDropEvent?.(({ payload }) => {
+  if (payload?.type === "drop" && payload.paths?.length && !el("setup").hidden && el("locked").hidden) {
+    el("folder").value = payload.paths[0];
+    ready();
+  }
+});
 task("", refresh);

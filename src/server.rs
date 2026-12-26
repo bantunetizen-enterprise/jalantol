@@ -58,6 +58,18 @@ const CHUNK_LISTS: usize = 8;
 
 type LockMap = Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
+/// Behavior modifiers for [`serve`].
+#[derive(Clone, Copy, Default)]
+pub struct ServeOptions {
+    pub write: bool,
+    /// Quick-drop inbox: allow uploads only; forbid listing and downloads.
+    pub drop_only: bool,
+    /// Stop the share automatically after one completed download.
+    pub once: bool,
+    /// Print a terminal QR code for the share URL.
+    pub qr: bool,
+}
+
 struct Share {
     paused: Arc<AtomicBool>,
     root: PathBuf,
@@ -66,6 +78,12 @@ struct Share {
     dir: cap_std::fs::Dir,
     token: String,
     write: bool,
+    drop_only: bool,
+    once: Option<Arc<tokio::sync::Notify>>,
+    downloads: std::sync::atomic::AtomicU64,
+    uploads_done: std::sync::atomic::AtomicU64,
+    bytes_sent: std::sync::atomic::AtomicU64,
+    bytes_received: std::sync::atomic::AtomicU64,
     host: String,
     scans: Arc<Semaphore>,
     archives: Arc<Semaphore>,
@@ -113,7 +131,12 @@ const READ_ONLY: Failure = (
     StatusCode::FORBIDDEN,
     "Read-only share. Restart with --write to upload",
 );
+const DROP_ONLY: Failure = (
+    StatusCode::FORBIDDEN,
+    "Drop-only inbox: uploads are allowed, browsing and downloads are disabled",
+);
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     root: PathBuf,
     listener: tokio::net::TcpListener,
@@ -121,17 +144,25 @@ pub async fn serve(
     // A fixed key (JALANTOL_TOKEN, a key file) is not printed, only where it
     // came from: service logs keep the banner.
     fixed: Option<String>,
-    write: bool,
+    opts: ServeOptions,
     paused: Arc<AtomicBool>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    let write = opts.write || opts.drop_only;
     let local = listener.local_addr()?;
     let host = if local.port() == 80 {
         local.ip().to_string()
     } else {
         local.to_string()
     };
-    let mode = if write { "read + write" } else { "read only" };
+    let mode = if opts.drop_only {
+        "drop-only inbox"
+    } else if write {
+        "read + write"
+    } else {
+        "read only"
+    };
+    let once_notify = opts.once.then(|| Arc::new(tokio::sync::Notify::new()));
     let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())
         .context("open the shared folder")?;
     let idle = std::env::var("JALANTOL_UPLOAD_IDLE_SECS")
@@ -146,6 +177,12 @@ pub async fn serve(
         dir,
         token,
         write,
+        drop_only: opts.drop_only,
+        once: once_notify.clone(),
+        downloads: Default::default(),
+        uploads_done: Default::default(),
+        bytes_sent: Default::default(),
+        bytes_received: Default::default(),
         host,
         scans: Arc::new(Semaphore::new(1)),
         archives: Arc::new(Semaphore::new(2)),
@@ -162,11 +199,21 @@ pub async fn serve(
         None => state.token.clone(),
     };
     let cli_host = state.host.strip_suffix(":7433").unwrap_or(&state.host);
+    let local_hint = if local.ip().is_loopback() {
+        "\nLocal preview only — add --tailscale to share with other devices."
+    } else {
+        ""
+    };
     println!(
-        "Jalantol  |  {mode}\nFolder: {}\nOpen: http://{}/\nAccess key: {key}\nClient: jalantol ls {cli_host}  |  jalantol sync {cli_host} <folder>\nPress Ctrl+C to stop.",
+        "Jalantol  |  {mode}\nFolder: {}\nOpen: http://{}/\nAccess key: {key}\nClient: jalantol ls {cli_host}  |  jalantol sync {cli_host} <folder>{local_hint}\nPress Ctrl+C to stop.",
         shown(&state.root),
         state.host,
     );
+    if opts.qr
+        && let Some(code) = crate::qr::terminal(&format!("http://{}/", state.host))
+    {
+        print!("\n{code}");
+    }
     // Remove staging files abandoned by a crash or a killed process, and
     // resumable uploads nobody came back for, at start and then hourly.
     let sweep = state.clone();
@@ -189,8 +236,12 @@ pub async fn serve(
             crate::runlog::keep_log_small();
             // What `sync --two-way --delete` moved here a month ago.
             let s = sweep.clone();
-            let _ = spawn_blocking(move || files::empty_trash_confined(&s.dir, files::TRASH_DAYS))
-                .await;
+            let _ = spawn_blocking(move || {
+                let _ = files::empty_trash_confined(&s.dir, files::TRASH_DAYS);
+                s.cache.prune_missing(&files::Source::Confined(&s.dir));
+                let _ = s.cache.save();
+            })
+            .await;
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
@@ -240,6 +291,7 @@ pub async fn serve(
             }),
         )
         .route("/features", get(features))
+        .route("/stats", get(stats))
         .route("/list", get(list))
         .route("/file", get(download).put(upload).delete(trash))
         .route("/resume", get(resume))
@@ -250,7 +302,19 @@ pub async fn serve(
         .layer(web::compression())
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state.clone());
-    run(listener, app, shutdown).await;
+    let stop = async move {
+        if let Some(once) = once_notify {
+            tokio::select! {
+                () = shutdown => {}
+                () = once.notified() => {
+                    eprintln!("One download completed (--once); stopping share.");
+                }
+            }
+        } else {
+            shutdown.await;
+        }
+    };
+    run(listener, app, stop).await;
     sweeper.abort();
     let _ = spawn_blocking(move || state.cache.save()).await;
     Ok(())
@@ -388,10 +452,23 @@ async fn features() -> Json<Features> {
     })
 }
 
+async fn stats(State(s): State<Shared>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "downloads": s.downloads.load(Ordering::Relaxed),
+        "uploads": s.uploads_done.load(Ordering::Relaxed),
+        "bytes_sent": s.bytes_sent.load(Ordering::Relaxed),
+        "bytes_received": s.bytes_received.load(Ordering::Relaxed),
+    }))
+}
+
 async fn list(
     State(s): State<Shared>,
     Query(q): Query<Params>,
 ) -> Result<Json<web::Page>, Failure> {
+    if s.drop_only {
+        let folder = files::Source::Confined(&s.dir).folder_name(&s.root);
+        return Ok(Json(web::Page::drop_only_inbox(folder)));
+    }
     let paged = q.limit.is_some() && !q.recursive && !q.tree;
     let heavy = q.recursive || q.tree || (paged && q.deep);
     let permit = if heavy {
@@ -452,15 +529,16 @@ async fn browser_download(
         return Err(DENIED);
     }
     crate::awake::touch();
-    stream(s, body.path, HeaderMap::new()).await
+    stream(s, body.path, HeaderMap::new(), false).await
 }
 
 async fn download(
     State(s): State<Shared>,
+    method: axum::http::Method,
     Query(q): Query<Params>,
     headers: HeaderMap,
 ) -> Result<Response, Failure> {
-    stream(s, q.path, headers).await
+    stream(s, q.path, headers, method == axum::http::Method::HEAD).await
 }
 
 /// Open a file below the share through the directory capability.
@@ -604,7 +682,16 @@ fn pump(
     }
 }
 
-async fn stream(s: Shared, path: String, headers: HeaderMap) -> Result<Response, Failure> {
+async fn stream(
+    s: Shared,
+    path: String,
+    headers: HeaderMap,
+    head_only: bool,
+) -> Result<Response, Failure> {
+    if s.drop_only {
+        return Err(DROP_ONLY);
+    }
+    let stats_share = s.clone();
     let (file, stamp, hash, path) = blocking(move || {
         let (mut file, stamp) = open(&s, &path)?;
         let hash = digest(&s, &path, &mut file, &stamp);
@@ -649,18 +736,27 @@ async fn stream(s: Shared, path: String, headers: HeaderMap) -> Result<Response,
         }
     };
     let name = utf8_percent_encode(path.rsplit('/').next().unwrap(), NON_ALPHANUMERIC);
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
-    spawn_blocking(move || {
-        pump(file, start, count, stamp, |item| {
-            tx.blocking_send(item).is_ok()
-        })
-    });
-    Ok(response
+    let response = response
         .header(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename*=UTF-8''{name}"),
         )
-        .header(header::CONTENT_LENGTH, count)
+        .header(header::CONTENT_LENGTH, count);
+    if head_only {
+        return Ok(response.body(Body::empty()).unwrap());
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    spawn_blocking(move || {
+        pump(file, start, count, stamp, |item| {
+            tx.blocking_send(item).is_ok()
+        });
+        stats_share.downloads.fetch_add(1, Ordering::Relaxed);
+        stats_share.bytes_sent.fetch_add(count, Ordering::Relaxed);
+        if let Some(once) = &stats_share.once {
+            once.notify_one();
+        }
+    });
+    Ok(response
         .body(Body::from_stream(
             tokio_stream::wrappers::ReceiverStream::new(rx),
         ))
@@ -962,7 +1058,9 @@ async fn upload(
             .await
             .map_err(|_| IO_ERROR)?;
         let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, file);
-        let received = incoming.copy(size, &mut writer, None).await;
+        // Hash inline on fresh (`offset == 0`) uploads to skip a full post-write re-read.
+        let mut inline_hash = (offset == 0).then(Sha256::new);
+        let received = incoming.copy(size, &mut writer, inline_hash.as_mut()).await;
         // Keep what arrived, so the client can continue from here.
         let flushed = writer.flush().await;
         let _ = writer.get_ref().sync_data().await;
@@ -970,9 +1068,14 @@ async fn upload(
         received?;
         flushed.map_err(|_| IO_ERROR)?;
         incoming.finish().await?;
+        let computed = inline_hash.map(|d| hex::encode(d.finalize()));
         let tmp = blocking(move || {
             let tmp = at.adopt(&part).map_err(|_| IO_ERROR)?;
-            if tmp.hash().ok().as_deref() != Some(hash.as_str()) {
+            let matches = match computed.as_deref() {
+                Some(h) => h == hash.as_str(),
+                None => tmp.hash().ok().as_deref() == Some(hash.as_str()),
+            };
+            if !matches {
                 return Err(CHANGED);
             }
             Ok(tmp)
@@ -980,6 +1083,8 @@ async fn upload(
         .await?;
         let precondition = q.old.map_or(Precondition::New, Precondition::Hash);
         publish(&s, q.path, tmp, precondition).await?;
+        s.uploads_done.fetch_add(1, Ordering::Relaxed);
+        s.bytes_received.fetch_add(size, Ordering::Relaxed);
         return Ok(StatusCode::CREATED);
     }
     let at = prepare(&s, &q, size).await?;
@@ -1010,6 +1115,8 @@ async fn upload(
     drop(writer);
     let precondition = q.old.map_or(Precondition::New, Precondition::Hash);
     publish(&s, q.path, tmp, precondition).await?;
+    s.uploads_done.fetch_add(1, Ordering::Relaxed);
+    s.bytes_received.fetch_add(size, Ordering::Relaxed);
     Ok(StatusCode::CREATED)
 }
 
@@ -1018,6 +1125,9 @@ async fn upload(
 /// edited on the host since then is kept.
 async fn trash(State(s): State<Shared>, Query(q): Query<Params>) -> Result<StatusCode, Failure> {
     writable(&s)?;
+    if s.drop_only {
+        return Err(DROP_ONLY);
+    }
     let old = q.old.ok_or(INVALID)?;
     let rel = q.path;
     let (share, path) = (s.clone(), rel.clone());
@@ -1046,6 +1156,9 @@ async fn chunk_list(
     State(s): State<Shared>,
     Query(q): Query<Params>,
 ) -> Result<Json<files::Chunks>, Failure> {
+    if s.drop_only {
+        return Err(DROP_ONLY);
+    }
     let permit = s
         .scans
         .clone()
@@ -1148,41 +1261,52 @@ async fn delta(
     let mut source = tokio::fs::File::from_std(old_file);
     let file = tokio::fs::File::from_std(tmp.reopen().map_err(|_| IO_ERROR)?);
     let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, file);
+    let mut digest = Sha256::new();
+    let mut copy_buf = vec![0u8; 256 * 1024];
     for op in recipe.ops {
         match op {
-            DeltaOp::Copy(offset, len) => {
+            DeltaOp::Copy(offset, mut len) => {
                 source
                     .seek(SeekFrom::Start(offset))
                     .await
                     .map_err(|_| IO_ERROR)?;
-                let copied = tokio::io::copy(
-                    &mut tokio::io::AsyncReadExt::take(&mut source, len),
-                    &mut writer,
-                )
-                .await
-                .map_err(|_| IO_ERROR)?;
-                if copied != len {
-                    return Err(CONFLICT);
+                while len > 0 {
+                    let want = (len as usize).min(copy_buf.len());
+                    let n = tokio::io::AsyncReadExt::read(&mut source, &mut copy_buf[..want])
+                        .await
+                        .map_err(|_| IO_ERROR)?;
+                    if n == 0 {
+                        return Err(CONFLICT);
+                    }
+                    digest.update(&copy_buf[..n]);
+                    writer
+                        .write_all(&copy_buf[..n])
+                        .await
+                        .map_err(|_| IO_ERROR)?;
+                    len -= n as u64;
                 }
             }
-            DeltaOp::Data(len) => incoming.copy(len, &mut writer, None).await?,
+            DeltaOp::Data(len) => incoming.copy(len, &mut writer, Some(&mut digest)).await?,
         }
     }
     incoming.finish().await?;
     writer.flush().await.map_err(|_| IO_ERROR)?;
     drop(writer);
+    let computed = hex::encode(digest.finalize());
     let source = source.into_std().await;
     let tmp = blocking(move || {
         if !source.metadata().is_ok_and(|m| Stamp::of(&m) == stamp) {
             return Err(CONFLICT);
         }
-        if tmp.hash().ok().as_deref() != Some(hash.as_str()) {
+        if computed != hash {
             return Err(CHANGED);
         }
         Ok(tmp)
     })
     .await?;
     publish(&s, q.path, tmp, Precondition::Verified(stamp)).await?;
+    s.uploads_done.fetch_add(1, Ordering::Relaxed);
+    s.bytes_received.fetch_add(size, Ordering::Relaxed);
     Ok(StatusCode::CREATED)
 }
 
@@ -1303,7 +1427,10 @@ mod tests {
             listener,
             "k".into(),
             None,
-            true,
+            ServeOptions {
+                write: true,
+                ..ServeOptions::default()
+            },
             Arc::new(AtomicBool::new(false)),
             async {
                 let _ = stopped.await;

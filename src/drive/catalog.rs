@@ -562,6 +562,29 @@ impl Hub {
             buf.flush()?;
         }
         files::commit(tmp, &out, None)?;
+        // Rotate older local kits for this device (keep the newest 2, matching
+        // Drive kit retention so hourly `autokit` never fills `restore_dir`).
+        let prefix = format!("jalantol-{}-", self.device);
+        let mut local_kits: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(&self.restore)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                if !name.starts_with(&prefix) || !name.ends_with(".jtkit") {
+                    return None;
+                }
+                let meta = e.metadata().ok()?;
+                meta.is_file()
+                    .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+            })
+            .collect();
+        local_kits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, old) in local_kits.into_iter().skip(2) {
+            if old != out {
+                let _ = fs::remove_file(old);
+            }
+        }
         // What the dashboard needs to say how fresh the newest kit is.
         self.set(
             "kit",

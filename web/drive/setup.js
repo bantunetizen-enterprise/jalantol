@@ -55,16 +55,42 @@ async function login(path) {
   // The first sign-in made this computer's vault key: ask to write its code down.
   if(result?.first)el("vault").hidden=false;
 }
-// The vault recovery code, after local sign-in. It is shown, never stored.
+// The vault recovery code, after local sign-in. It is shown, never stored,
+// and cleared automatically after 2 minutes or when the window loses focus.
+let codeTimer = null;
+function clearCode(){
+  clearTimeout(codeTimer);
+  codeTimer = null;
+  el("code").textContent = "";
+}
 async function showCode(){
   el("vault").hidden=false;
   el("code").textContent=await invoke("recovery_code");
+  clearTimeout(codeTimer);
+  codeTimer = setTimeout(clearCode, 120000);
 }
 el("revealCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
 el("showCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
-el("codeSaved").onclick=()=>{el("code").textContent="";el("vault").hidden=true;};
+el("codeSaved").onclick=()=>{clearCode();el("vault").hidden=true;};
+addEventListener("blur", clearCode);
+document.addEventListener("visibilitychange", () => { if (document.hidden) clearCode(); });
 async function keyStatus(){
   el("keyStatus").textContent=await invoke("keys_status").catch(e=>String(e));
+}
+function generateHexKey(){
+  const bytes=new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+}
+for(const [genBtn,inputId,label] of [["genBackup","backupKey","backup key"],["genRecovery","recoveryKey","recovery key"],["genPair","pairKey","pairing key"]]){
+  if(el(genBtn)) el(genBtn).onclick=async()=>{
+    const key=generateHexKey();
+    const field=el(inputId);
+    field.value=key;
+    field.type="text";
+    try{await navigator.clipboard.writeText(key);}catch{}
+    el("message").textContent="Generated a fresh 256-bit "+label+" and copied it to your clipboard. Save it in your password manager, then click Store.";
+  };
 }
 for(const [name,id,btn] of [["backup","backupKey","storeBackup"],["recovery","recoveryKey","storeRecovery"],["pair","pairKey","storePair"]])
   el(btn).onclick=()=>task("Authenticate to store the key…",async()=>{
@@ -85,6 +111,7 @@ for(const [name,id,btn] of [["backup","backupKey","storeBackup"],["recovery","re
       done=await invoke("store_key",payload(true));
     }
     el(id).value="";
+    el(id).type="password";
     if(name==="pair")el("pairPeer").value="";
     el("message").textContent=done;
     await keyStatus();
@@ -166,6 +193,7 @@ el("runKit").onclick=()=>task("Restoring and verifying every file. Large snapsho
     clearInterval(timer);
     stop.hidden=true;
     el("kitProgress").textContent="";
+    el("kitRecovery").value="";
     el("kitBackup").value="";
   }
 });

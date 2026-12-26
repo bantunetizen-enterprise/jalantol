@@ -179,7 +179,16 @@ impl Hub {
             .secret
             .set(secret)
             .map_err(|_| anyhow::anyhow!("Bridge already running"))?;
-        catalog::persist_durable(tmp, &self.dir.join("baper-agent.json"))?;
+        let dest = self.dir.join("baper-agent.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        catalog::persist_durable(tmp, &dest)?;
+        #[cfg(windows)]
+        crate::service::restrict_windows_acl(&dest);
         Ok(())
     }
     fn drive_health(&self, force: bool) -> &'static str {

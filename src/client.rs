@@ -52,6 +52,95 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
+struct SendProgress<R> {
+    inner: R,
+    total: u64,
+    sent: u64,
+    offset: u64,
+    started: Instant,
+    last_print: Option<Instant>,
+    prev_len: usize,
+    show: bool,
+}
+impl<R> SendProgress<R> {
+    fn new(inner: R, total: u64, offset: u64, show: bool) -> Self {
+        Self {
+            inner,
+            total,
+            sent: 0,
+            offset,
+            started: Instant::now(),
+            last_print: None,
+            prev_len: 0,
+            show,
+        }
+    }
+    fn clear(&mut self) {
+        if self.prev_len > 0 {
+            eprint!("\r{}\r", " ".repeat(self.prev_len));
+            let _ = io::stderr().flush();
+            self.prev_len = 0;
+        }
+    }
+}
+impl<R: Read> Read for SendProgress<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            self.clear();
+            return Ok(0);
+        }
+        self.sent += n as u64;
+        MOVED.fetch_add(n as u64, Ordering::Relaxed);
+        if self.show
+            && self
+                .last_print
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
+        {
+            let done = self.offset + self.sent;
+            let elapsed = self.started.elapsed().as_secs_f64();
+            let rate = if elapsed >= 0.25 {
+                self.sent as f64 / elapsed
+            } else {
+                0.0
+            };
+            let pct = (done.min(self.total) * 100)
+                .checked_div(self.total)
+                .unwrap_or(100);
+            let speed = if rate > 0.0 {
+                format!(" · {}/s", size(rate as u64))
+            } else {
+                String::new()
+            };
+            let eta = if rate > 1.0 && self.total > done {
+                format!(
+                    " · {} left",
+                    eta_text(((self.total - done) as f64 / rate).ceil() as u64)
+                )
+            } else {
+                String::new()
+            };
+            let line = format!(
+                "  {pct:>3}%  {} / {}{speed}{eta}",
+                size(done),
+                size(self.total)
+            );
+            let len = line.chars().count();
+            let pad = " ".repeat(self.prev_len.saturating_sub(len));
+            eprint!("\r{line}{pad}");
+            let _ = io::stderr().flush();
+            self.last_print = Some(Instant::now());
+            self.prev_len = len;
+        }
+        Ok(n)
+    }
+}
+impl<R> Drop for SendProgress<R> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// Bytes for people: `2.5 MB`, `419.4 MB`, `1.2 GB`.
 /// Bytes as people write them: 19.6 MB.
 pub fn size(bytes: u64) -> String {
@@ -962,7 +1051,16 @@ impl Peer {
         if have > 0 {
             req = req.header(header::RANGE, format!("bytes={have}-"));
         }
-        let mut response = req.send().map_err(unreachable)?;
+        let mut response = match req.send() {
+            Ok(r) => r,
+            Err(e) => {
+                if have == 0 {
+                    drop(file);
+                    let _ = fs::remove_file(&part);
+                }
+                return Err(unreachable(e));
+            }
+        };
         let total = match response.status() {
             StatusCode::RANGE_NOT_SATISFIABLE if have > 0 => {
                 // Already complete, or longer than the file: verify below.
@@ -997,7 +1095,13 @@ impl Peer {
                 file.set_len(0)?;
                 response.content_length().context("missing file size")?
             }
-            _ => return Err(failed(response)),
+            _ => {
+                if have == 0 {
+                    drop(file);
+                    let _ = fs::remove_file(&part);
+                }
+                return Err(failed(response));
+            }
         };
         if let Err(e) = check_claim(&response, hash) {
             drop(file);
@@ -1108,6 +1212,7 @@ impl Peer {
     }
 
     pub fn send(&self, file: &Path, remote: Option<String>) -> Result<()> {
+        use std::io::IsTerminal;
         ensure!(file.is_file(), "select a file");
         let name = file
             .file_name()
@@ -1115,12 +1220,34 @@ impl Peer {
             .context("invalid filename")?;
         let path = remote.as_deref().unwrap_or(name);
         files::validate(path)?;
-        self.upload(file, path, &files::hash(file)?, None)?;
+        let show = io::stderr().is_terminal();
+        let checking = format!("Hashing {path}…");
+        if show {
+            eprint!("\r{checking}");
+            let _ = io::stderr().flush();
+        }
+        let digest = files::hash(file);
+        if show {
+            eprint!("\r{}\r", " ".repeat(checking.chars().count()));
+            let _ = io::stderr().flush();
+        }
+        self.upload_with_progress(file, path, &digest?, None, show)?;
         println!("Sent {path}");
         Ok(())
     }
 
     fn upload(&self, file: &Path, path: &str, hash: &str, old: Option<&str>) -> Result<()> {
+        self.upload_with_progress(file, path, hash, old, false)
+    }
+
+    fn upload_with_progress(
+        &self,
+        file: &Path,
+        path: &str,
+        hash: &str,
+        old: Option<&str>,
+        progress: bool,
+    ) -> Result<()> {
         let size = file.metadata()?.len();
         let features = self.features();
         if let Some(old) = old
@@ -1142,7 +1269,7 @@ impl Peer {
             }
         }
         if features.resume && size >= RESUME_MIN {
-            return self.upload_resumable(file, path, hash, old, size);
+            return self.upload_resumable(file, path, hash, old, size, progress);
         }
         retrying(|| {
             let mut req = self
@@ -1157,7 +1284,7 @@ impl Peer {
             let len = input.metadata()?.len();
             Ok(req
                 .header("content-length", len)
-                .body(Body::sized(Counted(input), len)))
+                .body(Body::sized(SendProgress::new(input, len, 0, progress), len)))
         })?;
         Ok(())
     }
@@ -1169,6 +1296,7 @@ impl Peer {
         hash: &str,
         old: Option<&str>,
         size: u64,
+        progress: bool,
     ) -> Result<()> {
         let mut attempt = 0;
         loop {
@@ -1196,9 +1324,10 @@ impl Peer {
             if let Some(old) = old {
                 req = req.query(&[("old", old)])
             }
-            let req = req
-                .header("content-length", len)
-                .body(Body::sized(Counted(input.take(len)), len));
+            let req = req.header("content-length", len).body(Body::sized(
+                SendProgress::new(input.take(len), size, offset, progress),
+                len,
+            ));
             match checked(req) {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt < 3 && transient(&e) => {
@@ -1741,6 +1870,14 @@ impl Peer {
         }
         let (root, local, cache) = if exists || !dry_run {
             let root = folder.canonicalize()?;
+            if !dry_run {
+                let _ = files::sweep_temps(
+                    &files::Source::Ambient,
+                    &root,
+                    Duration::from_secs(24 * 3600),
+                    Duration::from_secs(3600),
+                );
+            }
             let cache = folder_cache(&root, dry_run)?;
             let local = files::list_cached(&root, "", true, true, Some(&cache))?;
             (root, local, cache)

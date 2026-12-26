@@ -238,9 +238,9 @@ pub(super) fn generate(path: &Path, ip: IpAddr, valid_days: Option<u32>) -> Resu
 impl Identity {
     pub fn load(path: &Path, names: &[String]) -> Result<Self> {
         let cert = fs::read(path.join("public.pem"))?;
-        let key = fs::read(path.join("key.pem"))?;
-        let identity =
-            reqwest::Identity::from_pem(&[cert.as_slice(), b"\n", key.as_slice()].concat())?;
+        let key = zeroize::Zeroizing::new(fs::read(path.join("key.pem"))?);
+        let combined = zeroize::Zeroizing::new([cert.as_slice(), b"\n", key.as_slice()].concat());
+        let identity = reqwest::Identity::from_pem(&combined)?;
         let own = CertificateDer::from_pem_slice(&cert)?;
         let fingerprint = digest(&own);
         let mut certs = vec![("local".into(), fingerprint.clone(), cert_not_after(&own))];

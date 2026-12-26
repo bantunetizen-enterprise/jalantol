@@ -206,19 +206,24 @@ impl Hub {
         Ok(json!({"dirs":dirs,"files":files,"more":count>offset+250}))
     }
     pub(super) fn last_copy(&self, path: &str, dest: &str) -> Result<Option<(i64, Job)>> {
-        let data:Option<(i64,String)>=self.db().prepare_cached("SELECT id,data FROM (SELECT id,data FROM jobs WHERE json_extract(data,'$.path')=? AND json_extract(data,'$.dest')=? AND state IN ('done','restoring') ORDER BY id DESC LIMIT 1) WHERE id NOT IN (SELECT job FROM invalid)")?.query_row(params![path,dest],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let db = self.reader()?;
+        let data: Option<(i64, String)> = db
+            .prepare_cached(
+                "SELECT id,data FROM (SELECT id,data FROM jobs WHERE j_path=? AND j_dest=? AND state IN ('done','restoring') ORDER BY id DESC LIMIT 1) WHERE id NOT IN (SELECT job FROM invalid)",
+            )?
+            .query_row(params![path, dest], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
         Ok(data
             .map(|(id, s)| serde_json::from_str(&s).map(|j| (id, j)))
             .transpose()?)
     }
     pub(super) fn busy(&self, path: &str, dest: &str) -> Result<bool> {
-        Ok(self.db().query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs
-            WHERE json_extract(data,'$.path')=? AND json_extract(data,'$.dest')=?
-            AND state NOT IN ('done','restoring','cancelled'))",
-            params![path, dest],
-            |r| r.get(0),
-        )?)
+        let db = self.reader()?;
+        Ok(db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE j_path=? AND j_dest=? AND state NOT IN ('done','restoring','cancelled'))",
+            )?
+            .query_row(params![path, dest], |r| r.get(0))?)
     }
     pub fn scan(
         &self,
@@ -427,8 +432,13 @@ impl Hub {
                 .optional()?;
             self.db()
                 .execute("DELETE FROM schedules WHERE id=?", [id])?;
-            // Nothing will retry a removed schedule's held upload.
+            // Nothing will retry a removed schedule's held upload or pending dirty watch set.
             if let Some((source, dest)) = pair {
+                self.runtime
+                    .dirty
+                    .lock()
+                    .unwrap()
+                    .remove(&(source.clone(), dest.clone()));
                 self.release(&source, &dest)?;
             }
         } else {
@@ -753,6 +763,9 @@ impl Hub {
             thread::sleep(Duration::from_millis(200));
         }
         self.flush_log();
+        // Clean exit via `std::process::exit(0)` in desktop/tray mode skips
+        // main-thread `Drop`, so remove the published bridge secret explicitly.
+        let _ = fs::remove_file(self.dir.join("baper-agent.json"));
         let _ = self.db().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     pub fn work(&self) -> Result<bool> {

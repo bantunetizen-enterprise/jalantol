@@ -141,6 +141,32 @@ impl Hub {
         }
         drop(preview);
         drop(_frames);
+        // Also sweep orphaned `.jalantol-*` restore staging files in `self.restore`.
+        if let Ok(entries) = fs::read_dir(&self.restore) {
+            for e in entries.flatten() {
+                let Ok(meta) = e.metadata() else { continue };
+                if !meta.is_file()
+                    || meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .unwrap_or_default()
+                        .as_secs()
+                        < p.stale_hours * 3600
+                {
+                    continue;
+                }
+                let name = e.file_name();
+                if name.to_str().is_some_and(|n| {
+                    n.strip_prefix(".jalantol-").is_some_and(|tail| {
+                        tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                }) && fs::remove_file(e.path()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
         self.temp_changed();
         self.compact(p)?;
         Ok(removed)
@@ -169,6 +195,7 @@ impl Hub {
              AND id NOT IN (SELECT job FROM members) AND id NOT IN(SELECT replacement FROM repairs);
           DELETE FROM pinned WHERE expires IS NOT NULL AND expires<CAST(strftime('%s','now') AS INTEGER);
           DELETE FROM hash_cache WHERE checked<CAST(strftime('%s','now') AS INTEGER)-90*86400;
+          DELETE FROM remote_state WHERE remote NOT IN (SELECT j_remote FROM jobs WHERE j_remote!='') AND remote NOT IN (SELECT remote FROM retired);
           ")?;
         members::collect(&tx)?;
         tx.commit()?;

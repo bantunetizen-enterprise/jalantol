@@ -835,6 +835,21 @@ impl Hub {
             let run = run_name(if canary { "test" } else { "file" }, id)?;
             let rel = format!("{run}/{}", job.path);
             self.materialize(&job, &rel)?;
+            if canary {
+                // Keep only the newest monthly canary directory so `restore_dir`
+                // does not accumulate 64 MiB/month indefinitely.
+                for e in fs::read_dir(&self.restore).into_iter().flatten().flatten() {
+                    let Some(name) = e.file_name().into_string().ok() else {
+                        continue;
+                    };
+                    if name.starts_with("restore-test-")
+                        && name != run
+                        && e.metadata().is_ok_and(|m| m.is_dir())
+                    {
+                        let _ = fs::remove_dir_all(e.path());
+                    }
+                }
+            }
             Ok(format!("Restored to {rel}"))
         })();
         // The health canary proves a real download and decryption end to end,

@@ -76,10 +76,14 @@ function size(n) {
 
 function render(data) {
   listing = data;
+  const dropOnly = !!data.drop_only;
   el('drop').hidden = !data.write;
   el('title').textContent = data.folder || 'Shared files';
-  el('mode').textContent = data.write ? 'Read & write' : 'Read only';
+  el('mode').textContent = dropOnly ? 'Drop-only inbox' : data.write ? 'Read & write' : 'Read only';
   el('upload').hidden = !data.write;
+  if (el('uploadFolder')) el('uploadFolder').hidden = !data.write;
+  document.querySelector('.tools').hidden = dropOnly;
+  document.querySelector('.deep').hidden = dropOnly;
   const nav = el('crumbs');
   nav.replaceChildren();
   const parts = current ? current.split('/') : [];
@@ -91,6 +95,77 @@ function render(data) {
     nav.append(button);
   });
   draw();
+}
+
+const PREVIEW_IMG = /\.(png|jpe?g|webp|gif|svg)$/i;
+const PREVIEW_TXT = /\.(txt|md|json|csv|log|ya?ml|toml|ini|conf|sh|ps1|py|rs|js|ts|css|html?)$/i;
+const PREVIEW_PDF = /\.pdf$/i;
+function previewKind(file) {
+  if (file.dir) return null;
+  if (PREVIEW_IMG.test(file.path) && file.size <= 10 * 1024 * 1024) return 'image';
+  if (PREVIEW_PDF.test(file.path) && file.size <= 10 * 1024 * 1024) return 'pdf';
+  if (PREVIEW_TXT.test(file.path) && file.size <= 1024 * 1024) return 'text';
+  return null;
+}
+
+let previewUrl = null;
+function closePreview() {
+  if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+  const dlg = el('previewModal');
+  if (dlg?.open) dlg.close();
+  if (el('previewBody')) el('previewBody').replaceChildren();
+}
+if (el('previewClose')) el('previewClose').onclick = closePreview;
+if (el('previewModal')) el('previewModal').addEventListener('close', () => {
+  if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+});
+
+async function openPreview(file, kind) {
+  const dlg = el('previewModal');
+  if (!dlg) return download(file.path);
+  closePreview();
+  el('previewTitle').textContent = file.path.split('/').pop();
+  el('previewDownload').onclick = () => download(file.path);
+  el('previewBody').textContent = 'Loading preview…';
+  dlg.showModal();
+  try {
+    const res = await api('/file?' + new URLSearchParams({path: file.path}));
+    if (kind === 'text') {
+      const pre = document.createElement('pre');
+      pre.textContent = await res.text();
+      el('previewBody').replaceChildren(pre);
+    } else {
+      const raw = await res.blob();
+      const mime = kind === 'pdf' ? 'application/pdf'
+        : /\.svg$/i.test(file.path) ? 'image/svg+xml'
+        : /\.png$/i.test(file.path) ? 'image/png'
+        : /\.webp$/i.test(file.path) ? 'image/webp'
+        : /\.gif$/i.test(file.path) ? 'image/gif' : 'image/jpeg';
+      previewUrl = URL.createObjectURL(new Blob([raw], {type: mime}));
+      if (kind === 'pdf') {
+        const frame = document.createElement('iframe');
+        frame.src = previewUrl;
+        frame.title = file.path;
+        el('previewBody').replaceChildren(frame);
+      } else {
+        const img = document.createElement('img');
+        img.src = previewUrl;
+        img.alt = file.path;
+        el('previewBody').replaceChildren(img);
+      }
+    }
+  } catch (e) {
+    el('previewBody').textContent = 'Preview unavailable: ' + e.message;
+  }
+}
+
+function downloadZipPaths(paths) {
+  flashStatus('Preparing ZIP download…', 5000);
+  const form = el('archive');
+  form.elements.key.value = key;
+  form.elements.paths.value = JSON.stringify(paths);
+  form.submit();
+  form.reset();
 }
 
 function draw() {
@@ -129,12 +204,34 @@ function draw() {
     row.append(icon(file.dir ? 'arrow' : 'down'));
     row.onclick = () => file.dir ? browse(file.path) : download(file.path);
     item.append(pick, row);
+    if (file.dir) {
+      const zipBtn = document.createElement('button');
+      zipBtn.type = 'button';
+      zipBtn.className = 'row-action';
+      zipBtn.textContent = 'ZIP';
+      zipBtn.title = 'Download folder as ZIP';
+      zipBtn.onclick = () => downloadZipPaths([file.path]);
+      item.append(zipBtn);
+    } else {
+      const kind = previewKind(file);
+      if (kind) {
+        const pv = document.createElement('button');
+        pv.type = 'button';
+        pv.className = 'row-action';
+        pv.textContent = 'Preview';
+        pv.title = 'Preview file';
+        pv.onclick = () => openPreview(file, kind);
+        item.append(pv);
+      }
+    }
     rows.append(item);
   }
   if (!n) {
     const empty = document.createElement('p');
     empty.className = 'empty';
-    empty.textContent = term ? (el('deep').checked ? 'No matches here or in subfolders.' : 'No matches in this folder.') : 'No files to show in this folder.';
+    empty.textContent = listing.drop_only
+      ? 'Drop-only inbox — upload or drop files above. Existing files stay private.'
+      : term ? (el('deep').checked ? 'No matches here or in subfolders.' : 'No matches in this folder.') : 'No files to show in this folder.';
     rows.append(empty);
   }
   el('rows').replaceChildren(rows);
@@ -180,14 +277,7 @@ el('all').onclick = () => {
   for (const f of listing.entries) every ? picked.delete(f.path) : picked.set(f.path, {dir: !!f.dir, size: f.size || 0});
   draw();
 };
-el('zip').onclick = () => {
-  flashStatus('Preparing ZIP download…', 5000);
-  const form = el('archive');
-  form.elements.key.value = key;
-  form.elements.paths.value = JSON.stringify([...picked.keys()]);
-  form.submit();
-  form.reset();
-};
+el('zip').onclick = () => downloadZipPaths([...picked.keys()]);
 
 let typing;
 const restart = () => { page = 0; load(current); };
@@ -261,18 +351,34 @@ el('picker').onchange = event => {
   event.target.value = '';
   upload(selected, current);
 };
+if (el('uploadFolder') && el('folderPicker')) {
+  el('uploadFolder').onclick = () => el('folderPicker').click();
+  el('folderPicker').onchange = event => {
+    const selected = Array.from(event.target.files);
+    event.target.value = '';
+    upload(selected, current);
+  };
+}
 
-// The host verifies uploads against this hash. Hashing reads the file twice and
-// shows its progress; Cancel stops it.
-let stopHashing = null;
+// The host verifies uploads against this hash. Reuse one Web Worker across
+// batches instead of spawning a new thread per file; Cancel terminates it.
+let hashWorker = null, stopHashing = null;
 function digest(file, progress) {
   if (!globalThis.Worker) return Promise.resolve(null);
   return new Promise(resolve => {
-    const worker = new Worker('/hash-worker.js');
-    const finish = hash => { worker.terminate(); stopHashing = null; resolve(hash); };
-    stopHashing = () => finish(null);
+    const worker = hashWorker || (hashWorker = new Worker('/hash-worker.js'));
+    let done = false;
+    const finish = (hash, kill = false) => {
+      if (done) return;
+      done = true;
+      stopHashing = null;
+      worker.onmessage = worker.onerror = null;
+      if (kill) { worker.terminate(); hashWorker = null; }
+      resolve(hash);
+    };
+    stopHashing = () => finish(null, true);
     worker.onmessage = ({data}) => 'done' in data ? progress(data.done / file.size) : finish(data.hash);
-    worker.onerror = () => finish(null);
+    worker.onerror = () => finish(null, true);
     worker.postMessage(file);
   });
 }
@@ -297,6 +403,7 @@ function sendFile(file, path, hash, sending) {
     xhr.onload = () => {
       if (xhr.status === 201) return resolve();
       const error = new Error(xhr.responseText || 'Upload failed');
+      error.status = xhr.status;
       error.retry = [423, 429, 503].includes(xhr.status);
       reject(error);
     };
@@ -306,21 +413,31 @@ function sendFile(file, path, hash, sending) {
   });
 }
 
+function numberedName(rel) {
+  const i = rel.lastIndexOf('/');
+  const dir = i >= 0 ? rel.slice(0, i + 1) : '';
+  const name = i >= 0 ? rel.slice(i + 1) : rel;
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? dir + name.slice(0, dot) + ' (2)' + name.slice(dot) : dir + name + ' (2)';
+}
+
 async function upload(files, dir) {
   if (!files.length || !listing?.write || el('upload').disabled) return;
-  const failed = [], errors = [];
+  const failed = [], errors = [], conflicts = [];
   let sent = 0;
   // Bytes still to send, for the time estimate of the whole queue.
   let waiting = files.reduce((n, f) => n + f.size, 0);
   cancelled = false;
   el('upload').disabled = true;
+  if (el('uploadFolder')) el('uploadFolder').disabled = true;
   el('transfers').hidden = el('cancel').hidden = el('progress').hidden = false;
-  el('failures').textContent = '';
+  el('failures').replaceChildren();
   el('retry').hidden = true;
   el('retry').onclick = null;
   for (const file of files) {
     if (cancelled) { failed.push(file); continue; }
-    const path = dir ? dir + '/' + file.name : file.name;
+    const relName = (file._rel || file.webkitRelativePath || file.name).replace(/\\/g, '/').replace(/^\/+/, '');
+    const path = dir ? dir + '/' + relName : relName;
     const label = (sent + failed.length + 1) + ' of ' + files.length + ' · ' + path;
     waiting -= file.size;
     el('progressLabel').textContent = label + ' · checking';
@@ -348,29 +465,107 @@ async function upload(files, dir) {
       }
       sent++;
     }
-    catch (error) { failed.push(file); errors.push(file.name + ' — ' + error.message); }
+    catch (error) {
+      if (error.status === 409) conflicts.push({file, relName, message: error.message});
+      else { failed.push(file); errors.push(relName + ' — ' + error.message); }
+    }
     finally { active = null; el('rate').textContent = ''; }
   }
   el('cancel').hidden = el('progress').hidden = true;
   el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to /' + dir;
-  el('failures').textContent = errors.join('\n');
+  const failBox = el('failures');
+  failBox.replaceChildren();
+  if (errors.length) {
+    const p = document.createElement('div');
+    p.textContent = errors.join('\n');
+    failBox.append(p);
+  }
+  for (const c of conflicts) {
+    const row = document.createElement('div');
+    row.className = 'conflict-row';
+    const nextName = numberedName(c.relName);
+    const msg = document.createElement('span');
+    msg.textContent = c.relName + ' already exists.';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Upload as ' + nextName.split('/').pop();
+    btn.onclick = () => {
+      const renamed = new File([c.file], nextName.split('/').pop(), {type: c.file.type, lastModified: c.file.lastModified});
+      renamed._rel = nextName;
+      upload([renamed], dir);
+    };
+    row.append(msg, btn);
+    failBox.append(row);
+  }
   if (failed.length) {
     el('retry').hidden = false;
     el('retry').onclick = () => upload(failed,dir);
   }
   el('upload').disabled = false;
+  if (el('uploadFolder')) el('uploadFolder').disabled = false;
   if (current === dir && key) await load(current);
 }
 el('cancel').onclick = () => { cancelled = true; stopHashing?.(); active?.abort(); };
+async function collectDropped(items) {
+  const out = [];
+  async function walk(entry, prefix) {
+    if (entry.isFile) {
+      const f = await new Promise((res, rej) => entry.file(res, rej));
+      f._rel = prefix ? prefix + '/' + f.name : f.name;
+      out.push(f);
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      let batch;
+      do {
+        batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        for (const child of batch) await walk(child, prefix ? prefix + '/' + entry.name : entry.name);
+      } while (batch.length);
+    }
+  }
+  for (const item of items) {
+    const entry = item.webkitGetAsEntry?.();
+    if (entry) await walk(entry, '');
+    else { const f = item.getAsFile?.(); if (f) out.push(f); }
+  }
+  return out;
+}
 document.ondragover = event => {
   event.preventDefault();
   if (listing?.write && !el('upload').disabled) el('drop').classList.add('active');
 };
 document.ondragleave = event => { if (!event.relatedTarget) el('drop').classList.remove('active'); };
-document.ondrop = event => {
+document.ondrop = async event => {
   event.preventDefault();
   el('drop').classList.remove('active');
-  upload(Array.from(event.dataTransfer.files), current);
+  const items = event.dataTransfer.items ? Array.from(event.dataTransfer.items) : [];
+  const files = items.length ? await collectDropped(items) : Array.from(event.dataTransfer.files);
+  upload(files, current);
 };
+// Keyboard shortcuts: / focuses search, Backspace goes up a folder, Esc clears selection.
+addEventListener('keydown', event => {
+  if (el('browser').hidden) return;
+  const tag = document.activeElement?.tagName;
+  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (event.key === '/' && !typing && !listing?.drop_only) {
+    event.preventDefault();
+    el('filter').focus();
+  } else if (event.key === 'Backspace' && !typing && current) {
+    event.preventDefault();
+    const parts = current.split('/');
+    parts.pop();
+    browse(parts.join('/'));
+  } else if (event.key === 'Escape') {
+    if (el('previewModal')?.open) closePreview();
+    else if (picked.size) clearSelection();
+  }
+});
 
-if (key) load(folderFromAddress());
+// Lock the share tab automatically after 30 minutes of inactivity.
+let idleTimer = null;
+function bumpIdle() {
+  clearTimeout(idleTimer);
+  if (key) idleTimer = setTimeout(() => { forget(); el('error').textContent = 'Session locked after 30 minutes of inactivity.'; }, 30 * 60 * 1000);
+}
+for (const ev of ['pointerdown', 'keydown']) addEventListener(ev, bumpIdle, {passive: true});
+
+if (key) { bumpIdle(); load(folderFromAddress()); }

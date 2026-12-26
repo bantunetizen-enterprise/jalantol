@@ -32,7 +32,8 @@
 <div id="running" hidden>
 <h2>Sharing <span id="name"></span></h2>
 <p id="mode"></p>
-<label for="url">Address</label><div class="path"><input id="url" readonly><button id="copyUrl">Copy</button><button id="open">Open</button><button id="toggleQr" aria-expanded="false">QR</button></div>
+<small id="shareStats" class="stats-pill" hidden></small>
+<label for="url">Address</label><div class="path"><input id="url" readonly><button id="copyUrl">Copy</button><button id="copySync" title="Copy CLI sync command">Sync cmd</button><button id="open">Open</button><button id="toggleQr" aria-expanded="false">QR</button></div>
 <div id="qrBox" hidden><div id="qr"></div><small id="qrHint">Scan to open the address on your phone. Send the access key separately.</small></div>
 <label for="key">Access key</label><div class="path"><input id="key" type="password" readonly autocomplete="off"><button id="reveal" aria-pressed="false">Show</button><button id="copyKey">Copy</button></div>
 <small id="keyHint">Send the address and key separately. A new key is made each time the share starts, so stopping it locks everyone out.</small>

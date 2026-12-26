@@ -14,11 +14,24 @@ const SEARCH_VISITS: usize = 200_000;
 
 /// An embedded asset the browser may keep, revalidating it by content hash.
 pub fn asset(headers: &HeaderMap, content_type: &'static str, body: &'static str) -> Response {
-    // Weak: the same tag covers the compressed and uncompressed forms.
-    let tag = format!(
-        "W/\"{}\"",
-        &hex::encode(Sha256::digest(body.as_bytes()))[..32]
-    );
+    static ETAGS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, String>>> =
+        std::sync::OnceLock::new();
+    let tag = {
+        let mut cache = ETAGS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .entry(body.as_ptr() as usize)
+            .or_insert_with(|| {
+                // Weak: the same tag covers the compressed and uncompressed forms.
+                format!(
+                    "W/\"{}\"",
+                    &hex::encode(Sha256::digest(body.as_bytes()))[..32]
+                )
+            })
+            .clone()
+    };
     let fresh = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -62,6 +75,9 @@ pub(super) struct Page {
     /// A subfolder search stopped early.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     truncated: bool,
+    /// Drop-only inbox: uploads allowed, browsing/downloads disabled.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    drop_only: bool,
 }
 
 impl Page {
@@ -70,6 +86,19 @@ impl Page {
             listing,
             total: None,
             truncated: false,
+            drop_only: false,
+        }
+    }
+    pub(super) fn drop_only_inbox(folder: String) -> Self {
+        Self {
+            listing: files::Listing {
+                folder,
+                write: true,
+                ..files::Listing::default()
+            },
+            total: Some(0),
+            truncated: false,
+            drop_only: true,
         }
     }
 }
@@ -158,6 +187,7 @@ pub(super) fn page(s: &Share, q: &Params) -> Result<Page, Failure> {
         listing,
         total: Some(total),
         truncated,
+        drop_only: false,
     })
 }
 
@@ -194,6 +224,9 @@ pub(super) async fn archive(
     }
     crate::awake::touch();
     let paths: Vec<String> = serde_json::from_str(&form.paths).map_err(|_| INVALID)?;
+    if s.drop_only {
+        return Err(DROP_ONLY);
+    }
     if paths.is_empty() {
         return Err(INVALID);
     }
@@ -228,9 +261,18 @@ pub(super) async fn archive(
     spawn_blocking(move || {
         let _permit = permit;
         let out = io::BufWriter::with_capacity(256 * 1024, Channel(tx.clone()));
-        if let Err(e) = write_zip(&s, items, strip, out) {
-            // Ends the body with an error, so a partial archive never looks whole.
-            let _ = tx.blocking_send(Err(e));
+        match write_zip(&s, items, strip, out) {
+            Ok(()) => {
+                s.downloads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(once) = &s.once {
+                    once.notify_one();
+                }
+            }
+            Err(e) => {
+                // Ends the body with an error, so a partial archive never looks whole.
+                let _ = tx.blocking_send(Err(e));
+            }
         }
     });
     let name = utf8_percent_encode(&format!("{name}.zip"), NON_ALPHANUMERIC).to_string();
@@ -259,6 +301,7 @@ fn write_zip(
     let source = files::Source::Confined(&s.dir);
     let mut skipped = vec![];
     pending.reverse();
+    let mut buf = vec![0u8; 256 * 1024];
     while let Some((path, dir)) = pending.pop() {
         let inside = path
             .get(strip..)
@@ -273,17 +316,22 @@ fn write_zip(
             }
             continue;
         }
-        let Ok((file, stamp)) = open(s, &path) else {
+        let Ok((mut file, stamp)) = open(s, &path) else {
             skipped.push(path);
             continue;
         };
         zip.start_file(inside, options)?;
-        let mut reader = file.take(stamp.size);
-        let copied = io::copy(&mut reader, &mut zip)?;
-        let unchanged = reader
-            .into_inner()
-            .metadata()
-            .is_ok_and(|m| Stamp::of(&m) == stamp);
+        let mut copied = 0u64;
+        while copied < stamp.size {
+            let want = ((stamp.size - copied) as usize).min(buf.len());
+            let n = file.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            zip.write_all(&buf[..n])?;
+            copied += n as u64;
+        }
+        let unchanged = file.metadata().is_ok_and(|m| Stamp::of(&m) == stamp);
         if copied != stamp.size || !unchanged {
             return Err(io::Error::other("file changed during download"));
         }

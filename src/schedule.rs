@@ -5,7 +5,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -369,7 +368,7 @@ pub fn describe(task_name: &str) -> Result<String> {
 }
 
 pub(crate) fn schtasks(args: &[&str]) -> Result<String> {
-    let out = Command::new("schtasks.exe")
+    let out = crate::child::command("schtasks.exe")
         .args(args)
         .output()
         .context("run schtasks.exe")?;
@@ -420,7 +419,7 @@ pub(crate) fn remove_empty_folder() {
         $f = $s.GetFolder('\\Jalantol'); \
         if ($f.GetTasks(1).Count -eq 0 -and $f.GetFolders(0).Count -eq 0) \
         { $s.GetFolder('\\').DeleteFolder('Jalantol', 0) }";
-    let _ = Command::new("powershell.exe")
+    let _ = crate::child::command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -545,7 +544,7 @@ pub(crate) mod unix {
     }
 
     pub(crate) fn run(program: &str, args: &[&str]) -> Result<String> {
-        let out = Command::new(program)
+        let out = crate::child::command(program)
             .args(args)
             .output()
             .with_context(|| format!("run {program}"))?;

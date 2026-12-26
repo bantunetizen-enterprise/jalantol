@@ -148,6 +148,12 @@ fn lookup(name: &str, devices: &[Device]) -> Result<Ipv4Addr> {
 }
 
 pub fn resolve(host: &str) -> Result<SocketAddrV4> {
+    let host = host.trim();
+    let host = host
+        .strip_prefix("http://")
+        .or_else(|| host.strip_prefix("https://"))
+        .unwrap_or(host)
+        .trim_end_matches('/');
     let (name, port) = match host.split_once(':') {
         Some((name, port)) => (name, port.parse::<u16>().context("invalid port")?),
         None => (host, 7433),
@@ -184,6 +190,14 @@ mod tests {
         }
         assert!(lookup("lab", &[peer(), peer()]).is_err());
         assert!(resolve("192.168.1.1").is_err());
+        assert_eq!(
+            resolve("http://100.64.1.2:7433/").unwrap(),
+            SocketAddrV4::new(Ipv4Addr::new(100, 64, 1, 2), 7433)
+        );
+        assert_eq!(
+            resolve("http://100.64.1.2/").unwrap(),
+            SocketAddrV4::new(Ipv4Addr::new(100, 64, 1, 2), 7433)
+        );
         let json: serde_json::Value =
             serde_json::from_str(&format_devices_json(&[peer()]).unwrap()).unwrap();
         assert_eq!(json[0]["name"], "spark");

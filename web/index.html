@@ -45,7 +45,7 @@
     </svg>
     <form id="connect">
       <h1>Open shared folder</h1>
-      <p>Enter the access key from the Jalantol terminal on <strong class="host"></strong>.</p>
+      <p>Enter the access key from Jalantol on <strong class="host"></strong>.</p>
       <label for="key">Access key</label>
       <div class="key-field">
         <input id="key" type="password" autocomplete="off" required placeholder="Paste access key">
@@ -58,8 +58,12 @@
   <section id="browser" hidden>
     <div class="bar">
       <div><span class="host"></span> <span id="mode"></span><h1 id="title"></h1></div>
-      <button id="upload" class="primary" hidden><svg class="icon"><use href="#up"/></svg>Upload files</button>
+      <div class="upload-actions">
+        <button id="upload" class="primary" hidden><svg class="icon"><use href="#up"/></svg>Upload files</button>
+        <button id="uploadFolder" hidden><svg class="icon"><use href="#folder"/></svg>Upload folder</button>
+      </div>
       <input id="picker" type="file" multiple hidden>
+      <input id="folderPicker" type="file" webkitdirectory multiple hidden>
     </div>
     <div class="tools">
       <input type="search" placeholder="Search this folder" id="filter" aria-label="Search this folder">
@@ -100,6 +104,16 @@
     <form id="save" method="post" action="/download" hidden><input name="path"><input name="key" type="password" autocomplete="off"></form>
     <form id="archive" method="post" action="/archive" hidden><input name="paths"><input name="key" type="password" autocomplete="off"></form>
   </section>
+  <dialog id="previewModal" aria-labelledby="previewTitle">
+    <div class="bar preview-head">
+      <strong id="previewTitle"></strong>
+      <div class="upload-actions">
+        <button type="button" id="previewDownload" class="primary">Download</button>
+        <button type="button" id="previewClose">Close</button>
+      </div>
+    </div>
+    <div id="previewBody"></div>
+  </dialog>
 </main>
 </body>
 </html>

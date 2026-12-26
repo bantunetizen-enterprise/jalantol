@@ -17,7 +17,7 @@ use std::{
 use tauri::{
     Manager,
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -452,27 +452,42 @@ fn each_line(source: impl Read, mut f: impl FnMut(String)) {
         }
     }
 }
-/// Hides long hexadecimal runs, such as keys or tokens, from diagnostics.
+/// Hides keys, OAuth tokens, and grouped vault recovery codes from diagnostics.
 fn redact(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut String| {
-        if run.len() >= 32 {
+    let mut tok = String::new();
+    let flush = |tok: &mut String, out: &mut String| {
+        if tok.is_empty() {
+            return;
+        }
+        let hex_only: usize = tok.chars().filter(|c| c.is_ascii_hexdigit()).count();
+        let dash_grouped_hex =
+            hex_only >= 32 && tok.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        let oauth_prefix =
+            tok.starts_with("ya29.") || tok.starts_with("1//") || tok.starts_with("GOCSPX-");
+        let long_secret = tok.len() >= 32
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && tok.bytes().any(|b| b.is_ascii_uppercase())
+            && tok.bytes().any(|b| b.is_ascii_lowercase())
+            && tok.bytes().any(|b| b.is_ascii_digit());
+        if dash_grouped_hex || oauth_prefix || long_secret {
             out.push_str("[redacted]");
         } else {
-            out.push_str(run);
+            out.push_str(tok);
         }
-        run.clear();
+        tok.clear();
     };
     for c in line.chars() {
-        if c.is_ascii_hexdigit() {
-            run.push(c);
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/') {
+            tok.push(c);
         } else {
-            flush(&mut run, &mut out);
+            flush(&mut tok, &mut out);
             out.push(c);
         }
     }
-    flush(&mut run, &mut out);
+    flush(&mut tok, &mut out);
     out
 }
 fn record(log: &Log, line: &str) {
@@ -971,7 +986,7 @@ fn run_capture(
             let mut line = Vec::new();
             while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
                 if let Some(state) = &progress {
-                    let text = String::from_utf8_lossy(&line).trim().to_owned();
+                    let text = redact(String::from_utf8_lossy(&line).trim());
                     if !text.is_empty() {
                         state.lock().unwrap().progress = text;
                     }
@@ -1701,6 +1716,7 @@ async fn restore_from_kit(
     .map_err(error)??;
     if std::mem::take(&mut state.lock().unwrap().cancelled) {
         if output.exists() {
+            sweep_staging(&output);
             reveal(&output);
         }
         return Err(format!(
@@ -1787,7 +1803,115 @@ async fn fetch_drive_kit(state: tauri::State<'_, Shared>, device: String) -> Res
     if !o.ok {
         return Err(o.failure("Could not download the recovery kit."));
     }
+    // Keep only the newest 2 downloaded kits per device in `base()/kits/`.
+    let prefix = format!("jalantol-{device}-from-drive-");
+    let mut kits: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !name.starts_with(&prefix) || !name.ends_with(".jtkit") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            meta.is_file()
+                .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    kits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, old) in kits.into_iter().skip(2) {
+        if old != output {
+            let _ = std::fs::remove_file(old);
+        }
+    }
     Ok(output.display().to_string())
+}
+/// Removes orphaned `.jalantol-XXXXXX` staging files inside `dir` after a hard-cancelled restore.
+fn sweep_staging(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            sweep_staging(&path);
+        } else if meta.is_file()
+            && entry.file_name().to_str().is_some_and(|n| {
+                n.strip_prefix(".jalantol-").is_some_and(|tail| {
+                    tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            })
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+/// Reaps a detached launcher child on Unix so `open`/`xdg-open` never leave zombies.
+fn reap(child: Child) {
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = thread::Builder::new()
+            .name("reap-helper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    drop(child);
+}
+/// Live transfer counters for the currently running share, or null when stopped/locked.
+#[tauri::command]
+async fn share_stats(state: tauri::State<'_, Shared>) -> Result<Value> {
+    let target = {
+        let s = state.lock().unwrap();
+        if s.locked {
+            None
+        } else {
+            s.share.as_ref().map(|r| (r.url.clone(), r.key.clone()))
+        }
+    };
+    let Some((url, key)) = target else {
+        return Ok(Value::Null);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let stats_url = format!("{}/stats", url.trim_end_matches('/'));
+        client()
+            .ok()
+            .and_then(|c| {
+                c.get(&stats_url)
+                    .bearer_auth(&key)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .ok()
+            })
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.json::<Value>().ok())
+            .unwrap_or(Value::Null)
+    })
+    .await
+    .map_err(error)
+}
+/// Reveals an existing local folder (or a file's parent folder) in the OS file manager.
+#[tauri::command]
+fn reveal_path(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<()> {
+    if state.lock().unwrap().locked {
+        return Err("Unlock Jalantol first.".into());
+    }
+    if !path.is_absolute() || !path.exists() {
+        return Err("Choose an existing folder or file.".into());
+    }
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().ok_or("No parent folder")?.to_path_buf()
+    };
+    reveal(&dir);
+    Ok(())
 }
 /// Opens a folder in the file manager, best effort.
 fn reveal(folder: &Path) {
@@ -1798,12 +1922,15 @@ fn reveal(folder: &Path) {
     } else {
         "xdg-open"
     };
-    let _ = Command::new(program)
+    if let Ok(child) = Command::new(program)
         .arg(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        reap(child);
+    }
 }
 #[tauri::command]
 async fn start_drive(state: tauri::State<'_, Shared>, config: Config) -> Result<()> {
@@ -2601,7 +2728,7 @@ fn open_share(state: tauri::State<Shared>) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(drop)
+        .map(reap)
         .map_err(error)
 }
 
@@ -2892,6 +3019,8 @@ fn main() {
             unlock,
             share_activity,
             share_status,
+            share_stats,
+            reveal_path,
             cli_services,
             stop_cli_service,
             start_share,
@@ -2930,6 +3059,16 @@ fn main() {
                 ))?)
                 .menu(&menu)
                 .tooltip("Jalantol Drive")
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show(tray.app_handle());
+                    }
+                })
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show(app),
                     "share" => {
@@ -2938,15 +3077,27 @@ fn main() {
                         // The question and the wait for open transfers both
                         // block, so not on the UI thread.
                         thread::spawn(move || {
-                            let asked = state.lock().unwrap().share.as_ref().map(|r| (r.child.id(), r.name()));
-                            let Some((id, name)) = asked else {
+                            let asked = state
+                                .lock()
+                                .unwrap()
+                                .share
+                                .as_ref()
+                                .map(|r| (r.child.id(), r.name(), r.options.keep));
+                            let Some((id, name, keep)) = asked else {
                                 return;
+                            };
+                            let detail = if keep {
+                                format!(
+                                    "Stop sharing {name}? Everyone using it loses access. Your saved key will be kept for next time."
+                                )
+                            } else {
+                                format!(
+                                    "Stop sharing {name}? Everyone using it loses access, and the next share gets a new key."
+                                )
                             };
                             let stop = app
                                 .dialog()
-                                .message(format!(
-                                    "Stop sharing {name}? Everyone using it loses access, and the next share gets a new key."
-                                ))
+                                .message(detail)
                                 .title("Stop sharing")
                                 .kind(MessageDialogKind::Warning)
                                 .buttons(MessageDialogButtons::OkCancelCustom(
@@ -3538,5 +3689,31 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redact_hides_keys_oauth_and_recovery_codes_without_mangling_paths() {
+        let hex64 = "a1b2c3d4".repeat(8);
+        assert_eq!(
+            redact(&format!("Access key: {hex64}")),
+            "Access key: [redacted]"
+        );
+        let grouped = "0000aaaa-1111bbbb-2222cccc-3333dddd-4444eeee-5555ffff-66667777-88889999";
+        assert_eq!(redact(&format!("Code: {grouped}")), "Code: [redacted]");
+        let oauth_access = format!("token={}a0ExampleSyntheticValue", "ya29.");
+        assert_eq!(redact(&oauth_access), "token=[redacted]");
+        let oauth_refresh = format!("refresh={}0gExampleSyntheticRefresh", "1//");
+        assert_eq!(redact(&oauth_refresh), "refresh=[redacted]");
+        let oauth_secret = format!("secret={}ExampleSyntheticSecret123", "GOCSPX-");
+        assert_eq!(redact(&oauth_secret), "secret=[redacted]");
+        assert_eq!(
+            redact("bearer AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+            "bearer [redacted]"
+        );
+        // Normal filesystem paths and lowercase folder names stay readable.
+        let path = r"C:\Users\user\backup-2026-12-26-my-long-folder-name\notes.txt";
+        assert_eq!(redact(path), path);
+        let unix = "/home/user/projects/2026-release-notes-v2/report.pdf";
+        assert_eq!(redact(unix), unix);
     }
 }

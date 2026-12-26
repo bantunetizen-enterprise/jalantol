@@ -1,5 +1,12 @@
 use super::{transfer::Job, *};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct FlagGuard<'a>(&'a AtomicBool);
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 impl Hub {
     pub fn insights(&self) -> Result<Value> {
@@ -55,9 +62,20 @@ impl Hub {
         let id = v["id"].as_i64().unwrap_or(-1);
         match v["op"].as_str().unwrap_or_default() {
             "scrub" => {
+                ensure!(
+                    !self.runtime.scrub_active.swap(true, Ordering::AcqRel),
+                    "A scrub check is already running"
+                );
                 let h = self.clone();
-                let count = h.prefs()?.scrub_files.max(1);
+                let count = match h.prefs() {
+                    Ok(p) => p.scrub_files.max(1),
+                    Err(e) => {
+                        self.runtime.scrub_active.store(false, Ordering::Release);
+                        return Err(e);
+                    }
+                };
                 std::thread::spawn(move || {
+                    let _reset = FlagGuard(&h.runtime.scrub_active);
                     if let Err(e) = h.scrub(count) {
                         h.log("scrub failed", &e.to_string())
                     }
@@ -65,8 +83,26 @@ impl Hub {
             }
             "audit" | "reconnect" => {
                 let audit = v["op"] == "audit";
+                let flag = if audit {
+                    &self.runtime.audit_active
+                } else {
+                    &self.runtime.reconnect_active
+                };
+                ensure!(
+                    !flag.swap(true, Ordering::AcqRel),
+                    if audit {
+                        "A Drive audit is already running"
+                    } else {
+                        "A Drive reconnect is already running"
+                    }
+                );
                 let h = self.clone();
                 std::thread::spawn(move || {
+                    let _reset = FlagGuard(if audit {
+                        &h.runtime.audit_active
+                    } else {
+                        &h.runtime.reconnect_active
+                    });
                     let result = if audit {
                         h.audit()
                     } else {
@@ -205,20 +241,35 @@ impl Hub {
         folder: bool,
     ) -> Result<Value> {
         let h = self.clone();
-        let run = transfer::run_name(if folder { "snapshot" } else { "file" }, id)?;
-        let first = if folder {
-            self.dispatch(&source, json!({"op":"manifest","id":id}))?
-        } else {
-            let j = self.dispatch(&source, json!({"op":"version","id":id}))?;
-            json!({"count":1,"total":j["size"],"jobs":[{"id":id,"job":j}]})
+        ensure!(
+            !self.runtime.recover_active.swap(true, Ordering::AcqRel),
+            "Another group restore is already running"
+        );
+        let prep = (|| -> Result<_> {
+            let run = transfer::run_name(if folder { "snapshot" } else { "file" }, id)?;
+            let first = if folder {
+                self.dispatch(&source, json!({"op":"manifest","id":id}))?
+            } else {
+                let j = self.dispatch(&source, json!({"op":"version","id":id}))?;
+                json!({"count":1,"total":j["size"],"jobs":[{"id":id,"job":j}]})
+            };
+            self.dispatch(&target, json!({"op":"space","size":first["total"]}))?;
+            Ok((run, first))
+        })();
+        let (run, first) = match prep {
+            Ok(v) => v,
+            Err(e) => {
+                self.runtime.recover_active.store(false, Ordering::Release);
+                return Err(e);
+            }
         };
-        self.dispatch(&target, json!({"op":"space","size":first["total"]}))?;
         let shown = first["jobs"][0]["job"]["path"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
         let directory = run.clone();
         std::thread::spawn(move || {
+            let _reset = FlagGuard(&h.runtime.recover_active);
             let mut complete = 0;
             let result = (|| -> Result<()> {
                 let count = first["count"].as_u64().context("missing count")?;

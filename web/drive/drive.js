@@ -650,16 +650,21 @@ function go(t) {
   selected.clear();
   if (t === "Storage" && tab !== t) lastScan = 0;
   if (tab === "Storage" && t !== "Storage") dropStorageCache();
+  if (["Files", "History"].includes(tab) && !["Files", "History"].includes(t)) clearThumbnails();
   tab = t;
   document.body.classList.remove("mobileMenu");
   filter = "All";
   render();
 }
 document.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => go(b.dataset.tab)));
-// The desktop app can also share a folder; a browser dashboard cannot.
+// The desktop app can also share or sync a folder; a browser dashboard cannot.
 if (nativeDrive) {
   $("shareFolder").hidden = false;
   $("shareFolder").onclick = () => location.assign("share.html");
+  if ($("syncFolder")) {
+    $("syncFolder").hidden = false;
+    $("syncFolder").onclick = () => location.assign("sync.html");
+  }
 }
 $("filters").onclick = (e) => {
   if (e.target.dataset.filter) {

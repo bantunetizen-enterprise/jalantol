@@ -39,6 +39,7 @@ function show(state) {
     el("key").type = "password";
     el("reveal").textContent = "Show";
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
+    if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
     if (el("serviceNotice")) { el("serviceNotice").hidden = true; if (el("serviceNoticeText")) el("serviceNoticeText").textContent = ""; cliServiceName = null; }
     el("lockedStop").hidden = !share;
     el("lockedText").textContent = share
@@ -52,6 +53,7 @@ function show(state) {
   if (el("shareStartup") && typeof state.startup === "boolean") el("shareStartup").checked = state.startup;
   if (!share) {
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
+    if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
     if (state.notice) el("message").textContent = state.notice;
     return;
   }
@@ -72,6 +74,32 @@ function show(state) {
     ? "Send the address and key separately. This share keeps its key when it restarts; on another computer, jalantol key save stores it for scheduled syncs."
     : "Send the address and key separately. A new key is made each time the share starts, so stopping it locks everyone out.";
   el("firewallRunning").hidden = !(windows && share.tailscale);
+  pollStats();
+}
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : String(n)) + " " + u[i];
+}
+async function pollStats() {
+  const pill = el("shareStats");
+  if (!pill || el("running").hidden || !el("locked").hidden) return;
+  try {
+    const s = await invoke("share_stats");
+    if (!s || el("running").hidden || !el("locked").hidden) { pill.hidden = true; return; }
+    const dl = Number(s.downloads) || 0, ul = Number(s.uploads) || 0;
+    const parts = [];
+    parts.push(`${dl} download${dl === 1 ? "" : "s"}${s.bytes_sent ? " (" + fmtBytes(s.bytes_sent) + ")" : ""}`);
+    if (ul > 0 || !el("mode").textContent.startsWith("Read only")) {
+      parts.push(`${ul} upload${ul === 1 ? "" : "s"}${s.bytes_received ? " (" + fmtBytes(s.bytes_received) + ")" : ""}`);
+    }
+    pill.textContent = "Live activity · " + parts.join(" · ");
+    pill.hidden = false;
+  } catch {
+    pill.hidden = true;
+  }
 }
 async function refresh() {
   const state = await invoke("share_status");
@@ -131,6 +159,32 @@ for (const type of ["pointerdown", "keydown"]) addEventListener(type, () => {
 el("open").onclick = () => task("", () => invoke("open_share"));
 el("copyUrl").onclick = () => copy("url");
 el("copyKey").onclick = () => copy("key");
+if (el("copySync")) {
+  el("copySync").onclick = async () => {
+    const raw = el("url").value.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    if (!raw) return;
+    const cmd = `jalantol sync ${raw} ./local-folder`;
+    try { await navigator.clipboard.writeText(cmd); }
+    catch {
+      const ta = document.createElement("textarea");
+      ta.value = cmd;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    el("message").textContent = "Sync command copied (access key is kept separate).";
+  };
+}
+if (window.__TAURI__?.webview?.getCurrentWebview) {
+  window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(e => {
+    if (e.payload?.type !== "drop" || !e.payload.paths?.length) return;
+    if (el("setup").hidden || !el("locked").hidden || busy) return;
+    el("folder").value = e.payload.paths[0];
+    ready();
+    el("message").textContent = "Folder selected from drag and drop.";
+  });
+}
 if (el("toggleQr")) {
   el("toggleQr").onclick = () => {
     const showQr = el("qrBox").hidden;

@@ -1486,3 +1486,117 @@ fn get_into_existing_directory_and_ls_human() {
         vec![0x5a; 4096]
     );
 }
+
+#[test]
+fn drop_only_allows_uploads_and_blocks_downloads() {
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("secret.txt"), "existing").unwrap();
+    let cache = tempdir().unwrap();
+    let mut child = Command::new(BIN)
+        .env("JALANTOL_TOKEN", KEY)
+        .env("JALANTOL_CACHE_DIR", cache.path())
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["serve", "--port", "0", "--drop-only"])
+        .arg(host.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if let Some(u) = line.strip_prefix("Open: ") {
+            url = u.trim_end_matches('/').to_owned();
+        }
+        if line.starts_with("Press Ctrl") {
+            break;
+        }
+    }
+    let c = client();
+    // Listing returns an empty drop-only inbox; existing files are never disclosed.
+    let list: serde_json::Value = c
+        .get(format!("{url}/list?path="))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(list["drop_only"], true);
+    assert_eq!(list["write"], true);
+    assert_eq!(list["entries"].as_array().unwrap().len(), 0);
+    // Downloads are refused with 403 Forbidden.
+    let dl = c
+        .get(format!("{url}/file?path=secret.txt"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap();
+    assert_eq!(dl.status(), 403);
+    // Uploads succeed and write into the inbox folder.
+    let put = c
+        .put(format!("{url}/file?path=dropped.txt"))
+        .bearer_auth(KEY)
+        .body("hello inbox")
+        .send()
+        .unwrap();
+    assert_eq!(put.status(), 201);
+    assert_eq!(
+        fs::read_to_string(host.path().join("dropped.txt")).unwrap(),
+        "hello inbox"
+    );
+    // Stats endpoint reflects the completed upload.
+    let st: serde_json::Value = c
+        .get(format!("{url}/stats"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st["uploads"], 1);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn serve_once_stops_after_first_download() {
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("one.txt"), "once-only").unwrap();
+    let cache = tempdir().unwrap();
+    let mut child = Command::new(BIN)
+        .env("JALANTOL_TOKEN", KEY)
+        .env("JALANTOL_CACHE_DIR", cache.path())
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["serve", "--port", "0", "--once"])
+        .arg(host.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if let Some(u) = line.strip_prefix("Open: ") {
+            url = u.trim_end_matches('/').to_owned();
+        }
+        if line.starts_with("Press Ctrl") {
+            break;
+        }
+    }
+    let body = client()
+        .get(format!("{url}/file?path=one.txt"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(body, "once-only");
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "serve --once did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+}

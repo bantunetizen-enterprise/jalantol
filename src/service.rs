@@ -8,7 +8,6 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 /// What `service install` writes into the unit.
@@ -224,7 +223,7 @@ fn paths(name: &str) -> Result<Paths> {
 
 /// Runs `systemctl --user ARGS` (or another tool) and says what failed.
 fn run(program: &str, args: &[&str]) -> Result<()> {
-    let out = Command::new(program)
+    let out = crate::child::command(program)
         .args(args)
         .output()
         .with_context(|| format!("run {program}"))?;
@@ -238,7 +237,7 @@ fn run(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 fn query(program: &str, args: &[&str]) -> String {
-    Command::new(program)
+    crate::child::command(program)
         .args(args)
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
@@ -272,7 +271,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
 /// access (equivalent to Unix `chmod 600`), removing inherited group/user ACLs.
 #[cfg(windows)]
 pub(crate) fn restrict_windows_acl(path: &Path) {
-    let sid = Command::new("whoami")
+    let sid = crate::child::command("whoami")
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
         .ok()
@@ -292,7 +291,7 @@ pub(crate) fn restrict_windows_acl(path: &Path) {
         );
         return;
     };
-    let ok = Command::new("icacls")
+    let ok = crate::child::command("icacls")
         .arg(path)
         .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(F)")])
         .stdout(std::process::Stdio::null())
@@ -805,6 +804,7 @@ pub fn uninstall(name: &str, keep_key: bool) -> Result<()> {
         label
     };
     let _ = fs::remove_file(&f.about);
+    let _ = fs::remove_file(&f.log);
     if !keep_key {
         let _ = fs::remove_file(&f.key);
     }
@@ -1048,7 +1048,7 @@ fn stop_windows_share(key: &Path) {
          Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{key}') }} | \
          ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
     );
-    let _ = Command::new("powershell.exe")
+    let _ = crate::child::command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1206,7 +1206,10 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let out = Command::new("icacls").arg(&env).output().unwrap();
+            let out = std::process::Command::new("icacls")
+                .arg(&env)
+                .output()
+                .unwrap();
             let text = String::from_utf8_lossy(&out.stdout);
             assert!(
                 !text.contains("BUILTIN\\Users"),
