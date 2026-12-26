@@ -712,6 +712,7 @@ $("pause").onclick = () =>
   });
 $("close").onclick = () => $("dialog").close();
 $("dialog").addEventListener("close", () => {
+  if ($("dialog").open) return;
   $("form").onclick = null;
   $("form").replaceChildren();
 });

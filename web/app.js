@@ -171,6 +171,7 @@ function closePreview() {
 }
 if (el('previewClose')) el('previewClose').onclick = closePreview;
 if (el('previewModal')) el('previewModal').addEventListener('close', () => {
+  if (el('previewModal').open) return;
   previewSeq++;
   previewCurrentPath = null;
   clearPreviewMedia();
@@ -600,6 +601,9 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir) {
     await sendFile(c.file, fullPath, hash, () => {});
     recordSent(fullPath, c.file.size);
     row.remove();
+    if (!el('failures').children.length && el('retry').hidden) {
+      el('progressLabel').textContent = 'All conflicts resolved.';
+    }
     flashStatus('Uploaded as ' + nextName);
     if (listing?.drop_only) draw();
     else if (current === baseDir && key) await load(current);
