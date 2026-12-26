@@ -286,6 +286,8 @@ function closeMiniPlayer() {
     audio.onloadedmetadata = null;
     try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch {}
   }
+  if (el('miniPrev')) el('miniPrev').hidden = true;
+  if (el('miniNext')) el('miniNext').hidden = true;
   if (bar) bar.hidden = true;
   clearMediaSession();
 }
@@ -296,6 +298,9 @@ function startMiniTrack(filePath, fileName, streamUrl, pos = 0, rate = 1, playin
   miniCurrentPath = filePath;
   el('miniTitle').textContent = fileName;
   el('miniPlayer').hidden = false;
+  const multi = miniQueue.length > 1;
+  if (el('miniPrev')) el('miniPrev').hidden = !multi;
+  if (el('miniNext')) el('miniNext').hidden = !multi;
   mini.onloadedmetadata = () => {
     mini.onloadedmetadata = null;
     try { mini.currentTime = pos; } catch {}
@@ -306,13 +311,15 @@ function startMiniTrack(filePath, fileName, streamUrl, pos = 0, rate = 1, playin
   if (el('miniSpeed')) el('miniSpeed').textContent = rate + '×';
   attachMediaSession(fileName, mini, stepMini);
 }
-async function stepMini(delta) {
+async function stepMini(delta, wrap = true) {
   const tracks = miniQueue.length
     ? miniQueue
     : previewableList().filter(x => x.kind === 'audio').map(x => x.file.path);
   const idx = tracks.indexOf(miniCurrentPath);
   if (idx < 0 || tracks.length < 2) return;
-  const nextPath = tracks[(idx + delta + tracks.length) % tracks.length];
+  const raw = idx + delta;
+  if (!wrap && (raw < 0 || raw >= tracks.length)) return;
+  const nextPath = tracks[(raw + tracks.length) % tracks.length];
   const seq = ++miniSeq;
   const rate = el('miniAudio')?.playbackRate || 1;
   const url = await issueMediaUrl(nextPath).catch(() => null);
@@ -323,7 +330,12 @@ if (el('miniAudio')) {
   el('miniAudio').addEventListener('play', () => {
     el('previewBody')?.querySelectorAll('audio,video').forEach(m => { try { m.pause(); } catch {} });
   });
+  el('miniAudio').addEventListener('ended', () => {
+    if (miniQueue.length > 1) stepMini(1, false);
+  });
 }
+if (el('miniPrev')) el('miniPrev').onclick = () => stepMini(-1);
+if (el('miniNext')) el('miniNext').onclick = () => stepMini(1);
 if (el('miniClose')) el('miniClose').onclick = closeMiniPlayer;
 if (el('miniBack')) el('miniBack').onclick = () => { const a = el('miniAudio'); if (a) a.currentTime = Math.max(0, a.currentTime - 10); };
 if (el('miniFwd')) el('miniFwd').onclick = () => { const a = el('miniAudio'); if (a) a.currentTime = Math.min(a.duration || a.currentTime + 10, a.currentTime + 10); };
