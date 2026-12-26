@@ -22,9 +22,11 @@ function normalizeHost(raw) {
 }
 function options() {
   const mc = el("maxChange") ? Number(el("maxChange").value) : 30;
-  return { host: normalizeHost(el("host").value), folder: el("folder").value, mode: mode(),
+  const out = { host: normalizeHost(el("host").value), folder: el("folder").value, mode: mode(),
     delete: mode() === "two-way" && el("delete").checked, replace: mode() !== "two-way" && el("replace").checked,
     max_change: mc > 0 ? mc : null, interval: el("interval") ? el("interval").value : "1h" };
+  if (el("excludeJunk")?.checked) out.exclude_junk = true;
+  return out;
 }
 function ready() {
   const twoWay = mode() === "two-way";
@@ -36,6 +38,7 @@ function ready() {
   el("missing").textContent = missing;
   for (const id of ["preview", "run", "hourly"]) el(id).disabled = busy || !!missing;
   if (el("interval")) el("interval").disabled = busy || !!missing;
+  if (el("testLink")) el("testLink").disabled = busy || !el("host").value.trim();
   if (el("checkTrash")) el("checkTrash").disabled = busy || !el("folder").value;
   el("saveKey").disabled = busy || !el("host").value.trim() || !el("key").value;
 }
@@ -53,17 +56,19 @@ function renderChips(outText, conflictsCount, dry = false) {
   const box = el("syncChips");
   if (!box) return;
   const lines = (outText || "").split(/\r?\n/);
-  let gets = 0, sends = 0, dels = 0, updates = 0;
+  let gets = 0, sends = 0, dels = 0, updates = 0, deltas = 0;
   for (const l of lines) {
-    if (/^\s*(GET|COPY|DELTA)\s+/.test(l)) gets++;
+    if (/^\s*(GET|COPY)\s+/.test(l)) gets++;
     else if (/^\s*SEND\s+/.test(l)) sends++;
     else if (/^\s*(ADD|UPDATE)\s+/.test(l)) updates++;
     else if (/^\s*(DELETE|TRASH)\s+/.test(l)) dels++;
+    else if (/^\s*DELTA\s+/.test(l)) deltas++;
   }
   const chips = [];
   if (gets) chips.push({ text: dry ? `+${gets} to receive` : `+${gets} received` });
   if (sends) chips.push({ text: dry ? `↑${sends} to send` : `↑${sends} sent` });
   if (updates) chips.push({ text: dry ? `↻${updates} to sync` : `↻${updates} synced` });
+  if (deltas) chips.push({ text: `⚡${deltas} delta` });
   if (dels) chips.push({ text: dry ? `−${dels} to trash` : `−${dels} trashed`, warn: true });
   if (conflictsCount) chips.push({ text: `${conflictsCount} ${conflictsCount === 1 ? "conflict" : "conflicts"}`, warn: true });
   box.replaceChildren(...chips.map(c => {
@@ -112,6 +117,10 @@ function show(title, result, banner = "", dry = false, showChips = false) {
     name.textContent = path;
     item.append(name);
     if (el("folder").value) {
+      const cmpBtn = document.createElement("button");
+      cmpBtn.textContent = "Compare";
+      cmpBtn.onclick = () => openCompare(path);
+      item.append(cmpBtn);
       const openBtn = document.createElement("button");
       openBtn.textContent = "Show in folder";
       openBtn.onclick = () => invoke("reveal_path", { path: el("folder").value, rel: path }).catch(() => {});
@@ -156,6 +165,11 @@ function watch() {
     try {
       const state = await invoke("sync_status").catch(() => null);
       if (!state || !watching) return;
+      if (state.locked) {
+        unwatch();
+        refresh().catch(() => {});
+        return;
+      }
       el("progress").textContent = state.progress || "Syncing…";
       if (!state.running) {
         unwatch();
@@ -206,6 +220,7 @@ async function refresh() {
     el("replace").checked = !!s.replace;
     if (el("maxChange") && s.max_change !== undefined) el("maxChange").value = s.max_change ? String(s.max_change) : "0";
     if (el("interval") && s.interval) el("interval").value = s.interval;
+    if (el("excludeJunk")) el("excludeJunk").checked = !!s.exclude_junk;
     await scheduleState();
     await keyState();
   }
@@ -275,9 +290,67 @@ el("saveKey").onclick = () => task("Checking the key with the share…", async (
 });
 el("host").addEventListener("change", () => {
   clearStaleResult();
+  if (el("linkState")) el("linkState").textContent = "";
   keyState().catch(() => {});
   scheduleState().catch(() => {});
 });
+if (el("testLink")) {
+  el("testLink").onclick = () => task("Testing connection speed…", async () => {
+    const host = normalizeHost(el("host").value);
+    if (host !== el("host").value) el("host").value = host;
+    const res = await invoke("test_sync_link", { host });
+    const rtt = res.rtt_ms != null ? `${res.rtt_ms} ms` : "reachable";
+    const speed = res.throughput_mb_s != null ? ` · ${res.throughput_mb_s} MB/s` : "";
+    const note = res.relay_suspected
+      ? " (slow — may be relayed via Tailscale DERP)"
+      : res.throughput_mb_s != null ? " (direct link)" : "";
+    if (el("linkState")) el("linkState").textContent = (res.relay_suspected ? "⚠ " : "✓ ") + rtt + speed + note;
+  });
+}
+function fmtSize(n) {
+  if (n == null) return "unknown";
+  let v = Number(n), i = 0;
+  while (v >= 1024 && i < 4) { v /= 1024; i++; }
+  return (i ? v.toFixed(1) : String(v)) + " " + ["B", "KB", "MB", "GB", "TB"][i];
+}
+async function openCompare(path) {
+  const dlg = el("compareModal");
+  if (!dlg) return;
+  await task(`Comparing ${path}…`, async () => {
+    const info = await invoke("compare_conflict", { options: options(), path });
+    el("compareTitle").textContent = "Compare · " + info.path;
+    const localTime = info.local_modified ? " · modified " + new Date(info.local_modified * 1000).toLocaleString() : "";
+    const meta = el("compareMeta");
+    meta.replaceChildren();
+    const left = document.createElement("div");
+    left.textContent = `This computer: ${fmtSize(info.local_size)}${localTime}`;
+    const right = document.createElement("div");
+    right.textContent = `Share: ${fmtSize(info.remote_size)}` + (info.text_preview ? "" : " (binary or >256 KB — preview skipped)");
+    meta.append(left, right);
+    const grid = el("compareGrid");
+    if (info.text_preview) {
+      el("compareLocal").textContent = info.local_text || "";
+      el("compareRemote").textContent = info.remote_text || "";
+      grid.hidden = false;
+    } else {
+      el("compareLocal").textContent = "";
+      el("compareRemote").textContent = "";
+      grid.hidden = true;
+    }
+    const resolve = (side) => {
+      dlg.close();
+      task(`Keeping ${side === "local" ? "this computer's" : "the share's"} version…`, async () => {
+        watch();
+        try { report(await invoke("run_sync", { options: options(), dry: false, keep: side, path }), false); }
+        finally { unwatch(); }
+      });
+    };
+    el("compareKeepLocal").onclick = () => resolve("local");
+    el("compareKeepRemote").onclick = () => resolve("remote");
+    if (!dlg.open) dlg.showModal();
+  });
+}
+if (el("compareClose")) el("compareClose").onclick = () => el("compareModal")?.close();
 // The run reports its result through `watch`, also after leaving the page.
 async function sync(dry) {
   watch();
@@ -303,7 +376,8 @@ el("hourly").onchange = () => task("", async () => {
 let committed = null;
 function snapshot() {
   return { mode: mode(), delete: el("delete").checked, replace: el("replace").checked,
-    maxChange: el("maxChange")?.value || "30", interval: el("interval")?.value || "1h" };
+    maxChange: el("maxChange")?.value || "30", interval: el("interval")?.value || "1h",
+    excludeJunk: !!el("excludeJunk")?.checked };
 }
 function restoreSnapshot(snap) {
   if (!snap) return;
@@ -313,6 +387,7 @@ function restoreSnapshot(snap) {
   el("replace").checked = snap.replace;
   if (el("maxChange")) el("maxChange").value = snap.maxChange;
   if (el("interval")) el("interval").value = snap.interval;
+  if (el("excludeJunk")) el("excludeJunk").checked = !!snap.excludeJunk;
   ready();
 }
 function updateScheduleIfOn() {
@@ -332,6 +407,7 @@ function updateScheduleIfOn() {
 }
 if (el("interval")) el("interval").onchange = updateScheduleIfOn;
 if (el("maxChange")) el("maxChange").onchange = updateScheduleIfOn;
+if (el("excludeJunk")) el("excludeJunk").onchange = updateScheduleIfOn;
 el("delete").onchange = updateScheduleIfOn;
 el("replace").onchange = updateScheduleIfOn;
 if (el("viewLog")) {

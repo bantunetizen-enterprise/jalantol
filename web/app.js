@@ -5,7 +5,24 @@ let listing, page = 0;
 const perPage = 100;
 // Paths ticked in the current folder or search, for one ZIP download.
 const picked = new Map();
-let statusTimer = null;
+let statusTimer = null, countdownTimer = null, catFilter = 'all';
+const isTouchDevice = () =>
+  !!(window.matchMedia?.('(pointer: coarse)')?.matches || navigator.maxTouchPoints > 0);
+function fmtCountdown(expiresAt) {
+  const left = Math.max(0, Math.floor(expiresAt - Date.now() / 1000));
+  if (left <= 0) return 'Stopping soon';
+  if (left < 60) return 'Stops in <1m';
+  if (left < 3600) return 'Stops in ' + Math.ceil(left / 60) + 'm';
+  const h = Math.floor(left / 3600), m = Math.ceil((left % 3600) / 60);
+  return m ? `Stops in ${h}h ${m}m` : `Stops in ${h}h`;
+}
+function updateModeText() {
+  if (!listing) return;
+  const parts = [listing.drop_only ? 'Drop-only inbox' : listing.write ? 'Read & write' : 'Read only'];
+  if (listing.once) parts.push('1 download left');
+  if (listing.expires_at) parts.push(fmtCountdown(listing.expires_at));
+  el('mode').textContent = parts.join(' · ');
+}
 function flashStatus(text, ms = 3500) {
   clearTimeout(statusTimer);
   el('status').textContent = text;
@@ -59,6 +76,13 @@ function forget() {
   sessionStorage.removeItem('jtKey');
   clearTimeout(idleTimer);
   idleTimer = null;
+  clearTimeout(typing);
+  typing = null;
+  clearTimeout(statusTimer);
+  statusTimer = null;
+  clearInterval(countdownTimer);
+  countdownTimer = null;
+  catFilter = 'all';
   cancelled = true;
   stopHashing?.();
   if (hashWorker) { hashWorker.terminate(); hashWorker = null; }
@@ -73,6 +97,10 @@ function forget() {
   if (el('rows')) el('rows').replaceChildren();
   if (el('failures')) el('failures').replaceChildren();
   if (el('transfers')) el('transfers').hidden = true;
+  if (el('upload')) el('upload').disabled = false;
+  if (el('takePhoto')) el('takePhoto').disabled = false;
+  if (el('uploadFolder')) el('uploadFolder').disabled = false;
+  if (el('sendNote')) el('sendNote').disabled = false;
   hideKey();
   el('gate').hidden = false;
   el('browser').hidden = el('leave').hidden = true;
@@ -102,14 +130,19 @@ function recordSent(path, sizeBytes) {
 }
 function render(data) {
   listing = data;
+  catFilter = 'all';
   const dropOnly = !!data.drop_only;
   el('drop').hidden = !data.write;
   if (el('dropInbox')) el('dropInbox').hidden = !dropOnly;
   el('title').textContent = data.folder || 'Shared files';
-  el('mode').textContent = dropOnly ? 'Drop-only inbox' : data.write ? 'Read & write' : 'Read only';
+  updateModeText();
+  clearInterval(countdownTimer);
+  countdownTimer = data.expires_at ? setInterval(updateModeText, 15000) : null;
   el('upload').hidden = !data.write;
+  if (el('takePhoto')) el('takePhoto').hidden = !(data.write && isTouchDevice());
   if (el('uploadFolder')) el('uploadFolder').hidden = !data.write;
   if (el('sendNote')) el('sendNote').hidden = !data.write;
+  if (el('catBar') && dropOnly) el('catBar').hidden = true;
   document.querySelector('.tools').hidden = dropOnly;
   document.querySelector('.deep').hidden = dropOnly;
   if (el('panelHead')) el('panelHead').hidden = dropOnly;
@@ -196,11 +229,12 @@ async function openPreview(file, kind) {
   clearPreviewMedia();
   previewCurrentPath = file.path;
   const list = previewableList();
+  const pos = list.findIndex(x => x.file.path === file.path);
   const multi = list.length > 1;
   if (el('previewPrev')) el('previewPrev').hidden = !multi;
   if (el('previewNext')) el('previewNext').hidden = !multi;
   const fileName = file.path.split('/').pop();
-  el('previewTitle').textContent = fileName;
+  el('previewTitle').textContent = multi && pos >= 0 ? `${fileName} · ${pos + 1} of ${list.length}` : fileName;
   el('previewDownload').onclick = () => download(file.path);
   el('previewBody').textContent = 'Loading preview…';
   if (!dlg.open) dlg.showModal();
@@ -252,6 +286,8 @@ async function openPreview(file, kind) {
         const img = document.createElement('img');
         img.src = previewUrl;
         img.alt = file.path;
+        img.title = 'Click to toggle 1:1 zoom';
+        img.onclick = () => img.classList.toggle('zoomed');
         el('previewBody').replaceChildren(img);
       }
     }
@@ -279,12 +315,54 @@ function downloadZipPaths(paths) {
   form.reset();
 }
 
+const CAT_IMG = /\.(png|jpe?g|webp|gif|svg|heic|heif|bmp|tiff?)$/i;
+const CAT_DOC = /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|txt|md|csv|json|ya?ml|toml|rtf|epub)$/i;
+const CAT_MEDIA = /\.(mp3|wav|m4a|ogg|flac|aac|mp4|webm|mov|mkv|avi)$/i;
+function fileCategory(file) {
+  if (file.dir) return 'dir';
+  if (CAT_IMG.test(file.path)) return 'images';
+  if (CAT_DOC.test(file.path)) return 'docs';
+  if (CAT_MEDIA.test(file.path)) return 'media';
+  return 'other';
+}
+function renderCategories() {
+  const bar = el('catBar');
+  if (!bar) return;
+  if (!listing || listing.drop_only) { bar.hidden = true; return; }
+  const counts = { images: 0, docs: 0, media: 0, other: 0 };
+  for (const f of listing.entries) {
+    if (!f.dir) counts[fileCategory(f)]++;
+  }
+  const present = Object.entries(counts).filter(([, c]) => c > 0);
+  if (present.length < 2) {
+    catFilter = 'all';
+    bar.hidden = true;
+    return;
+  }
+  if (catFilter !== 'all' && !counts[catFilter]) catFilter = 'all';
+  const labels = { images: 'Images', docs: 'Docs', media: 'Media', other: 'Other' };
+  const pills = [['all', 'All (' + listing.entries.length + ')'], ...present.map(([k, c]) => [k, labels[k] + ' (' + c + ')'])];
+  bar.replaceChildren(...pills.map(([id, text]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cat-pill' + (catFilter === id ? ' active' : '');
+    b.textContent = text;
+    b.setAttribute('aria-pressed', String(catFilter === id));
+    b.onclick = () => { catFilter = id; draw(); };
+    return b;
+  }));
+  bar.hidden = false;
+}
 function draw() {
+  renderCategories();
   const term = el('filter').value.trim();
   const n = listing.total;
   const start = page * perPage;
+  const visible = catFilter === 'all'
+    ? listing.entries
+    : listing.entries.filter(f => !f.dir && fileCategory(f) === catFilter);
   const rows = document.createDocumentFragment();
-  for (const file of listing.entries) {
+  for (const file of visible) {
     // Search results from subfolders show where they are.
     const name = current ? file.path.slice(current.length + 1) : file.path;
     const item = document.createElement('div');
@@ -450,7 +528,11 @@ async function load(path) {
     render(data);
     el('gate').hidden = true;
     el('key').value = '';
-    hideKey();
+    if (el('upload')) el('upload').disabled = false;
+  if (el('takePhoto')) el('takePhoto').disabled = false;
+  if (el('uploadFolder')) el('uploadFolder').disabled = false;
+  if (el('sendNote')) el('sendNote').disabled = false;
+  hideKey();
     el('browser').hidden = el('leave').hidden = false;
     el('status').textContent = '';
   } catch (error) {
@@ -481,6 +563,14 @@ el('picker').onchange = event => {
   event.target.value = '';
   upload(selected, current);
 };
+if (el('takePhoto') && el('cameraPicker')) {
+  el('takePhoto').onclick = () => el('cameraPicker').click();
+  el('cameraPicker').onchange = event => {
+    const selected = Array.from(event.target.files);
+    event.target.value = '';
+    upload(selected, current);
+  };
+}
 if (el('uploadFolder') && el('folderPicker')) {
   el('uploadFolder').onclick = () => el('folderPicker').click();
   el('folderPicker').onchange = event => {
@@ -489,12 +579,14 @@ if (el('uploadFolder') && el('folderPicker')) {
     upload(selected, current);
   };
 }
+function stampName(prefix, ext) {
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  return `${prefix}-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.${ext}`;
+}
 if (el('sendNote') && el('noteModal')) {
   el('sendNote').onclick = () => {
-    const now = new Date();
-    const pad = n => String(n).padStart(2, '0');
-    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    el('noteName').value = `note-${stamp}.txt`;
+    el('noteName').value = stampName('note', 'txt');
     el('noteText').value = '';
     el('noteModal').showModal();
     el('noteText').focus();
@@ -511,6 +603,38 @@ if (el('sendNote') && el('noteModal')) {
     await upload([f], current);
   };
 }
+// Paste screenshots directly to upload, or paste text to open the Quick Note modal.
+addEventListener('paste', event => {
+  if (el('browser').hidden || !listing?.write || el('upload').disabled || resolvingConflict) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (el('previewModal')?.open || el('noteModal')?.open) return;
+  const cd = event.clipboardData;
+  if (!cd) return;
+  const pastedFiles = [];
+  for (const item of Array.from(cd.items || [])) {
+    if (item.kind !== 'file') continue;
+    const raw = item.getAsFile();
+    if (!raw) continue;
+    const ext = (raw.type.split('/')[1] || 'bin').replace(/[^a-z0-9]/gi, '').replace('jpeg', 'jpg') || 'png';
+    const generic = !raw.name || /^image\.(png|jpe?g|webp|gif)$/i.test(raw.name);
+    const f = generic ? new File([raw], stampName('clipboard', ext), {type: raw.type}) : raw;
+    pastedFiles.push(f);
+  }
+  if (pastedFiles.length) {
+    event.preventDefault();
+    upload(pastedFiles, current);
+    return;
+  }
+  const text = cd.getData('text/plain');
+  if (text && el('noteModal')) {
+    event.preventDefault();
+    el('noteName').value = stampName('clip', 'txt');
+    el('noteText').value = text;
+    el('noteModal').showModal();
+    el('noteText').focus();
+  }
+});
 
 // The host verifies uploads against this hash. Reuse one Web Worker across
 // batches instead of spawning a new thread per file; Cancel terminates it.
@@ -593,11 +717,18 @@ let resolvingConflict = false;
 async function resolveConflict(c, nextName, row, targetDir, baseDir) {
   if (resolvingConflict || el('upload').disabled) return;
   resolvingConflict = true;
+  cancelled = false;
   const conflictBtns = Array.from(el('failures').querySelectorAll('button'));
   conflictBtns.forEach(b => b.disabled = true);
+  el('cancel').hidden = el('progress').hidden = false;
+  el('progress').value = 0;
+  el('progressLabel').textContent = 'Checking ' + nextName + '…';
   const fullPath = targetDir ? targetDir + '/' + nextName : nextName;
   try {
-    const hash = await digest(c.file, () => {});
+    const hash = await digest(c.file, done => { el('progress').value = done; });
+    if (cancelled) throw new Error('Cancelled');
+    el('progressLabel').textContent = 'Uploading ' + nextName + '…';
+    el('progress').value = 0;
     await sendFile(c.file, fullPath, hash, () => {});
     recordSent(fullPath, c.file.size);
     row.remove();
@@ -608,6 +739,7 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir) {
     if (listing?.drop_only) draw();
     else if (current === baseDir && key) await load(current);
   } catch (err) {
+    if (err.status === 401) { forget(); return; }
     if (err.status === 409) {
       const again = numberedName(nextName);
       const btn = row.querySelector('button');
@@ -622,6 +754,7 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir) {
   } finally {
     active = null;
     resolvingConflict = false;
+    el('cancel').hidden = el('progress').hidden = true;
     el('failures').querySelectorAll('button').forEach(b => b.disabled = false);
   }
 }
@@ -637,6 +770,7 @@ async function upload(files, dir) {
   let waiting = files.reduce((n, f) => n + f.size, 0);
   cancelled = false;
   el('upload').disabled = true;
+  if (el('takePhoto')) el('takePhoto').disabled = true;
   if (el('uploadFolder')) el('uploadFolder').disabled = true;
   if (el('sendNote')) el('sendNote').disabled = true;
   el('transfers').hidden = el('cancel').hidden = el('progress').hidden = false;
@@ -676,6 +810,7 @@ async function upload(files, dir) {
       recordSent(path, file.size);
     }
     catch (error) {
+      if (error.status === 401) { forget(); return; }
       if (error.status === 409) conflicts.push({file, relName, message: error.message});
       else { failed.push(file); errors.push(relName + ' — ' + error.message); }
     }
@@ -708,12 +843,19 @@ async function upload(files, dir) {
     el('retry').onclick = () => upload(failed,dir);
   }
   el('upload').disabled = false;
+  if (el('takePhoto')) el('takePhoto').disabled = false;
   if (el('uploadFolder')) el('uploadFolder').disabled = false;
   if (el('sendNote')) el('sendNote').disabled = false;
   if (current === dir && key) await load(current);
 }
 el('cancel').onclick = () => { cancelled = true; stopHashing?.(); active?.abort(); };
 async function collectDropped(items) {
+  // Snapshot all entries/files synchronously before the first await so the
+  // browser does not clear DataTransferItemList after the event turn ends.
+  const handles = items.map(item => {
+    const entry = item.webkitGetAsEntry?.();
+    return entry ? { entry } : { file: item.getAsFile?.() || null };
+  });
   const out = [];
   async function walk(entry, prefix) {
     if (entry.isFile) {
@@ -729,10 +871,9 @@ async function collectDropped(items) {
       } while (batch.length);
     }
   }
-  for (const item of items) {
-    const entry = item.webkitGetAsEntry?.();
-    if (entry) await walk(entry, '');
-    else { const f = item.getAsFile?.(); if (f) out.push(f); }
+  for (const h of handles) {
+    if (h.entry) await walk(h.entry, '');
+    else if (h.file) out.push(h.file);
   }
   return out;
 }

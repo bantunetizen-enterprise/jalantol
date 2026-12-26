@@ -54,6 +54,13 @@ enum Action {
     },
     /// Run a quick health check: Tailscale, port 7433, stored keys, services and schedules.
     Doctor,
+    /// Measure latency and throughput to a Jalantol share (detects slow Tailscale relays).
+    Ping {
+        host: String,
+        /// Print as JSON (for scripts and the desktop app).
+        #[arg(long)]
+        json: bool,
+    },
     /// Store, check or forget the access key for a share on this computer.
     #[command(subcommand)]
     Key(KeyAction),
@@ -119,13 +126,13 @@ enum Action {
         #[arg(short = 'H', long)]
         human: bool,
     },
-    /// Download a file to a new local file.
+    /// Download a file to a new local file (use `-` to stream to stdout).
     Get {
         host: String,
         path: String,
         output: Option<PathBuf>,
     },
-    /// Upload one file without replacing an existing file.
+    /// Upload one file without replacing an existing file (use `-` to read from stdin).
     Send {
         host: String,
         file: PathBuf,
@@ -162,6 +169,13 @@ enum Action {
         /// Print the plan without writing files.
         #[arg(long)]
         dry_run: bool,
+        /// Skip files or folders matching PATTERN (e.g. `node_modules/`, `*.tmp`). Repeatable.
+        /// `.jalantolignore` inside the folder is always respected automatically.
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
+        /// Skip common OS & build junk (Thumbs.db, desktop.ini, node_modules/, target/, __pycache__/, *.tmp).
+        #[arg(long)]
+        exclude_junk: bool,
         /// Stop before writing anything if a run would overwrite more than
         /// this percent of the files on one side, e.g. 30: what ransomware on
         /// the source would cause. With --replace, --push or --two-way.
@@ -473,6 +487,7 @@ fn run(action: Action) -> Result<()> {
         Action::Drive(action) => drive::run(*action),
         Action::Devices { json, scan } => devices::show(json, scan),
         Action::Doctor => doctor(),
+        Action::Ping { host, json } => Peer::new(host)?.ping(json),
         Action::Key(action) => key_command(action),
         Action::Schedules => list_schedules(),
         Action::Trash(action) => match action {
@@ -541,11 +556,19 @@ fn run(action: Action) -> Result<()> {
             let listener = runtime.block_on(tokio::net::TcpListener::bind((ip, port)))?;
             let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (token, fixed) = server_key(key_file.as_deref())?;
+            let expires_at = auto_stop.map(|dur| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .saturating_add(dur.as_secs())
+            });
             let serve_opts = server::ServeOptions {
                 write,
                 drop_only,
                 once,
                 qr,
+                expires_at,
             };
             // A sleeping computer drops the share. The desktop app holds its own.
             let _awake = (!desktop_child).then(awake::start);
@@ -675,6 +698,8 @@ fn run(action: Action) -> Result<()> {
             keep_remote,
             replace,
             dry_run,
+            exclude,
+            exclude_junk,
             max_change,
             every,
             quiet,
@@ -708,11 +733,15 @@ fn run(action: Action) -> Result<()> {
                     ("--two-way", two_way),
                     ("--delete", delete),
                     ("--replace", replace),
+                    ("--exclude-junk", exclude_junk),
                 ]
                 .into_iter()
                 .filter(|(_, on)| *on)
                 .map(|(f, _)| f.to_owned())
                 .collect();
+                for pat in &exclude {
+                    flags.push(format!("--exclude={pat}"));
+                }
                 if let Some(limit) = max_change {
                     flags.push(format!("--max-change={limit}"));
                 }
@@ -746,7 +775,16 @@ fn run(action: Action) -> Result<()> {
                 if runlog::stamped() {
                     eprintln!("[{}] Sync started", runlog::now());
                 }
-                let result = peer.sync(&folder, push, replace, dry_run, two_way, max_change);
+                let result = peer.sync(
+                    &folder,
+                    push,
+                    replace,
+                    dry_run,
+                    two_way,
+                    max_change,
+                    &exclude,
+                    exclude_junk,
+                );
                 if runlog::stopping() {
                     return Err(runlog::TimedOut.into());
                 }

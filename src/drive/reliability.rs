@@ -130,7 +130,7 @@ impl Hub {
             let orphan = if let Some((remote, i)) =
                 name.strip_suffix(".part").and_then(|s| s.rsplit_once('-'))
             {
-                google::valid_id(remote)&&i.parse::<u64>().is_ok()&&!self.db().query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.remote')=? AND state IN ('queued','uploading','review'))",[remote],|r|r.get::<_,bool>(0))?
+                google::valid_id(remote)&&i.parse::<u64>().is_ok()&&!self.db().query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE j_remote=? AND state IN ('queued','uploading','review'))",[remote],|r|r.get::<_,bool>(0))?
             } else {
                 (tmp(".plan-") && preview.is_none()) || tmp(".jalantol-") || tmp(".tmp")
             };
@@ -254,7 +254,42 @@ impl Hub {
           DELETE FROM pinned WHERE expires IS NOT NULL AND expires<CAST(strftime('%s','now') AS INTEGER);
           DELETE FROM hash_cache WHERE checked<CAST(strftime('%s','now') AS INTEGER)-90*86400;
           DELETE FROM remote_state WHERE remote NOT IN (SELECT j_remote FROM jobs WHERE j_remote!='') AND remote NOT IN (SELECT remote FROM retired);
+          DELETE FROM meta WHERE k LIKE 'guard_allow:%' AND CAST(v AS INTEGER)<CAST(strftime('%s','now') AS INTEGER)-3600;
           ")?;
+        let stale_seen: Vec<String> = {
+            let cutoff_day = now() - 86_400;
+            let cutoff_week = now() - 7 * 86_400;
+            let mut q = tx.prepare("SELECT k,v FROM meta WHERE k LIKE 'guard_seen:%'")?;
+            q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(Result::ok)
+                .filter(|(_, raw)| {
+                    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+                        return true;
+                    };
+                    let any_changed = v["changed"].as_object().is_some_and(|m| {
+                        m.values()
+                            .any(|t| t.as_i64().is_some_and(|x| x > cutoff_day))
+                    });
+                    let any_typed = v["typed"].as_object().is_some_and(|m| {
+                        m.values()
+                            .any(|t| t.as_i64().is_some_and(|x| x > cutoff_week))
+                    });
+                    let any_notes = v["notes"].as_object().is_some_and(|m| {
+                        m.values().any(|folders| {
+                            folders.as_object().is_some_and(|f| {
+                                f.values()
+                                    .any(|t| t.as_i64().is_some_and(|x| x > cutoff_day))
+                            })
+                        })
+                    });
+                    !(any_changed || any_typed || any_notes)
+                })
+                .map(|(k, _)| k)
+                .collect()
+        };
+        for k in stale_seen {
+            tx.execute("DELETE FROM meta WHERE k=?", [k])?;
+        }
         members::collect(&tx)?;
         tx.commit()?;
         db.execute("DELETE FROM events WHERE id IN (SELECT id FROM (SELECT id,sum(length(CAST(detail AS BLOB))+length(op)+64) OVER(ORDER BY id DESC) AS used FROM events) WHERE used>?)",[p.log_mb*MIB])?;
@@ -421,9 +456,17 @@ impl Hub {
             .config("scrub_cursor")?
             .and_then(|x| x.parse::<i64>().ok())
             .unwrap_or(0);
-        let rows=self.db().prepare("SELECT id,data FROM jobs j WHERE id>? AND state='done' AND NOT EXISTS(
-            SELECT 1 FROM jobs k WHERE json_extract(k.data,'$.remote')=json_extract(j.data,'$.remote') AND k.state='done' AND k.id<j.id)
-            ORDER BY id LIMIT ?")?.query_map(params![cursor,limit],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = self
+            .db()
+            .prepare(
+                "SELECT id,data FROM jobs j WHERE id>? AND state='done' AND NOT EXISTS(
+            SELECT 1 FROM jobs k WHERE k.j_remote=j.j_remote AND k.state='done' AND k.id<j.id)
+            ORDER BY id LIMIT ?",
+            )?
+            .query_map(params![cursor, limit], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let (mut checked, mut bad, mut bytes) = (0, 0, 0u64);
         for (id, data) in &rows {
             let j: Job = serde_json::from_str(data)?;

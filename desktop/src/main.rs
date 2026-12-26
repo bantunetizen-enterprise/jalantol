@@ -470,11 +470,11 @@ mod awake {
     pub fn hold(pid: u32) -> Option<Awake> {
         let pid = pid.to_string();
         let mut cmd = if cfg!(target_os = "macos") {
-            let mut c = Command::new("caffeinate");
+            let mut c = super::clean_command("caffeinate");
             c.args(["-i", "-w", &pid]);
             c
         } else {
-            let mut c = Command::new("systemd-inhibit");
+            let mut c = super::clean_command("systemd-inhibit");
             c.args([
                 "--what=sleep:idle",
                 "--who=Jalantol",
@@ -1366,7 +1366,7 @@ fn default_device() -> String {
         std::env::var("COMPUTERNAME").ok()
     } else if cfg!(target_os = "macos") {
         // The Bonjour name, e.g. "Budis-MacBook-Air", not the hostname DHCP may set.
-        std::process::Command::new("/usr/sbin/scutil")
+        clean_command("/usr/sbin/scutil")
             .args(["--get", "LocalHostName"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -1380,7 +1380,7 @@ fn default_device() -> String {
     device_name(name.as_deref().unwrap_or(""), os)
 }
 /// `raw` as a device name the agent accepts: lowercase letters, digits, - and
-/// _, at most 50 characters.
+/// _, at most 32 characters (matching `valid_device_name`).
 fn device_name(raw: &str, fallback: &str) -> String {
     let mut out = String::new();
     for c in raw.trim().trim_end_matches(".local").chars() {
@@ -1391,7 +1391,7 @@ fn device_name(raw: &str, fallback: &str) -> String {
             out.push('-');
         }
     }
-    out.truncate(50);
+    out.truncate(32);
     let out = out.trim_end_matches('-');
     if out.is_empty() {
         fallback.into()
@@ -1425,7 +1425,8 @@ fn diagnostics(app: tauri::AppHandle, state: tauri::State<Shared>) -> Result<Val
     )
 }
 #[tauri::command]
-fn startup(app: tauri::AppHandle, enable: bool) -> Result<()> {
+fn startup(app: tauri::AppHandle, state: tauri::State<Shared>, enable: bool) -> Result<()> {
+    unlocked(state.inner(), "change launch at sign-in")?;
     if enable {
         app.autolaunch().enable()
     } else {
@@ -1434,7 +1435,15 @@ fn startup(app: tauri::AppHandle, enable: bool) -> Result<()> {
     .map_err(error)
 }
 #[tauri::command]
-async fn pick(app: tauri::AppHandle, client: bool, purpose: Option<String>) -> Option<PathBuf> {
+async fn pick(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    client: bool,
+    purpose: Option<String>,
+) -> Result<Option<PathBuf>> {
+    if state.lock().unwrap().lock_now() {
+        return Ok(None);
+    }
     let mut dialog = app.dialog().file();
     if let Some(title) = match purpose.as_deref() {
         Some("share") => Some("Choose the folder to share"),
@@ -1449,7 +1458,7 @@ async fn pick(app: tauri::AppHandle, client: bool, purpose: Option<String>) -> O
     } {
         dialog = dialog.set_title(title);
     }
-    let p = if client {
+    let Some(p) = (if client {
         dialog
             .add_filter("Google Desktop OAuth", &["json"])
             .blocking_pick_file()
@@ -1459,8 +1468,10 @@ async fn pick(app: tauri::AppHandle, client: bool, purpose: Option<String>) -> O
             .blocking_pick_file()
     } else {
         dialog.blocking_pick_folder()
-    }?;
-    p.into_path().ok()
+    }) else {
+        return Ok(None);
+    };
+    Ok(p.into_path().ok())
 }
 #[tauri::command]
 async fn connect_google(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<Value> {
@@ -1468,6 +1479,7 @@ async fn connect_google(state: tauri::State<'_, Shared>, path: PathBuf) -> Resul
     // offered right after, because the desktop never shows the agent's output.
     let first = !base()?.join("oauth.bin").is_file();
     let shared = state.inner().clone();
+    unlocked(&shared, "connect Google Drive")?;
     let busy = claim(&shared, "Google sign-in", true)?;
     if !path.is_absolute()
         || !path.is_file()
@@ -1507,6 +1519,7 @@ async fn connect_google(state: tauri::State<'_, Shared>, path: PathBuf) -> Resul
 #[tauri::command]
 async fn recovery_code(state: tauri::State<'_, Shared>) -> Result<String> {
     let shared = state.inner().clone();
+    unlocked(&shared, "show the recovery code")?;
     let busy = claim(&shared, "recovery code", false)?;
     let mut cmd = agent()?;
     cmd.args(["unlock", "--show-recovery-code"]);
@@ -1582,6 +1595,7 @@ async fn store_key(
         return Err("A key is 64 hexadecimal characters, as drive keygen prints it.".into());
     }
     let shared = state.inner().clone();
+    unlocked(&shared, "store a key")?;
     let busy = claim(&shared, "key storage", false)?;
     let mut cmd = agent()?;
     cmd.args(["keys", "set", name]);
@@ -1606,7 +1620,7 @@ async fn store_key(
 /// Returns an empty list gracefully when locked or when Tailscale is unavailable.
 #[tauri::command]
 async fn tailscale_devices(state: tauri::State<'_, Shared>) -> Result<Vec<Value>> {
-    if state.lock().unwrap().locked {
+    if state.lock().unwrap().lock_now() {
         return Ok(vec![]);
     }
     Ok(tauri::async_runtime::spawn_blocking(|| {
@@ -1673,6 +1687,7 @@ async fn forget_key(
         None => None,
     };
     let shared = state.inner().clone();
+    unlocked(&shared, "remove a key")?;
     let busy = claim(&shared, "key removal", false)?;
     let mut cmd = agent()?;
     cmd.args(["keys", "forget", name]);
@@ -1854,8 +1869,8 @@ async fn restore_from_kit(
 /// The last progress line of the running restore, or nothing.
 #[tauri::command]
 fn restore_progress(state: tauri::State<'_, Shared>) -> String {
-    let s = state.lock().unwrap();
-    if s.busy == Some("restore") {
+    let mut s = state.lock().unwrap();
+    if !s.lock_now() && s.busy == Some("restore") {
         s.progress.clone()
     } else {
         String::new()
@@ -1865,6 +1880,9 @@ fn restore_progress(state: tauri::State<'_, Shared>) -> String {
 #[tauri::command]
 fn cancel_restore(state: tauri::State<'_, Shared>) -> Result<()> {
     let mut s = state.lock().unwrap();
+    if s.lock_now() {
+        return Err("Jalantol is locked. Unlock it to stop the restore.".into());
+    }
     if s.busy != Some("restore") {
         return Err("No restore is running.".into());
     }
@@ -1993,8 +2011,8 @@ fn reap(child: Child) {
 #[tauri::command]
 async fn share_stats(state: tauri::State<'_, Shared>) -> Result<Value> {
     let target = {
-        let s = state.lock().unwrap();
-        if s.locked {
+        let mut s = state.lock().unwrap();
+        if s.lock_now() {
             None
         } else {
             s.share.as_ref().map(|r| (r.url.clone(), r.key.clone()))
@@ -2024,7 +2042,7 @@ async fn share_stats(state: tauri::State<'_, Shared>) -> Result<Value> {
 /// Validates a dropped path is an existing local directory.
 #[tauri::command]
 fn check_folder(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<String> {
-    if state.lock().unwrap().locked {
+    if state.lock().unwrap().lock_now() {
         return Err("Unlock Jalantol first.".into());
     }
     if !path.is_absolute() || !path.is_dir() {
@@ -2035,7 +2053,7 @@ fn check_folder(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<String
 /// Reveals an existing local folder (or highlights a conflicted file inside it) in the OS file manager.
 #[tauri::command]
 fn reveal_path(state: tauri::State<'_, Shared>, path: PathBuf, rel: Option<String>) -> Result<()> {
-    if state.lock().unwrap().locked {
+    if state.lock().unwrap().lock_now() {
         return Err("Unlock Jalantol first.".into());
     }
     if !path.is_absolute() || !path.exists() {
@@ -2419,6 +2437,9 @@ struct SyncOptions {
     /// Background schedule interval: 15m, 30m, 1h, 6h or 1d.
     #[serde(default = "default_interval")]
     interval: String,
+    /// Skip common OS & build junk (Thumbs.db, node_modules/, target/, etc.).
+    #[serde(default)]
+    exclude_junk: bool,
 }
 impl SyncOptions {
     fn schedule_interval(&self) -> Result<&'static str> {
@@ -2492,6 +2513,9 @@ impl SyncOptions {
         {
             args.push(format!("--max-change={limit}").into());
         }
+        if self.exclude_junk {
+            args.push("--exclude-junk".into());
+        }
         Ok(args)
     }
 }
@@ -2520,7 +2544,8 @@ fn sync_status(state: tauri::State<Shared>) -> Value {
             .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
     json!({"saved": if locked { None } else { saved }, "locked": locked,
         "available": executable().is_ok(), "running": running,
-        "progress": s.sync_progress, "last": if locked { None } else { s.sync_last.clone() }})
+        "progress": if locked { "" } else { &s.sync_progress },
+        "last": if locked { None } else { s.sync_last.clone() }})
 }
 fn unlocked(shared: &Shared, what: &str) -> Result<()> {
     if shared.lock().unwrap().lock_now() {
@@ -2692,10 +2717,152 @@ async fn run_sync(
 /// Stops the running sync. Finished files stay; the next sync continues.
 #[tauri::command]
 fn cancel_sync(state: tauri::State<Shared>) {
-    if let Some(mut child) = state.lock().unwrap().sync.take() {
+    let mut s = state.lock().unwrap();
+    if s.lock_now() {
+        return;
+    }
+    if let Some(mut child) = s.sync.take() {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+/// Tests latency and throughput to a Jalantol share (`jalantol ping HOST --json`).
+#[tauri::command]
+async fn test_sync_link(state: tauri::State<'_, Shared>, host: String) -> Result<Value> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "test the share connection")?;
+        let options = SyncOptions {
+            host,
+            folder: PathBuf::new(),
+            mode: String::new(),
+            delete: false,
+            replace: false,
+            max_change: default_max_change(),
+            interval: default_interval(),
+            exclude_junk: false,
+        };
+        let host = options.host()?;
+        let mut cmd = executable()?;
+        cmd.args(["ping", &host, "--json"]);
+        let out = run_bounded(cmd, Duration::from_secs(20))?;
+        if !out.ok {
+            return Err(
+                out.failure("Could not reach the share. Check the host address and access key.")
+            );
+        }
+        serde_json::from_str(out.out.trim()).map_err(|_| "Unexpected speed test response.".into())
+    })
+    .await
+    .map_err(error)?
+}
+/// Compares the local and remote versions of a conflicted file (metadata + up to 32 KiB UTF-8 text).
+#[tauri::command]
+async fn compare_conflict(
+    state: tauri::State<'_, Shared>,
+    options: SyncOptions,
+    path: String,
+) -> Result<Value> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "compare conflicted files")?;
+        let host = options.host()?;
+        if !options.folder.is_absolute() || !options.folder.is_dir() {
+            return Err("Choose an existing local folder.".into());
+        }
+        let rel = path.trim().replace('\\', "/");
+        if rel.is_empty()
+            || rel.starts_with('-')
+            || rel.starts_with('/')
+            || rel
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err("Invalid file path.".into());
+        }
+        let base = options.folder.canonicalize().map_err(error)?;
+        let candidate = base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let local_real = candidate
+            .canonicalize()
+            .map_err(|_| "Local file not found.".to_owned())?;
+        if !local_real.starts_with(&base) || !local_real.is_file() {
+            return Err("Local file is outside the synced folder.".into());
+        }
+        let meta = std::fs::metadata(&local_real).map_err(error)?;
+        let local_size = meta.len();
+        let local_modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+
+        // Inspect remote size via `jalantol ls` before fetching any file content.
+        let parent_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+        let mut ls_cmd = executable()?;
+        ls_cmd.args(["ls", &host]);
+        if !parent_dir.is_empty() {
+            ls_cmd.arg(parent_dir);
+        }
+        let ls_out = run_bounded(ls_cmd, Duration::from_secs(15))?;
+        let remote_size: Option<u64> = if ls_out.ok {
+            ls_out.out.lines().find_map(|line| {
+                let (left, right) = line.split_once("  ")?;
+                (right.trim() == rel)
+                    .then(|| left.trim().parse::<u64>().ok())
+                    .flatten()
+            })
+        } else {
+            None
+        };
+
+        const MAX_PREVIEW: u64 = 256 * 1024;
+        const TEXT_CAP: usize = 32 * 1024;
+        let to_text = |bytes: &[u8]| -> Option<String> {
+            if bytes.contains(&0) {
+                return None;
+            }
+            let s = std::str::from_utf8(bytes).ok()?;
+            if s.len() > TEXT_CAP {
+                let mut end = TEXT_CAP;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Some(format!("{}\n… (truncated)", &s[..end]))
+            } else {
+                Some(s.to_owned())
+            }
+        };
+
+        let local_text = if local_size <= MAX_PREVIEW {
+            std::fs::read(&local_real).ok().and_then(|b| to_text(&b))
+        } else {
+            None
+        };
+        let remote_text = if remote_size.is_some_and(|s| s <= MAX_PREVIEW) {
+            let mut get_cmd = executable()?;
+            get_cmd.args(["get", &host, &rel, "-"]);
+            let get_out = run_bounded(get_cmd, Duration::from_secs(15))?;
+            if get_out.ok {
+                to_text(get_out.out.as_bytes())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let text_preview = local_text.is_some() && remote_text.is_some();
+        Ok(json!({
+            "path": rel,
+            "local_size": local_size,
+            "local_modified": local_modified,
+            "remote_size": remote_size,
+            "text_preview": text_preview,
+            "local_text": if text_preview { local_text } else { None },
+            "remote_text": if text_preview { remote_text } else { None },
+        }))
+    })
+    .await
+    .map_err(error)?
 }
 /// Whether this computer has a key for the share, as `jalantol key status`
 /// says it (with its fingerprint, never the key).
@@ -2712,6 +2879,7 @@ async fn sync_key_status(state: tauri::State<'_, Shared>, host: String) -> Resul
             replace: false,
             max_change: default_max_change(),
             interval: default_interval(),
+            exclude_junk: false,
         };
         let host = options.host()?;
         let mut cmd = executable()?;
@@ -2747,6 +2915,7 @@ async fn save_sync_key(
             replace: false,
             max_change: default_max_change(),
             interval: default_interval(),
+            exclude_junk: false,
         };
         let host = options.host()?;
         let key = key.trim().to_owned();
@@ -2901,6 +3070,41 @@ async fn sync_trash_restore(
     })
     .await
     .map_err(error)?
+}
+
+/// Opens an allowlisted Google Cloud / Google Drive help link in the default browser.
+#[tauri::command]
+fn open_external(url: String) -> Result<()> {
+    let allowed = url == "https://console.cloud.google.com"
+        || url.starts_with("https://console.cloud.google.com/")
+        || url.starts_with("https://drive.google.com/");
+    if !allowed
+        || url.len() > 512
+        || url
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | ' ' | '^' | '|' | '<' | '>'))
+    {
+        return Err("Only Google Cloud and Google Drive links can be opened here.".into());
+    }
+    let mut cmd = if cfg!(windows) {
+        let mut c = clean_command("rundll32");
+        c.args(["url.dll,FileProtocolHandler", &url]);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = clean_command("open");
+        c.arg(&url);
+        c
+    } else {
+        let mut c = clean_command("xdg-open");
+        c.arg(&url);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(reap)
+        .map_err(error)
 }
 
 /// Opens the running share in the default browser. Only that address, never
@@ -3244,9 +3448,12 @@ fn main() {
             start_share,
             stop_share,
             open_share,
+            open_external,
             sync_status,
             run_sync,
             cancel_sync,
+            test_sync_link,
+            compare_conflict,
             sync_key_status,
             save_sync_key,
             sync_schedule,
@@ -3346,9 +3553,13 @@ fn main() {
                 })
                 .build(app);
             let tray_icon = tray.ok();
+            let launched_at_startup = std::env::args().any(|a| a == "--startup");
             if tray_icon.is_some()
                 && let Some(w) = app.get_webview_window("main")
             {
+                if launched_at_startup {
+                    let _ = w.hide();
+                }
                 let win = w.clone();
                 w.on_window_event(move |e| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = e {
@@ -3382,7 +3593,7 @@ mod tests {
         assert_eq!(device_name("studio mac.local", "mac"), "studio-mac");
         assert_eq!(device_name("--", "linux"), "linux");
         assert_eq!(device_name("", "mac"), "mac");
-        assert_eq!(device_name(&"a".repeat(80), "mac").len(), 50);
+        assert_eq!(device_name(&"a".repeat(80), "mac").len(), 32);
     }
     #[test]
     fn rejects_nested_folders_and_bad_device_names() {
@@ -3461,6 +3672,7 @@ mod tests {
             replace,
             max_change: default_max_change(),
             interval: default_interval(),
+            exclude_junk: false,
         };
         let words = |o: SyncOptions| -> Vec<String> {
             o.args()

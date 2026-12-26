@@ -143,10 +143,10 @@ impl Signals {
             }
             let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
             if note_like(name) && (self.notes.len() < 64 || self.notes.contains_key(name)) {
-                self.notes
-                    .entry(name.to_owned())
-                    .or_default()
-                    .insert(folder.to_owned());
+                let folders = self.notes.entry(name.to_owned()).or_default();
+                if folders.len() < 64 {
+                    folders.insert(folder.to_owned());
+                }
             }
             return;
         }
@@ -164,7 +164,9 @@ impl Signals {
             } else {
                 self.scrambled += 1;
             }
-            self.typed_keys.push(path_key(path));
+            if self.typed_keys.len() < REMEMBERED {
+                self.typed_keys.push(path_key(path));
+            }
             if self.typed.len() < 5 {
                 self.typed.push(path.to_owned());
             }
@@ -670,20 +672,22 @@ impl Hub {
 
     /// Whether this exact content was backed up for this path before.
     pub(super) fn earlier_version(&self, path: &str, dest: &str, hash: &str) -> Result<bool> {
-        Ok(self.reader()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.path')=? AND json_extract(data,'$.dest')=? AND json_extract(data,'$.hash')=? AND state IN ('done','restoring'))",
-            params![path, dest, hash],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .reader()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE j_path=? AND j_dest=? AND j_hash=? AND state IN ('done','restoring'))",
+            )?
+            .query_row(params![path, dest, hash], |r| r.get(0))?)
     }
 
     /// Whether any version of this path was ever backed up.
     pub(super) fn backed_up(&self, path: &str, dest: &str) -> Result<bool> {
-        Ok(self.reader()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.path')=? AND json_extract(data,'$.dest')=? AND state IN ('done','restoring'))",
-            params![path, dest],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .reader()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE j_path=? AND j_dest=? AND state IN ('done','restoring'))",
+            )?
+            .query_row(params![path, dest], |r| r.get(0))?)
     }
 
     /// Holds a plan that looks like ransomware, unless someone chose Upload

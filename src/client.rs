@@ -402,18 +402,24 @@ fn verify_old(cache: &HashCache, rel: &str, dest: &Path, old: &str) -> Result<St
     }
 }
 
-/// Publish a verified download, replacing `old` only if it is still there.
+/// Publish a verified download, replacing `old` only if it is still there, and
+/// seed `HashCache` so the next sync does not re-hash every downloaded file.
 fn finish(
     tmp: tempfile::NamedTempFile,
     dest: &Path,
     old: Option<&str>,
     rel: &str,
     cache: &HashCache,
+    hash: Option<&str>,
 ) -> Result<()> {
     match old {
-        Some(old) => files::commit_over(tmp, dest, &verify_old(cache, rel, dest, old)?),
-        None => files::commit_new(tmp, dest),
+        Some(old) => files::commit_over(tmp, dest, &verify_old(cache, rel, dest, old)?)?,
+        None => files::commit_new(tmp, dest)?,
     }
+    if let (Some(hash), Ok(stamp)) = (hash, Stamp::of_path(dest)) {
+        cache.put(rel, stamp, hash.to_owned());
+    }
+    Ok(())
 }
 
 fn eta_text(secs: u64) -> String {
@@ -434,7 +440,10 @@ fn receive_with_progress(
     offset: u64,
     show: bool,
 ) -> Result<u64> {
-    let mut buf = vec![0; 256 * 1024];
+    let buf_len = total
+        .and_then(|t| usize::try_from(t).ok())
+        .map_or(256 * 1024, |n| n.clamp(4096, 256 * 1024));
+    let mut buf = vec![0; buf_len];
     let mut count = 0u64;
     let started = Instant::now();
     let mut last_print: Option<Instant> = None;
@@ -591,6 +600,7 @@ impl SyncLock {
         let path = root.join(LOCK_FILE);
         let legacy = open(&path)?;
         fs2::FileExt::try_lock_exclusive(&legacy).map_err(|_| running())?;
+        crate::runlog::register_cleanup(path.clone());
         Ok(Self {
             _file: file,
             legacy: Some((legacy, path)),
@@ -600,6 +610,7 @@ impl SyncLock {
 
 impl Drop for SyncLock {
     fn drop(&mut self) {
+        crate::runlog::clear_cleanup();
         // Removed while still locked, so no older version can take it between.
         if let Some((file, path)) = self.legacy.take() {
             let _ = fs::remove_file(&path);
@@ -855,9 +866,127 @@ impl Peer {
         Ok(())
     }
 
+    pub fn ping(&self, json: bool) -> Result<()> {
+        let mut rtts = Vec::with_capacity(3);
+        let mut supports_ping = true;
+        for i in 0..3 {
+            let started = Instant::now();
+            let path = if supports_ping { "ping" } else { "features" };
+            let res = self
+                .client
+                .get(format!("{}/{path}", self.url))
+                .bearer_auth(&self.token)
+                .send()
+                .map_err(unreachable)?;
+            if i == 0 && res.status() == StatusCode::NOT_FOUND {
+                supports_ping = false;
+                let retry_start = Instant::now();
+                checked(
+                    self.client
+                        .get(format!("{}/features", self.url))
+                        .bearer_auth(&self.token),
+                )?;
+                rtts.push(retry_start.elapsed().as_secs_f64() * 1000.0);
+                continue;
+            }
+            if !res.status().is_success() {
+                return Err(failed(res));
+            }
+            let _ = io::copy(&mut res.take(64), &mut io::sink());
+            rtts.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        rtts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let rtt_ms = rtts[rtts.len() / 2];
+
+        let mut throughput_mb_s: Option<f64> = None;
+        let mut probe_bytes: u64 = 0;
+        if supports_ping {
+            const PROBE: usize = 4 * 1024 * 1024;
+            let started = Instant::now();
+            let mut res = checked(
+                self.client
+                    .get(format!("{}/ping", self.url))
+                    .bearer_auth(&self.token)
+                    .query(&[("bytes", PROBE)]),
+            )?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = res.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                probe_bytes += n as u64;
+            }
+            let secs = started.elapsed().as_secs_f64().max(0.0005);
+            throughput_mb_s = Some((probe_bytes as f64 / 1e6) / secs);
+        }
+        let relay_suspected = throughput_mb_s.is_some_and(|mb| mb < 3.0);
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "host": self.url.strip_prefix("http://").unwrap_or(&self.url),
+                    "rtt_ms": (rtt_ms * 10.0).round() / 10.0,
+                    "throughput_mb_s": throughput_mb_s.map(|v| (v * 10.0).round() / 10.0),
+                    "bytes": probe_bytes,
+                    "relay_suspected": relay_suspected,
+                })
+            );
+            return Ok(());
+        }
+        let target = self.url.strip_prefix("http://").unwrap_or(&self.url);
+        println!("Link to {target}");
+        println!("  Latency:    {rtt_ms:.1} ms (median of {})", rtts.len());
+        match throughput_mb_s {
+            Some(mb) => {
+                println!("  Throughput: {mb:.1} MB/s ({} test)", size(probe_bytes));
+                if relay_suspected {
+                    println!(
+                        "  Status:     Slow (< 3 MB/s) — may be relayed via Tailscale DERP; check `tailscale status`"
+                    );
+                } else {
+                    println!("  Status:     Fast direct link");
+                }
+            }
+            None => {
+                println!(
+                    "  Throughput: unavailable (older host — upgrade Jalantol on the host for speed tests)"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn get(&self, path: &str, output: Option<PathBuf>) -> Result<()> {
         use std::io::IsTerminal;
         files::validate(path)?;
+        if output.as_deref() == Some(Path::new("-")) {
+            let mut response = retrying(|| Ok(self.get_file(path)))?;
+            let size = response.content_length().context("missing file size")?;
+            let claimed = header_str(&response, "x-jalantol-sha256").map(str::to_owned);
+            let mut digest = Sha256::new();
+            let show = io::stderr().is_terminal();
+            let count = {
+                let stdout = io::stdout();
+                let mut out = BufWriter::new(stdout.lock());
+                let count = receive_with_progress(
+                    &mut response,
+                    &mut out,
+                    &mut digest,
+                    Some(size),
+                    0,
+                    show,
+                )?;
+                out.flush()?;
+                count
+            };
+            ensure!(count == size, "incomplete transfer");
+            let computed = hex::encode(digest.finalize());
+            if let Some(hash) = claimed.as_deref() {
+                ensure!(computed == hash, "source changed during transfer");
+            }
+            return Ok(());
+        }
         let leaf = path.rsplit('/').next().unwrap();
         let dest = match output {
             Some(out) if out.is_dir() || out.to_string_lossy().ends_with(['/', '\\']) => {
@@ -953,7 +1082,7 @@ impl Peer {
             && dest.metadata().is_ok_and(|m| m.len() >= files::DELTA_MIN)
             && size.is_none_or(|s| s >= files::DELTA_MIN)
         {
-            match self.download_delta(path, dest, hash, old) {
+            match self.download_delta(path, dest, hash, old, rel, cache) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.downcast_ref::<CommitError>().is_some() => return Err(e),
                 Err(e) => eprintln!("Delta download of {path} failed ({e:#}); fetching it whole"),
@@ -986,7 +1115,10 @@ impl Peer {
         let mut tmp = files::stage_content(dest)?;
         let mut digest = Sha256::new();
         let count = {
-            let mut out = BufWriter::with_capacity(1 << 20, tmp.as_file_mut());
+            let cap = usize::try_from(size)
+                .unwrap_or(1 << 20)
+                .clamp(4096, 1 << 20);
+            let mut out = BufWriter::with_capacity(cap, tmp.as_file_mut());
             let count = receive_with_progress(
                 &mut response,
                 &mut out,
@@ -999,13 +1131,11 @@ impl Peer {
             count
         };
         ensure!(count == size, "incomplete transfer");
+        let computed = hex::encode(digest.finalize());
         if let Some(hash) = expected.or(claimed.as_deref()) {
-            ensure!(
-                hex::encode(digest.finalize()) == hash,
-                "source changed during transfer"
-            );
+            ensure!(computed == hash, "source changed during transfer");
         }
-        finish(tmp, dest, old, rel, cache)
+        finish(tmp, dest, old, rel, cache, Some(&computed))
     }
 
     /// Download into `.jalantol-<hash16>.part` beside the target, continuing a
@@ -1055,7 +1185,20 @@ impl Peer {
         let mut digest = Sha256::new();
         if have > 0 {
             file.seek(SeekFrom::Start(0))?;
-            have = io::copy(&mut (&file).take(have), &mut digest)?;
+            let mut buf = vec![0u8; 1 << 20];
+            let mut left = have;
+            let mut hashed = 0u64;
+            while left > 0 {
+                let want = (left as usize).min(buf.len());
+                let n = file.read(&mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buf[..n]);
+                hashed += n as u64;
+                left -= n as u64;
+            }
+            have = hashed;
         }
         let mut req = self.get_file(path).header(header::IF_RANGE, etag(hash));
         if have > 0 {
@@ -1105,8 +1248,16 @@ impl Peer {
                 file.set_len(0)?;
                 response.content_length().context("missing file size")?
             }
-            _ => {
-                if have == 0 {
+            status => {
+                if have == 0
+                    || matches!(
+                        status,
+                        StatusCode::UNAUTHORIZED
+                            | StatusCode::FORBIDDEN
+                            | StatusCode::NOT_FOUND
+                            | StatusCode::GONE
+                    )
+                {
                     drop(file);
                     let _ = fs::remove_file(&part);
                 }
@@ -1143,14 +1294,34 @@ impl Peer {
             bail!("source changed during transfer");
         }
         drop(file);
-        finish(files::adopt(part)?, dest, old, rel, cache)
+        finish(files::adopt(part)?, dest, old, rel, cache, Some(hash))
     }
 
     /// Rebuild a changed file from chunks of the local copy, fetching only the
     /// missing ranges.
-    fn download_delta(&self, path: &str, dest: &Path, hash: &str, old: &str) -> Result<()> {
+    fn download_delta(
+        &self,
+        path: &str,
+        dest: &Path,
+        hash: &str,
+        old: &str,
+        rel: &str,
+        cache: &HashCache,
+    ) -> Result<()> {
         let remote = self.chunks(path)?;
         ensure!(remote.hash == hash, "source changed during transfer");
+        // Validate untrusted chunk metadata before any allocation or range math.
+        let mut expected_off = 0u64;
+        for c in &remote.chunks {
+            ensure!(
+                c.len > 0 && c.len <= files::CDC_MAX as u64 && c.offset == expected_off,
+                "invalid remote chunk metadata"
+            );
+            expected_off = expected_off
+                .checked_add(c.len)
+                .ok_or_else(|| anyhow!("invalid remote chunk length"))?;
+        }
+        ensure!(expected_off == remote.size, "invalid remote chunk table");
         let (local, stamp) = files::chunks(dest)?;
         ensure!(local.hash == old, CommitError::Changed);
         let have: HashMap<&str, &files::Chunk> =
@@ -1175,21 +1346,25 @@ impl Peer {
                     continue;
                 }
                 let mut j = i;
-                let mut bytes = 0;
-                while j < remote.chunks.len()
-                    && reusable(&remote.chunks[j]).is_none()
-                    && bytes < 64 << 20
-                {
-                    bytes += remote.chunks[j].len;
+                let mut bytes = 0u64;
+                while j < remote.chunks.len() && reusable(&remote.chunks[j]).is_none() {
+                    let next_bytes = bytes
+                        .checked_add(remote.chunks[j].len)
+                        .ok_or_else(|| anyhow!("invalid remote chunk range"))?;
+                    if bytes > 0 && next_bytes > (64 << 20) {
+                        break;
+                    }
+                    bytes = next_bytes;
                     j += 1;
                 }
                 let start = chunk.offset;
+                let end = start
+                    .checked_add(bytes)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(|| anyhow!("invalid remote chunk range"))?;
                 let mut response = checked(
                     self.get_file(path)
-                        .header(
-                            header::RANGE,
-                            format!("bytes={start}-{}", start + bytes - 1),
-                        )
+                        .header(header::RANGE, format!("bytes={start}-{end}"))
                         .header(header::IF_MATCH, etag(hash)),
                 )?;
                 ensure!(
@@ -1217,12 +1392,41 @@ impl Peer {
         );
         ensure!(Stamp::of_path(dest)? == stamp, CommitError::Changed);
         files::commit_over(tmp, dest, &stamp)?;
+        if let Ok(new_stamp) = Stamp::of_path(dest) {
+            cache.put(rel, new_stamp, hash.to_owned());
+        }
         item!("DELTA  {path}  ({reused} of {} bytes reused)", remote.size);
         Ok(())
     }
 
     pub fn send(&self, file: &Path, remote: Option<String>) -> Result<()> {
         use std::io::IsTerminal;
+        if file == Path::new("-") {
+            let path = remote.as_deref().context(
+                "provide a remote filename when reading from stdin, e.g. ... | jalantol send HOST - report.txt",
+            )?;
+            files::validate(path)?;
+            let mut tmp = tempfile::NamedTempFile::new()?;
+            let mut digest = Sha256::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            {
+                let mut stdin = io::stdin().lock();
+                loop {
+                    let n = stdin.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    digest.update(&buf[..n]);
+                    tmp.write_all(&buf[..n])?;
+                }
+                tmp.flush()?;
+            }
+            let hash = hex::encode(digest.finalize());
+            let show = io::stderr().is_terminal();
+            self.upload_with_progress(tmp.path(), path, &hash, None, show)?;
+            println!("Sent {path}");
+            return Ok(());
+        }
         ensure!(
             !file.is_dir(),
             "select a file (to send an entire folder, use: jalantol sync HOST FOLDER --push)"
@@ -1804,13 +2008,26 @@ impl Peer {
                 }
             }
             let progress = Mutex::new((next, Instant::now()));
+            let saving = AtomicBool::new(false);
             failures.extend(self.run(root, &jobs, cache, |job| {
-                let mut guard = progress.lock().unwrap_or_else(PoisonError::into_inner);
-                let (map, saved) = &mut *guard;
-                map.insert(job.path.clone(), job.hash.clone());
-                // Persist progress now and then, so an interrupted run keeps it.
-                if saved.elapsed() > Duration::from_secs(2) && save(map).is_ok() {
-                    *saved = Instant::now();
+                let snapshot = {
+                    let mut guard = progress.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (map, saved) = &mut *guard;
+                    map.insert(job.path.clone(), job.hash.clone());
+                    // Snapshot under lock, then flush to disk outside the mutex so
+                    // none of the 32 workers stall behind `fsync`.
+                    if saved.elapsed() > Duration::from_secs(2)
+                        && !saving.swap(true, Ordering::AcqRel)
+                    {
+                        *saved = Instant::now();
+                        Some(map.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snapshot {
+                    let _ = save(&snap);
+                    saving.store(false, Ordering::Release);
                 }
             }));
             let (next, _) = progress
@@ -1858,6 +2075,7 @@ impl Peer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &self,
         folder: &Path,
@@ -1866,6 +2084,8 @@ impl Peer {
         dry_run: bool,
         two_way: Option<&TwoWay>,
         max_change: Option<u8>,
+        excludes: &[String],
+        exclude_junk: bool,
     ) -> Result<()> {
         let tree = self.features().tree;
         let first = if tree {
@@ -1882,6 +2102,13 @@ impl Peer {
         if !exists && !dry_run {
             fs::create_dir_all(folder)?;
         }
+        let ignore = if exists || !dry_run {
+            let root_for_ignore = folder.canonicalize().unwrap_or_else(|_| folder.to_owned());
+            files::IgnoreRules::load(&root_for_ignore, excludes, exclude_junk)
+        } else {
+            files::IgnoreRules::load(folder, excludes, exclude_junk)
+        };
+        let ignore_ref = (!ignore.is_empty()).then_some(&ignore);
         let (root, local, cache) = if exists || !dry_run {
             let root = folder.canonicalize()?;
             if !dry_run {
@@ -1893,7 +2120,8 @@ impl Peer {
                 );
             }
             let cache = folder_cache(&root, dry_run)?;
-            let local = files::list_cached(&root, "", true, true, Some(&cache))?;
+            let local =
+                files::list_cached_filtered(&root, "", true, true, Some(&cache), ignore_ref)?;
             (root, local, cache)
         } else {
             let local = Listing {
@@ -1902,11 +2130,19 @@ impl Peer {
             };
             (folder.to_owned(), local, HashCache::memory())
         };
-        let remote = match first.tree {
+        let mut remote = match first.tree {
             Some(_) if local.entries.is_empty() => self.list("", true)?,
             Some(_) => self.descend(first, &local)?,
             None => first,
         };
+        if let Some(rules) = ignore_ref {
+            let before = remote.entries.len();
+            remote.entries.retain(|e| !rules.is_ignored(&e.path, e.dir));
+            let dropped = before - remote.entries.len();
+            if dropped > 0 {
+                eprintln!("Excluded {dropped} remote entries via ignore rules");
+            }
+        }
         if !dry_run {
             let _ = cache.save();
         }

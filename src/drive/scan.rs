@@ -287,16 +287,17 @@ fn walk(
         } else {
             format!("{source}/{name}")
         };
+        let meta = item.metadata()?;
         if item.file_name().to_str().is_none()
             || files::validate(&path).is_err()
             || ignored(&path)
-            || !files::regular(&item.metadata()?)
+            || !files::regular(&meta)
             || p.excludes.iter().any(|s| !s.is_empty() && path.contains(s))
         {
             b.lock().unwrap().skip(&path, "excluded");
             continue;
         }
-        if item.metadata()?.is_dir() {
+        if meta.is_dir() {
             ensure!(path.matches('/').count() < 128, "folder tree too deep");
             walk(root, &path, p, b, tx, stop)?;
         } else {
@@ -315,7 +316,7 @@ impl Hub {
             .is_some_and(|t| now() - t < 900);
         if fresh
             && let Some(data) = self
-                .db()
+                .reader()?
                 .prepare_cached("SELECT data FROM remote_state WHERE remote=?")?
                 .query_row([&j.remote], |r| r.get::<_, String>(0))
                 .optional()?

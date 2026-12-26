@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInPlace, Payload},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -248,18 +248,13 @@ pub fn vault(create: bool) -> Result<Zeroizing<[u8; 32]>> {
 // purpose and, for backups, the Drive file ID, frame number and original size.
 pub fn seal(key: &[u8; 32], data: &[u8], aad: &str) -> Result<Vec<u8>> {
     let nonce = random::<24>()?;
-    let mut out = nonce.to_vec();
-    out.extend(
-        XChaCha20Poly1305::new(key.into())
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: data,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow::anyhow!("encryption failed"))?,
-    );
+    let mut out = Vec::with_capacity(24 + data.len() + 16);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(data);
+    let tag = XChaCha20Poly1305::new(key.into())
+        .encrypt_in_place_detached(XNonce::from_slice(&nonce), aad.as_bytes(), &mut out[24..])
+        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    out.extend_from_slice(&tag);
     Ok(out)
 }
 /// Deterministic authenticated encryption for backup frames (format 2).
@@ -285,18 +280,13 @@ pub fn seal_frame(key: &[u8; 32], data: &[u8], aad: &str) -> Result<Vec<u8>> {
     mac.update(data);
     let tag = mac.finalize().into_bytes();
     let nonce = &tag[..24];
-    let mut out = nonce.to_vec();
-    out.extend(
-        XChaCha20Poly1305::new(key.into())
-            .encrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: data,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow::anyhow!("encryption failed"))?,
-    );
+    let mut out = Vec::with_capacity(24 + data.len() + 16);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(data);
+    let auth_tag = XChaCha20Poly1305::new(key.into())
+        .encrypt_in_place_detached(XNonce::from_slice(nonce), aad.as_bytes(), &mut out[24..])
+        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    out.extend_from_slice(&auth_tag);
     Ok(out)
 }
 pub fn unseal(key: &[u8; 32], data: &[u8], aad: &str) -> Result<Vec<u8>> {
@@ -328,8 +318,17 @@ pub fn http() -> Result<reqwest::blocking::Client> {
         .build()?)
 }
 
+fn shared_http() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let c = http()?;
+    Ok(CLIENT.get_or_init(|| c))
+}
+
 fn exchange(form: &[(&str, &str)]) -> Result<Value> {
-    let response = http()?
+    let response = shared_http()?
         .post("https://oauth2.googleapis.com/token")
         .form(form)
         .send()
@@ -374,7 +373,7 @@ impl Credentials {
     }
     /// Invalidates the refresh token at Google. An already invalid token counts as revoked.
     pub fn revoke(&self) -> Result<()> {
-        let response = http()?
+        let response = shared_http()?
             .post("https://oauth2.googleapis.com/revoke")
             .form(&[("token", self.refresh_token.as_str())])
             .send()

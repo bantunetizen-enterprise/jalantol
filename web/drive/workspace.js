@@ -70,12 +70,26 @@ function appearance() {
 }
 appearance();
 $("collapse").onclick = () => {
-  if (innerWidth < 1100) document.body.classList.toggle("mobileMenu");
-  else {
+  if (innerWidth < 1100) {
+    const open = document.body.classList.toggle("mobileMenu");
+    $("collapse").setAttribute("aria-expanded", String(open));
+  } else {
     localStorage.jtRail = localStorage.jtRail === "1" ? "0" : "1";
     appearance();
   }
 };
+document.addEventListener("click", (e) => {
+  if (!document.body.classList.contains("mobileMenu")) return;
+  if (e.target.closest?.("#menu, #collapse")) return;
+  document.body.classList.remove("mobileMenu");
+  $("collapse")?.setAttribute("aria-expanded", "false");
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && document.body.classList.contains("mobileMenu")) {
+    document.body.classList.remove("mobileMenu");
+    $("collapse")?.setAttribute("aria-expanded", "false");
+  }
+});
 $("options").onclick = settings;
 $("quick").onclick = palette;
 $("bell").onclick = () => {
@@ -851,13 +865,14 @@ async function copy(text) {
   else {
     const a = document.createElement("textarea");
     a.value = text;
-    $("form").append(a);
+    ($("form") || document.body).append(a);
     a.select();
     const copied = document.execCommand("copy");
     a.remove();
     if (!copied) throw Error("Select the value and copy it manually");
   }
-  $("problem").textContent = "Copied";
+  if ($("dialog")?.open && $("problem")) $("problem").textContent = "Copied";
+  else notify("Copied");
 }
 function restoreDialog(device, id, folder) {
   modal(
@@ -932,7 +947,8 @@ function inspect(device, id) {
       );
     if (op === "open") {
       await guard(e.target, () => api("open", { device, id }));
-      $("problem").textContent = "Opened on " + device;
+      if ($("dialog")?.open && $("problem")) $("problem").textContent = "Opened on " + device;
+      else notify("Opened on " + device);
       return;
     }
     const values = {
@@ -1186,6 +1202,7 @@ $("main").addEventListener(
         "Compare",
         async () => {
           const delta = await api("diff", { device, id, other: +$("compare").value });
+          if (!$("dialog")?.open || !$("delta")) return true;
           $("delta").innerHTML =
             delta
               .slice(0, 500)

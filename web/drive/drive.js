@@ -458,8 +458,11 @@ function render() {
   const queue = tab === "Transfers",
     scheduled = tab === "Schedules";
   document.querySelectorAll("[data-tab]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === tab);
-    b.setAttribute("aria-pressed", b.dataset.tab === tab);
+    const active = b.dataset.tab === tab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
+    if (active) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
   });
   $("title").textContent = queue ? "Drive uploads" : tab;
   $("subtitle").textContent = queue
@@ -653,8 +656,17 @@ function go(t) {
   if (["Files", "History"].includes(tab) && !["Files", "History"].includes(t)) clearThumbnails();
   tab = t;
   document.body.classList.remove("mobileMenu");
+  $("collapse")?.setAttribute("aria-expanded", "false");
   filter = "All";
   render();
+}
+if (nativeDrive) {
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest?.('a[href^="https://drive.google.com/"],a[href^="https://console.cloud.google.com/"]');
+    if (!a) return;
+    e.preventDefault();
+    nativeDrive("open_external", { url: a.href }).catch(report);
+  });
 }
 document.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => go(b.dataset.tab)));
 // The desktop app can also share or sync a folder; a browser dashboard cannot.

@@ -101,7 +101,11 @@ impl Keeper {
     }
 
     fn tick(&mut self, in_use: bool) {
-        if self.plugged.is_none() {
+        let plugged_alive = self
+            .plugged
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        if !plugged_alive {
             self.plugged = Self::caffeinate(&["-s"]);
         }
         let running = self

@@ -226,7 +226,7 @@ impl Hub {
             }
             if let Some((remote,i))=name.strip_suffix(".part").and_then(|s|s.rsplit_once('-'))
                 && google::valid_id(remote) && i.parse::<u64>().is_ok()
-                && !db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.remote')=? AND state IN ('queued','uploading','review'))",[remote],|r|r.get::<_,bool>(0))?{
+                && !db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE j_remote=? AND state IN ('queued','uploading','review'))",[remote],|r|r.get::<_,bool>(0))?{
                     fs::remove_file(e.path())?;
                 }
         }

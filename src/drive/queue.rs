@@ -393,13 +393,11 @@ impl Hub {
                     );
                     id
                 } else {
-                    let busy: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM jobs
-                    WHERE json_extract(data,'$.path')=? AND json_extract(data,'$.dest')=?
-                    AND id>? AND state!='cancelled')",
-                        params![job.path, dest, watermark],
-                        |r| r.get(0),
-                    )?;
+                    let busy: bool = tx
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM jobs WHERE j_path=? AND j_dest=? AND id>? AND state!='cancelled')",
+                        )?
+                        .query_row(params![job.path, dest, watermark], |r| r.get(0))?;
                     ensure!(!busy, "queue changed. Preview again");
                     tx.prepare_cached("INSERT INTO jobs(data,state) VALUES (?,'queued')")?
                         .execute([serde_json::to_string(&job)?])?;

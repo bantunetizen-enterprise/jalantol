@@ -455,11 +455,16 @@ impl HashCache {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
+        #[derive(Serialize)]
+        struct CacheFileRef<'a> {
+            v: u32,
+            entries: &'a HashMap<String, Cached>,
+        }
         let bytes = {
             let map = self.map();
-            serde_json::to_vec(&CacheFile {
+            serde_json::to_vec(&CacheFileRef {
                 v: 1,
-                entries: map.clone(),
+                entries: &map,
             })?
         };
         durable_write(file, &bytes).inspect_err(|_| self.dirty.store(true, Ordering::Release))
@@ -555,13 +560,6 @@ impl Source<'_> {
         })
     }
 
-    fn info(&self, root: &Path, rel: &str) -> io::Result<Info> {
-        match self {
-            Self::Ambient => root.join(rel).symlink_metadata().map(|m| Info::of(&m)),
-            Self::Confined(dir) => dir.symlink_metadata(rel).map(|m| Info::of(&m)),
-        }
-    }
-
     /// Hash `rel` and make sure it did not change while it was being read.
     pub fn hash_stable(&self, root: &Path, rel: &str) -> Result<(String, Stamp)> {
         let Self::Confined(dir) = self else {
@@ -638,6 +636,156 @@ fn modified_secs(m: &impl Meta) -> Option<u64> {
         .map(|duration| duration.as_secs())
 }
 
+/// Common OS metadata and dev build-artifact patterns skipped by `--exclude-junk`.
+pub const JUNK_PATTERNS: &[&str] = &[
+    "Thumbs.db",
+    "desktop.ini",
+    "node_modules/",
+    "target/",
+    "__pycache__/",
+    "*.tmp",
+    "*.part",
+    "*.swp",
+];
+
+#[derive(Clone, Debug, Default)]
+struct IgnoreRule {
+    pattern: String,
+    dir_only: bool,
+    has_slash: bool,
+    case_insensitive: bool,
+}
+
+/// Path exclusion rules loaded from `.jalantolignore`, `--exclude`, and `--exclude-junk`.
+#[derive(Clone, Debug, Default)]
+pub struct IgnoreRules {
+    rules: Vec<IgnoreRule>,
+}
+
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+impl IgnoreRules {
+    pub fn load(root: &Path, extra: &[String], exclude_junk: bool) -> Self {
+        let mut out = Self::default();
+        if let Ok(file) = File::open(root.join(".jalantolignore")) {
+            let mut raw = String::new();
+            if file.take(256 * 1024).read_to_string(&mut raw).is_ok() {
+                for line in raw.lines() {
+                    out.push(line);
+                }
+            }
+        }
+        for pat in extra {
+            out.push(pat);
+        }
+        if exclude_junk {
+            for pat in JUNK_PATTERNS {
+                out.push(pat);
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    fn push(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        let dir_only = normalized.ends_with('/');
+        let core = normalized.trim_start_matches('/').trim_end_matches('/');
+        if core.is_empty() {
+            return;
+        }
+        let has_slash = core.contains('/');
+        // Windows metadata filenames vary in case across drives.
+        let case_insensitive = matches!(
+            core.to_ascii_lowercase().as_str(),
+            "thumbs.db" | "desktop.ini"
+        );
+        let pattern = if case_insensitive {
+            core.to_ascii_lowercase()
+        } else {
+            core.to_owned()
+        };
+        self.rules.push(IgnoreRule {
+            pattern,
+            dir_only,
+            has_slash,
+            case_insensitive,
+        });
+    }
+
+    pub fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        for rule in &self.rules {
+            let pat = rule.pattern.as_bytes();
+            if rule.has_slash {
+                if rule.dir_only {
+                    if is_dir && glob_match(pat, rel.as_bytes()) {
+                        return true;
+                    }
+                    // Also match any file inside an ignored directory prefix.
+                    for (idx, _) in rel.match_indices('/') {
+                        if glob_match(pat, &rel.as_bytes()[..idx]) {
+                            return true;
+                        }
+                    }
+                } else if glob_match(pat, rel.as_bytes()) {
+                    return true;
+                }
+            } else {
+                // Segment match: a dir-only rule matches any directory segment (or this entry if dir).
+                let mut segs = rel.split('/').peekable();
+                while let Some(seg) = segs.next() {
+                    let is_last = segs.peek().is_none();
+                    if rule.dir_only && is_last && !is_dir {
+                        continue;
+                    }
+                    let matched = if rule.case_insensitive {
+                        glob_match(pat, seg.to_ascii_lowercase().as_bytes())
+                    } else {
+                        glob_match(pat, seg.as_bytes())
+                    };
+                    if matched {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Like [`list`], but recursive listings reuse and update `cache`, hash misses in
 /// parallel and report files that disappear or cannot be read in `unreadable`
 /// instead of failing the whole scan.
@@ -648,7 +796,20 @@ pub fn list_cached(
     write: bool,
     cache: Option<&HashCache>,
 ) -> Result<Listing> {
-    list_from(&Source::Ambient, root, sub, recursive, write, cache)
+    list_from_filtered(&Source::Ambient, root, sub, recursive, write, cache, None)
+}
+
+/// Like [`list_cached`], skipping any directory or file matching `ignore`
+/// before recursing or hashing.
+pub fn list_cached_filtered(
+    root: &Path,
+    sub: &str,
+    recursive: bool,
+    write: bool,
+    cache: Option<&HashCache>,
+    ignore: Option<&IgnoreRules>,
+) -> Result<Listing> {
+    list_from_filtered(&Source::Ambient, root, sub, recursive, write, cache, ignore)
 }
 
 /// [`list_cached`] reading through `source`; `root` names the listed folder.
@@ -659,6 +820,18 @@ pub fn list_from(
     recursive: bool,
     write: bool,
     cache: Option<&HashCache>,
+) -> Result<Listing> {
+    list_from_filtered(source, root, sub, recursive, write, cache, None)
+}
+
+fn list_from_filtered(
+    source: &Source,
+    root: &Path,
+    sub: &str,
+    recursive: bool,
+    write: bool,
+    cache: Option<&HashCache>,
+    ignore: Option<&IgnoreRules>,
 ) -> Result<Listing> {
     let mut entries = vec![];
     let mut skipped = 0;
@@ -681,9 +854,9 @@ pub fn list_from(
                 continue;
             };
             if !portable(&name) {
-                // Jalantol's own hash caches, locks and partial files are not
-                // the user's: they are never listed and not worth a warning.
-                if !name.starts_with(".jalantol-") {
+                // Jalantol's own hash caches, locks, partial files and ignore file are not
+                // user content: they are never listed and not worth a warning.
+                if !name.starts_with(".jalantol-") && name != ".jalantolignore" {
                     skipped += 1;
                 }
                 continue;
@@ -702,6 +875,9 @@ pub fn list_from(
                 continue;
             }
             let dir = m.folder;
+            if ignore.is_some_and(|rules| rules.is_ignored(&path, dir)) {
+                continue;
+            }
             if recursive && dir {
                 folders.push(path);
                 continue;
@@ -733,8 +909,8 @@ pub fn list_from(
                     let entry = &mut entries[*index];
                     entry.hash = Some(hash);
                     entry.size = stamp.size;
-                    if let Ok(m) = source.info(root, rel) {
-                        entry.modified = m.modified;
+                    if stamp.mtime > 0 {
+                        entry.modified = Some((stamp.mtime / 1_000_000_000) as u64);
                     }
                 }
                 Err(_) => {
@@ -1323,6 +1499,13 @@ pub fn empty_trash_confined(root: &cap_std::fs::Dir, days: i64) -> usize {
         {
             removed += 1;
         }
+    }
+    if root
+        .read_dir(TRASH)
+        .ok()
+        .is_some_and(|mut it| it.next().is_none())
+    {
+        let _ = root.remove_dir(TRASH);
     }
     removed
 }
@@ -2091,6 +2274,48 @@ mod tests {
             .map(|c| c.len)
             .sum();
         assert!(reused > data.len() as u64 * 2 / 3, "reused {reused}");
+        Ok(())
+    }
+
+    #[test]
+    fn ignore_rules_filter_junk_globs_and_jalantolignore() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        fs::write(
+            d.path().join(".jalantolignore"),
+            "# comment\n*.log\nbuild/\ndocs/draft-*.md\n",
+        )?;
+        fs::create_dir_all(d.path().join("node_modules/pkg"))?;
+        fs::create_dir_all(d.path().join("build"))?;
+        fs::create_dir_all(d.path().join("docs"))?;
+        fs::write(d.path().join("keep.txt"), "ok")?;
+        fs::write(d.path().join("debug.log"), "skip")?;
+        fs::write(d.path().join("thumbs.db"), "skip")?;
+        fs::write(d.path().join("node_modules/pkg/index.js"), "skip")?;
+        fs::write(d.path().join("build/out.bin"), "skip")?;
+        fs::write(d.path().join("docs/draft-1.md"), "skip")?;
+        fs::write(d.path().join("docs/final.md"), "ok")?;
+        fs::write(d.path().join("extra.bak"), "skip")?;
+
+        let rules = IgnoreRules::load(d.path(), &["*.bak".into()], true);
+        assert!(rules.is_ignored("debug.log", false));
+        assert!(rules.is_ignored("Thumbs.db", false));
+        assert!(rules.is_ignored("thumbs.db", false));
+        assert!(rules.is_ignored("node_modules", true));
+        assert!(rules.is_ignored("node_modules/pkg/index.js", false));
+        assert!(rules.is_ignored("build", true));
+        assert!(rules.is_ignored("build/out.bin", false));
+        assert!(rules.is_ignored("docs/draft-1.md", false));
+        assert!(rules.is_ignored("extra.bak", false));
+        assert!(!rules.is_ignored("keep.txt", false));
+        assert!(!rules.is_ignored("docs/final.md", false));
+
+        let root = d.path().canonicalize()?;
+        let listing = list_cached_filtered(&root, "", true, true, None, Some(&rules))?;
+        let mut names: Vec<_> = listing.entries.iter().map(|e| e.path.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["docs/final.md", "keep.txt"]);
+        // `.jalantolignore` must not be counted as an unexpected skipped hidden entry.
+        assert_eq!(listing.skipped, 0);
         Ok(())
     }
 }

@@ -199,7 +199,7 @@ const { createInterface } = require("node:readline");
       if (!/^((setup|share|sync)\.(html|js|css)|index\.html|(drive|workspace)\.(js|css)|(tokens|components)\.css|(storage|qr)\.js)$/.test(name)) return route.abort();
       await route.fulfill({path:"web/drive/"+name});
     });
-    let signedIn=false, port=0, locked=false, startup=false, sharing=null, opened=false, saved=null, stored=false, pairStored=false, restores=0, stopRestore=null, cliServices=[], stoppedCli="";
+    let signedIn=false, port=0, locked=false, startup=false, sharing=null, opened=false, openedUrl="", saved=null, stored=false, pairStored=false, restores=0, stopRestore=null, cliServices=[], stoppedCli="";
     // The sync page: its settings, the running sync and its last result.
     let syncSaved=null, syncing=false, progress="", lastSync=null, stopSync=null, syncRuns=0, scheduled=false, keySaved=false;
     const syncOptions={host:"100.64.0.10",folder:"/project",mode:"two-way",delete:true,replace:false,max_change:30,interval:"1h"};
@@ -330,6 +330,15 @@ const { createInterface } = require("node:readline");
           return lastSync;
         }
         case "open_share": assert(sharing); opened=true; return;
+        case "open_external": assert(args.url.startsWith("https://")); openedUrl=args.url; return;
+        case "test_sync_link":
+          assert(!locked);
+          assert.equal(args.host,"100.64.0.10");
+          return {host:"100.64.0.10:7433",rtt_ms:4.2,throughput_mb_s:95.0,bytes:4194304,relay_suspected:false};
+        case "compare_conflict":
+          assert(!locked);
+          assert.equal(args.path,"notes.md");
+          return {path:"notes.md",local_size:18,local_modified:1766656800,remote_size:22,text_preview:true,local_text:"local version line",remote_text:"remote version line"};
         case "drive_request":
           if(args.body.op==="login")return {session:"desktop"};
           if(args.body.op==="lock"){locked=true;return {};}
@@ -358,8 +367,11 @@ const { createInterface } = require("node:readline");
     await desktop.waitForSelector("#vault[hidden]", { state: "attached" });
     assert.equal(await desktop.textContent("#code"), "");
     assert(await desktop.locator("#copyCode").isHidden());
-    // The 4-step OAuth guide is collapsible and separate from Advanced options.
+    // The 4-step OAuth guide is collapsible and opens Google Cloud via open_external.
     assert(await desktop.locator("#oauthHelp").isVisible());
+    await desktop.evaluate(() => (document.querySelector("#oauthHelp").open = true));
+    await desktop.click('#oauthHelp a[href^="https://console.cloud.google.com"]');
+    assert(openedUrl.startsWith("https://console.cloud.google.com"));
     // A backup key is stored through the agent and cleared from the form.
     await desktop.evaluate(() => (document.querySelector("#advancedOptions").open = true));
     // Generate populates a 64-hex key and masks it again on window blur.
@@ -511,6 +523,8 @@ const { createInterface } = require("node:readline");
     await desktop.fill("#host", "100.64.0.10");
     await desktop.dispatchEvent("#host", "change");
     await desktop.getByText(/No key stored/).waitFor();
+    await desktop.click("#testLink");
+    await desktop.getByText(/4\.2 ms · 95 MB\/s/).waitFor();
     await desktop.fill("#key", "cd".repeat(24));
     await desktop.click("#toggleSyncKey");
     assert.equal(await desktop.getAttribute("#key", "type"), "text");
@@ -536,6 +550,11 @@ const { createInterface } = require("node:readline");
     await desktop.getByText("1 conflict to choose").waitFor();
     assert.equal(await desktop.locator("#conflicts li").count(), 1);
     assert(await desktop.locator("#working").isHidden(), "Stop is gone once the sync ends");
+    await desktop.click("#conflicts button:has-text('Compare')");
+    await desktop.waitForSelector("#compareModal[open]");
+    await desktop.getByText("local version line").waitFor();
+    await desktop.getByText("remote version line").waitFor();
+    await desktop.click("#compareClose");
     await desktop.click("#conflicts button:has-text('Keep mine')");
     await desktop.getByText("Synced", { exact: true }).waitFor();
     assert.equal(await desktop.locator("#conflicts li").count(), 0);

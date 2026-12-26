@@ -1,7 +1,7 @@
 "use strict";
 const el = id => document.getElementById(id);
 const invoke = window.__TAURI__.core.invoke;
-let busy = false, windows = false, filled = false, refreshing = false;
+let busy = false, windows = false, filled = false, refreshing = false, lastNotice = "";
 async function task(text, run) {
   if (busy) return;
   busy = true;
@@ -64,9 +64,15 @@ function show(state) {
   if (!share) {
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
     if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
-    if (state.notice) el("message").textContent = state.notice;
+    if (state.notice && state.notice !== lastNotice) {
+      lastNotice = state.notice;
+      el("message").textContent = state.notice;
+    } else if (!state.notice) {
+      lastNotice = "";
+    }
     return;
   }
+  lastNotice = "";
   el("name").textContent = base(share.folder);
   const modeLabel = share.drop_only ? "Drop-only inbox" : share.write ? "Read and write" : "Read only";
   const extras = [share.once && "stops after 1 download", share.auto_stop && `stops after ${share.auto_stop}`].filter(Boolean);
@@ -95,6 +101,14 @@ function fmtBytes(n) {
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return (i ? n.toFixed(1) : String(n)) + " " + u[i];
 }
+function fmtCountdown(expiresAt) {
+  const left = Math.max(0, Math.floor(expiresAt - Date.now() / 1000));
+  if (left <= 0) return "stopping soon";
+  if (left < 60) return "stops in <1m";
+  if (left < 3600) return `stops in ${Math.ceil(left / 60)}m`;
+  const h = Math.floor(left / 3600), m = Math.ceil((left % 3600) / 60);
+  return m ? `stops in ${h}h ${m}m` : `stops in ${h}h`;
+}
 async function pollStats() {
   const pill = el("shareStats");
   if (!pill || el("running").hidden || !el("locked").hidden) return;
@@ -110,6 +124,8 @@ async function pollStats() {
     if (isDrop || ul > 0 || !el("mode").textContent.startsWith("Read only")) {
       parts.push(`${ul} upload${ul === 1 ? "" : "s"}${s.bytes_received ? " (" + fmtBytes(s.bytes_received) + ")" : ""}`);
     }
+    if (s.once) parts.push("1 download left");
+    if (s.expires_at) parts.push(fmtCountdown(s.expires_at));
     pill.textContent = "Live activity · " + parts.join(" · ");
     pill.hidden = false;
   } catch {
@@ -187,6 +203,27 @@ for (const type of ["pointerdown", "keydown"]) addEventListener(type, () => {
 el("open").onclick = () => task("", () => invoke("open_share"));
 el("copyUrl").onclick = () => copy("url");
 el("copyKey").onclick = () => copy("key");
+if (el("copyInvite")) {
+  el("copyInvite").onclick = async () => {
+    const url = el("url").value.trim();
+    if (!url) return;
+    const isDrop = el("mode").textContent.startsWith("Drop-only");
+    const folderName = el("name").textContent.trim();
+    const invite = isDrop
+      ? `Drop files into "${folderName}" at ${url} — I'll send the access key in a separate message.`
+      : `Open "${folderName}" at ${url} — I'll send the access key in a separate message.`;
+    try { await navigator.clipboard.writeText(invite); }
+    catch {
+      const ta = document.createElement("textarea");
+      ta.value = invite;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    el("message").textContent = "Invite message copied (access key is kept separate).";
+  };
+}
 if (el("copySync")) {
   el("copySync").onclick = async () => {
     const raw = el("url").value.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");

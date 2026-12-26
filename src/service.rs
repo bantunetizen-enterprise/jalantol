@@ -244,19 +244,17 @@ fn query(program: &str, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-/// Writes `text` readable by this account only.
+/// Writes `text` atomically, readable by this account only.
 #[cfg(unix)]
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt, os::unix::fs::PermissionsExt};
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    let parent = path.parent().context("missing parent folder")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 #[cfg(not(unix))]

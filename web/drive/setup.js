@@ -165,17 +165,26 @@ el("driveKit").onclick=()=>task("Looking for recovery kits on Drive…",async()=
   const kits=await invoke("drive_kits");
   const list=el("kitDevice");
   if(!kits.length){list.hidden=true;throw Error("No recovery kits on Drive. Turn on \"Keep a recovery kit on Drive\" in the dashboard, or choose a .jtkit file.");}
-  list.replaceChildren(...kits.map(k=>{
+  const opts = kits.map(k=>{
     const o=document.createElement("option");
     o.value=k.device;
     o.textContent=k.device+" · "+new Date(k.at).toLocaleString();
     return o;
-  }));
+  });
+  if(kits.length>=2){
+    const ph=document.createElement("option");
+    ph.value="";
+    ph.textContent="Choose a computer…";
+    ph.disabled=true;
+    ph.selected=true;
+    opts.unshift(ph);
+  }
+  list.replaceChildren(...opts);
   list.hidden=kits.length<2;
   if(kits.length===1)await fetchKit(kits[0].device);
   else el("kitResult").textContent="Choose the computer to restore from.";
 });
-el("kitDevice").onchange=()=>task("Downloading the recovery kit…",()=>fetchKit(el("kitDevice").value));
+el("kitDevice").onchange=()=>{ if(!el("kitDevice").value) return; task("Downloading the recovery kit…",()=>fetchKit(el("kitDevice").value)); };
 el("chooseKitInto").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:"kit_out"});
   if(path)el("kitInto").value=path;
@@ -250,5 +259,11 @@ el("open").onclick=()=>task("Checking keyring…",async()=>{await invoke("unlock
 el("recheck").onclick=()=>task("Checking…",()=>inspect());
 for(const id of ["startup","launch"])el(id).onchange=()=>task("",async()=>{
   try{await invoke("startup",{enable:el(id).checked});}finally{await inspect();}
+});
+document.addEventListener("click", e => {
+  const a = e.target.closest?.('a[href^="https://console.cloud.google.com"],a[href^="https://drive.google.com"]');
+  if (!a) return;
+  e.preventDefault();
+  invoke("open_external", { url: a.href }).catch(err => { el("message").textContent = String(err); });
 });
 task("",async()=>{await inspect(true);await keyStatus();});

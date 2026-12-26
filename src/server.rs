@@ -47,7 +47,7 @@ pub fn shown(path: &Path) -> String {
 
 /// Advertised on every response so newer clients can use optional protocol
 /// features while older peers keep working.
-pub const FEATURES: &str = "tree,range,resume,delta,small,trash";
+pub const FEATURES: &str = "tree,range,resume,delta,small,trash,ping";
 /// Upload slots. A small file takes one; anything else takes `LARGE_SLOTS`, so
 /// four large uploads or 32 small ones can run at once.
 const UPLOAD_SLOTS: u32 = 32;
@@ -68,6 +68,8 @@ pub struct ServeOptions {
     pub once: bool,
     /// Print a terminal QR code for the share URL.
     pub qr: bool,
+    /// Unix timestamp (seconds) when `--for` will automatically stop the share.
+    pub expires_at: Option<u64>,
 }
 
 struct Share {
@@ -80,6 +82,7 @@ struct Share {
     write: bool,
     drop_only: bool,
     once: Option<Arc<tokio::sync::Notify>>,
+    expires_at: Option<u64>,
     downloads: std::sync::atomic::AtomicU64,
     uploads_done: std::sync::atomic::AtomicU64,
     bytes_sent: std::sync::atomic::AtomicU64,
@@ -179,6 +182,7 @@ pub async fn serve(
         write,
         drop_only: opts.drop_only,
         once: once_notify.clone(),
+        expires_at: opts.expires_at,
         downloads: Default::default(),
         uploads_done: Default::default(),
         bytes_sent: Default::default(),
@@ -305,6 +309,7 @@ pub async fn serve(
         )
         .route("/features", get(features))
         .route("/stats", get(stats))
+        .route("/ping", get(ping))
         .route("/list", get(list))
         .route("/file", get(download).put(upload).delete(trash))
         .route("/resume", get(resume))
@@ -457,6 +462,8 @@ struct Params {
     q: String,
     sort: String,
     deep: bool,
+    /// Throughput probe payload size for `GET /ping?bytes=N` (capped at 4 MiB).
+    bytes: Option<usize>,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -482,7 +489,39 @@ async fn stats(State(s): State<Shared>) -> Json<serde_json::Value> {
         "uploads": s.uploads_done.load(Ordering::Relaxed),
         "bytes_sent": s.bytes_sent.load(Ordering::Relaxed),
         "bytes_received": s.bytes_received.load(Ordering::Relaxed),
+        "expires_at": s.expires_at,
+        "once": s.once.is_some(),
     }))
+}
+
+const PING_MAX_BYTES: usize = 4 * 1024 * 1024;
+static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
+
+/// Authenticated latency and throughput probe (zero disk I/O, zero heap alloc).
+async fn ping(Query(q): Query<Params>) -> Response {
+    let total = q.bytes.unwrap_or(0).min(PING_MAX_BYTES);
+    if total == 0 {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, 0)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let full = total / ZERO_CHUNK.len();
+    let rem = total % ZERO_CHUNK.len();
+    let stream = tokio_stream::iter(
+        (0..full)
+            .map(|_| Ok::<Bytes, io::Error>(Bytes::from_static(&ZERO_CHUNK)))
+            .chain(
+                (rem > 0).then(|| Ok::<Bytes, io::Error>(Bytes::from_static(&ZERO_CHUNK[..rem]))),
+            ),
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, total)
+        .body(Body::from_stream(stream))
+        .unwrap()
 }
 
 async fn list(
@@ -491,7 +530,11 @@ async fn list(
 ) -> Result<Json<web::Page>, Failure> {
     if s.drop_only {
         let folder = files::Source::Confined(&s.dir).folder_name(&s.root);
-        return Ok(Json(web::Page::drop_only_inbox(folder)));
+        return Ok(Json(web::Page::drop_only_inbox(
+            folder,
+            s.expires_at,
+            s.once.is_some(),
+        )));
     }
     let paged = q.limit.is_some() && !q.recursive && !q.tree;
     let heavy = q.recursive || q.tree || (paged && q.deep);

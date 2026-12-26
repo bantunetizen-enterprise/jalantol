@@ -13,7 +13,8 @@
 <section>
 <div id="setup">
 <h2><b>1</b> Choose the share</h2>
-<label for="host">Share address</label><input id="host" list="tailscaleHosts" placeholder="100.64.0.10, or the computer's Tailscale name" autocomplete="off" spellcheck="false"><datalist id="tailscaleHosts"></datalist>
+<label for="host">Share address</label><div class="path"><input id="host" list="tailscaleHosts" placeholder="100.64.0.10, or the computer's Tailscale name" autocomplete="off" spellcheck="false"><button id="testLink" type="button" disabled>Test link</button></div><datalist id="tailscaleHosts"></datalist>
+<small id="linkState" aria-live="polite"></small>
 <small>The other computer shares its folder with <strong>Share a folder</strong> (allow uploads for two-way sync) or <code>jalantol serve</code>. Add <code>:port</code> if it is not 7433.</small>
 <label for="key">Access key</label><div class="path"><input id="key" type="password" autocomplete="off" placeholder="Only once: it is kept in this computer's credential store"><button id="toggleSyncKey" type="button" aria-pressed="false">Show</button><button id="saveKey">Save key</button></div>
 <small id="keyState" aria-live="polite"></small>
@@ -25,6 +26,7 @@
 <label class="check"><input type="radio" name="mode" value="push">Send from here to the share</label>
 <label class="check" id="deleteRow"><input type="checkbox" id="delete">Sync deletions (moved to the other side's trash)</label>
 <label class="check" id="replaceRow" hidden><input type="checkbox" id="replace">Replace files that differ</label>
+<label class="check"><input type="checkbox" id="excludeJunk">Skip OS &amp; build junk (<code>Thumbs.db</code>, <code>node_modules/</code>, <code>target/</code>)</label>
 <div class="inline-field" id="maxChangeRow">
 <label for="maxChange">Safety limit: stop if more than</label>
 <select id="maxChange"><option value="10">10%</option><option value="30" selected>30% (default)</option><option value="50">50%</option><option value="80">80%</option><option value="0">Off</option></select>
@@ -57,4 +59,19 @@
 <button class="primary" id="unlock">Unlock</button>
 </div>
 <p id="message" role="status" aria-live="polite"></p></section></main>
+<dialog id="compareModal" aria-labelledby="compareTitle">
+  <div class="compare-head">
+    <strong id="compareTitle">Compare conflict</strong>
+    <button type="button" id="compareClose">Close</button>
+  </div>
+  <div id="compareMeta" class="compare-meta"></div>
+  <div id="compareGrid" class="compare-grid" hidden>
+    <div><strong>This computer</strong><pre id="compareLocal"></pre></div>
+    <div><strong>Share</strong><pre id="compareRemote"></pre></div>
+  </div>
+  <div class="compare-actions">
+    <button type="button" id="compareKeepLocal" class="primary">Keep mine</button>
+    <button type="button" id="compareKeepRemote">Keep theirs</button>
+  </div>
+</dialog>
 <script src="sync.js"></script></body></html>

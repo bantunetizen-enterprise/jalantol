@@ -148,7 +148,7 @@ fn update_index(path: &std::path::Path, host: &SocketAddrV4, keep: bool) -> Resu
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(&hosts)?)?;
+    crate::files::durable_write(path, &serde_json::to_vec_pretty(&hosts)?)?;
     Ok(())
 }
 
@@ -222,16 +222,17 @@ pub fn lookup(host: &SocketAddrV4) -> Option<String> {
 
 /// Stores `key` for `host`; returns where it went.
 pub fn save(host: &SocketAddrV4, key: &str) -> Result<String> {
-    remember(host, true);
     let stored = os::save(host, key);
     #[cfg(target_os = "linux")]
     if stored.is_err() {
         use anyhow::Context;
         let dir = file::dir().context("no home folder to keep the key in")?;
         file::save(&dir, host, key)?;
+        remember(host, true);
         return Ok(file::place(&dir));
     }
     stored.map_err(|e| e.context("set JALANTOL_TOKEN instead"))?;
+    remember(host, true);
     Ok(os_place().to_owned())
 }
 

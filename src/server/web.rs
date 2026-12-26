@@ -75,6 +75,12 @@ pub(super) struct Page {
     /// A subfolder search stopped early.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     truncated: bool,
+    /// Unix timestamp (seconds) when `--for` stops this share.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    /// Whether `--once` stops this share after one download.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    once: bool,
 }
 
 impl Page {
@@ -83,9 +89,11 @@ impl Page {
             listing,
             total: None,
             truncated: false,
+            expires_at: None,
+            once: false,
         }
     }
-    pub(super) fn drop_only_inbox(folder: String) -> Self {
+    pub(super) fn drop_only_inbox(folder: String, expires_at: Option<u64>, once: bool) -> Self {
         Self {
             listing: files::Listing {
                 folder,
@@ -95,6 +103,8 @@ impl Page {
             },
             total: Some(0),
             truncated: false,
+            expires_at,
+            once,
         }
     }
 }
@@ -193,6 +203,8 @@ pub(super) fn page(s: &Share, q: &Params) -> Result<Page, Failure> {
         listing,
         total: Some(total),
         truncated,
+        expires_at: s.expires_at,
+        once: s.once.is_some(),
     })
 }
 

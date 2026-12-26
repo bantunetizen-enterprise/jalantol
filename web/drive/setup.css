@@ -1,5 +1,7 @@
 /* Desktop setup layout. Components: components.css. */
 header,.brand,.path,.check{display:flex;align-items:center;gap:var(--space-3)}
+.path{flex-wrap:wrap}
+.path>input{flex:1 1 180px}
 header{justify-content:space-between;flex-wrap:wrap;padding:var(--space-4) 5%;border-bottom:1px solid var(--line);background:var(--card)}
 .brand{font-size:22px;font-weight:700;letter-spacing:-1px}.brand svg{width:36px}
 #status{padding:6px 14px;border-radius:30px;background:var(--soft);color:var(--accent);font-size:var(--text-sm)}

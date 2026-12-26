@@ -349,7 +349,7 @@ fn update_index(path: &Path, name: &str, entry: Option<Scheduled>) -> Result<()>
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(&all)?)?;
+    crate::files::durable_write(path, &serde_json::to_vec_pretty(&all)?)?;
     Ok(())
 }
 

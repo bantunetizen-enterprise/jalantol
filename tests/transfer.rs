@@ -1676,3 +1676,101 @@ fn multi_folder_deep_search_zip_and_preview_csp() {
     assert_eq!(st["downloads"], 1);
     assert!(st["bytes_sent"].as_u64().unwrap() > 0);
 }
+
+#[test]
+fn ping_endpoint_and_cli_speed_test() {
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("a.txt"), "hi").unwrap();
+    let share = Server::start(host.path(), false);
+    let c = client();
+
+    // Unauthenticated /ping must be rejected.
+    let unauth = c.get(format!("{}/ping", share.1)).send().unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Authenticated /ping?bytes=65536 returns exact zero bytes.
+    let body = c
+        .get(format!("{}/ping?bytes=65536", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .unwrap();
+    assert_eq!(body.len(), 65536);
+    assert!(body.iter().all(|&b| b == 0));
+
+    // CLI `jalantol ping HOST --json` reports latency and throughput.
+    let out = share.run(host.path(), "ping", &["--json"], true);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(v["rtt_ms"].as_f64().unwrap() >= 0.0);
+    assert!(v["throughput_mb_s"].as_f64().unwrap() > 0.0);
+    assert_eq!(v["bytes"].as_u64(), Some(4 * 1024 * 1024));
+}
+
+#[test]
+fn stdin_send_and_stdout_get_pipes() {
+    use std::io::Write;
+    let host = tempdir().unwrap();
+    let client_dir = tempdir().unwrap();
+    let share = Server::start(host.path(), true);
+    let payload = b"streamed via stdin -> jalantol -> stdout\nline two\n";
+
+    // Pipe stdin into `jalantol send HOST - piped.txt`
+    let mut child = share
+        .command(client_dir.path(), "send", &["-", "piped.txt"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(host.path().join("piped.txt")).unwrap(), payload);
+
+    // Pipe stdout from `jalantol get HOST piped.txt -`
+    let get_out = share
+        .command(client_dir.path(), "get", &["piped.txt", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        get_out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+    assert_eq!(get_out.stdout, payload);
+}
+
+#[test]
+fn sync_respects_jalantolignore_and_exclude_junk() {
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    let dest = local.path().join("work");
+    fs::create_dir_all(dest.join("node_modules/pkg")).unwrap();
+    fs::write(dest.join(".jalantolignore"), "*.secret\n").unwrap();
+    fs::write(dest.join("keep.txt"), "hello").unwrap();
+    fs::write(dest.join("notes.secret"), "private").unwrap();
+    fs::write(dest.join("Thumbs.db"), "junk").unwrap();
+    fs::write(dest.join("node_modules/pkg/a.js"), "junk").unwrap();
+
+    let share = Server::start(host.path(), true);
+    share.run(
+        local.path(),
+        "sync",
+        &["work", "--push", "--exclude-junk", "--exclude", "*.tmp"],
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(host.path().join("keep.txt")).unwrap(),
+        "hello"
+    );
+    assert!(!host.path().join("notes.secret").exists());
+    assert!(!host.path().join("Thumbs.db").exists());
+    assert!(!host.path().join("node_modules").exists());
+}

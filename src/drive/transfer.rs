@@ -15,6 +15,20 @@ fn legacy_format() -> u8 {
     1
 }
 
+/// Streams `r` into `h` using a 1 MiB buffer (128x larger than `io::copy`'s 8 KiB).
+fn hash_reader(r: &mut impl Read, h: &mut Sha256) -> std::io::Result<u64> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        h.update(&buf[..n]);
+        total += n as u64;
+    }
+}
+
 /// A new restore folder name people can read: what was restored, which
 /// snapshot or version, and when. Four random hex digits keep two restores
 /// started in the same second apart.
@@ -266,12 +280,16 @@ impl Job {
                 bytes.resize((total - index * CHUNK).min(CHUNK) as usize, 0);
                 stream.read_exact(&mut bytes)?;
                 wire.update(&bytes);
-                let plain = match key {
-                    Some(k) => auth::unseal(k, &bytes, &self.aad(index))?,
-                    None => std::mem::take(&mut bytes),
+                let decrypted;
+                let plain: &[u8] = match key {
+                    Some(k) => {
+                        decrypted = auth::unseal(k, &bytes, &self.aad(index))?;
+                        &decrypted
+                    }
+                    None => &bytes,
                 };
-                hash.update(&plain);
-                output.write_all(&plain)?;
+                hash.update(plain);
+                output.write_all(plain)?;
             }
             ensure!(stream.read(&mut [0])? == 0, "extra data after download");
             // Grow the range while it is quick, shrink it on a slow link.
@@ -496,7 +514,7 @@ impl Job {
                 "Shared Drive copy changed. Remove job and rescan"
             );
             let mut hash = Sha256::new();
-            std::io::copy(&mut file, &mut hash)?;
+            hash_reader(&mut file, &mut hash)?;
             self.unchanged(&file)?;
             ensure!(
                 hex::encode(hash.finalize()) == self.hash,
@@ -590,7 +608,7 @@ impl Job {
             wire_at = (self.done / CHUNK) * CHUNK;
         } else if self.encrypted {
             let prefix = (self.done / CHUNK) * self.payload();
-            std::io::copy(&mut (&mut file).take(prefix), &mut plain)?;
+            hash_reader(&mut (&mut file).take(prefix), &mut plain)?;
         }
         let mut hashed = self.done / CHUNK;
         while self.done < total {

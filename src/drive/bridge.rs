@@ -282,7 +282,8 @@ impl Hub {
                 )?,
                 "Finish pending cleanup first"
             );
-            self.set(&name, "")?;
+            self.db().execute("DELETE FROM meta WHERE k=?", [&name])?;
+            let _ = fs::remove_file(self.dir.join("baper").join(format!("{channel}.json")));
             self.runtime
                 .bridge
                 .recovery

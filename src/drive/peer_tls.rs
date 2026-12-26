@@ -224,7 +224,8 @@ pub(super) fn generate(path: &Path, ip: IpAddr, valid_days: Option<u32>) -> Resu
     #[cfg(windows)]
     crate::service::restrict_windows_acl(path);
     fs::create_dir(path.join("peers"))?;
-    write_private_new(&path.join("key.pem"), key.serialize_pem().as_bytes())?;
+    let key_pem = zeroize::Zeroizing::new(key.serialize_pem());
+    write_private_new(&path.join("key.pem"), key_pem.as_bytes())?;
     fs::File::create_new(path.join("public.pem"))?.write_all(cert.pem().as_bytes())?;
     println!("Public certificate SHA-256 {}", digest(cert.der()));
     if let Some(exp) = cert_not_after(cert.der())
@@ -255,7 +256,10 @@ impl Identity {
                 .tls_built_in_root_certs(false)
                 .https_only(true)
                 .identity(identity.clone())
-                .connect_timeout(Duration::from_secs(8));
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(60))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .tcp_keepalive(Duration::from_secs(30));
             for suffix in ["pem", "next.pem"] {
                 let file = path.join("peers").join(format!("{name}.{suffix}"));
                 if suffix == "next.pem" && !file.try_exists()? {

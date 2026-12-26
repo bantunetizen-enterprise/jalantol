@@ -28,3 +28,16 @@
 #trashList code{flex:1 1 200px;overflow-wrap:anywhere}
 #trashActions{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-2)}
 #safetyBanner{margin:var(--space-3) 0 0;font-size:var(--text-sm)}
+#linkState:empty{display:none}
+#compareModal{width:min(94vw,880px);max-height:86vh;padding:18px;border:1px solid var(--line);border-radius:var(--radius-l);background:var(--card);color:var(--ink);box-shadow:var(--shadow)}
+#compareModal::backdrop{background:rgba(15,23,20,.45)}
+.compare-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);margin-bottom:var(--space-3)}
+.compare-head strong{overflow-wrap:anywhere}
+.compare-head button,.compare-actions button:not(.primary){background:var(--card);border-color:var(--line)}
+.compare-meta{display:grid;grid-template-columns:1fr 1fr;gap:var(--space-2);padding:var(--space-2) var(--space-3);border-radius:var(--radius);background:var(--soft);font-size:var(--text-sm);margin-bottom:var(--space-3)}
+.compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:var(--space-3);margin-bottom:var(--space-3)}
+.compare-grid[hidden]{display:none}
+.compare-grid pre{margin:6px 0 0;max-height:46vh;overflow:auto;padding:10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--paper);font:12px/1.45 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.compare-actions{display:flex;justify-content:flex-end;gap:var(--space-2);flex-wrap:wrap}
+.compare-actions .primary{width:auto;min-height:0;padding:8px 16px}
+@media(max-width:680px){.compare-meta,.compare-grid{grid-template-columns:1fr}}

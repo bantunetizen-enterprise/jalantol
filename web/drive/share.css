@@ -23,6 +23,6 @@ code{font-family:var(--mono);font-size:.92em}
 .sync-chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 var(--space-2)}
 .sync-chips[hidden]{display:none}
 .sync-chips span{padding:3px 10px;border-radius:99px;background:var(--soft);color:var(--ink);font-size:var(--text-sm);font-weight:600}
-.sync-chips span.warn{background:#fdecec;color:var(--danger)}
+.sync-chips span.warn{background:color-mix(in srgb,var(--danger) 16%,transparent);color:var(--danger)}
 .bulk-conflicts{display:flex;gap:var(--space-2);margin-bottom:var(--space-2);flex-wrap:wrap}
 @media(max-width:800px){nav a{padding:5px 10px}}

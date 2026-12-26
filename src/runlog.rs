@@ -18,6 +18,20 @@ static STAMPED: AtomicBool = AtomicBool::new(false);
 static LOGGING: AtomicBool = AtomicBool::new(false);
 /// The file `--log` sends output to, for trimming while a long run goes on.
 static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static CLEANUP_LOCK: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Registers a legacy `.jalantol-sync.lock` to remove if `--max-time` exits the process.
+pub fn register_cleanup(path: std::path::PathBuf) {
+    if let Ok(mut g) = CLEANUP_LOCK.lock() {
+        *g = Some(path);
+    }
+}
+
+pub fn clear_cleanup() {
+    if let Ok(mut g) = CLEANUP_LOCK.lock() {
+        *g = None;
+    }
+}
 
 /// The line that ends every run written to a log, read back by
 /// `--schedule-status` (Task Scheduler only sees the hidden console's result).
@@ -260,6 +274,11 @@ pub fn limit(limit: Duration) {
         eprintln!("[{}] S{}", now(), &why[1..]);
         if logging() {
             eprintln!("{}", finished(exit::TIMED_OUT, Some(&why)));
+        }
+        if let Ok(mut g) = CLEANUP_LOCK.lock()
+            && let Some(path) = g.take()
+        {
+            let _ = fs::remove_file(path);
         }
         std::process::exit(i32::from(exit::TIMED_OUT));
     });
