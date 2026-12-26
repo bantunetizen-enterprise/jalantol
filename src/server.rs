@@ -204,8 +204,13 @@ pub async fn serve(
     } else {
         ""
     };
+    let client_hint = if opts.drop_only {
+        format!("jalantol send <file> {cli_host}")
+    } else {
+        format!("jalantol ls {cli_host}  |  jalantol sync {cli_host} <folder>")
+    };
     println!(
-        "Jalantol  |  {mode}\nFolder: {}\nOpen: http://{}/\nAccess key: {key}\nClient: jalantol ls {cli_host}  |  jalantol sync {cli_host} <folder>{local_hint}\nPress Ctrl+C to stop.",
+        "Jalantol  |  {mode}\nFolder: {}\nOpen: http://{}/\nAccess key: {key}\nClient: {client_hint}{local_hint}\nPress Ctrl+C to stop.",
         shown(&state.root),
         state.host,
     );
@@ -634,19 +639,20 @@ fn matches(headers: &HeaderMap, etag: Option<&str>) -> bool {
 
 /// Feed `count` bytes from `start` to `send`. The final buffer is only released
 /// after re-checking that the file did not change while it was read, so a torn
-/// read ends in an error instead of a complete-looking body.
+/// read ends in an error instead of a complete-looking body. Returns `(completed, sent_bytes)`.
 fn pump(
     mut file: std::fs::File,
     start: u64,
     count: u64,
     stamp: Stamp,
     mut send: impl FnMut(io::Result<Bytes>) -> bool,
-) {
+) -> (bool, u64) {
     if let Err(e) = file.seek(SeekFrom::Start(start)) {
         send(Err(e));
-        return;
+        return (false, 0);
     }
     let mut left = count;
+    let mut sent = 0u64;
     let mut held: Option<Bytes> = None;
     while left > 0 {
         let mut buf = vec![0; left.min(256 * 1024) as usize];
@@ -656,30 +662,37 @@ fn pump(
                     io::ErrorKind::UnexpectedEof,
                     "file shrank during download",
                 )));
-                return;
+                return (false, sent);
             }
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 send(Err(e));
-                return;
+                return (false, sent);
             }
         };
         buf.truncate(n);
         left -= n as u64;
-        if let Some(previous) = held.replace(Bytes::from(buf))
-            && !send(Ok(previous))
-        {
-            return;
+        if let Some(previous) = held.replace(Bytes::from(buf)) {
+            let chunk_len = previous.len() as u64;
+            if !send(Ok(previous)) {
+                return (false, sent);
+            }
+            sent += chunk_len;
         }
     }
     if !file.metadata().is_ok_and(|m| Stamp::of(&m) == stamp) {
         send(Err(io::Error::other("file changed during download")));
-        return;
+        return (false, sent);
     }
     if let Some(last) = held {
-        send(Ok(last));
+        let chunk_len = last.len() as u64;
+        if !send(Ok(last)) {
+            return (false, sent);
+        }
+        sent += chunk_len;
     }
+    (true, sent)
 }
 
 async fn stream(
@@ -746,14 +759,19 @@ async fn stream(
         return Ok(response.body(Body::empty()).unwrap());
     }
     let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let reached_eof = start.saturating_add(count) == len;
     spawn_blocking(move || {
-        pump(file, start, count, stamp, |item| {
+        let (completed, delivered) = pump(file, start, count, stamp, |item| {
             tx.blocking_send(item).is_ok()
         });
-        stats_share.downloads.fetch_add(1, Ordering::Relaxed);
-        stats_share.bytes_sent.fetch_add(count, Ordering::Relaxed);
-        if let Some(once) = &stats_share.once {
-            once.notify_one();
+        stats_share
+            .bytes_sent
+            .fetch_add(delivered, Ordering::Relaxed);
+        if completed && reached_eof {
+            stats_share.downloads.fetch_add(1, Ordering::Relaxed);
+            if let Some(once) = &stats_share.once {
+                once.notify_one();
+            }
         }
     });
     Ok(response

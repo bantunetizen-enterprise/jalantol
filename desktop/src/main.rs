@@ -14,10 +14,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{
     Manager,
     menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::TrayIconBuilder,
 };
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -1896,22 +1898,78 @@ async fn share_stats(state: tauri::State<'_, Shared>) -> Result<Value> {
     .await
     .map_err(error)
 }
-/// Reveals an existing local folder (or a file's parent folder) in the OS file manager.
+/// Validates a dropped path is an existing local directory.
 #[tauri::command]
-fn reveal_path(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<()> {
+fn check_folder(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<String> {
+    if state.lock().unwrap().locked {
+        return Err("Unlock Jalantol first.".into());
+    }
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("Drop a folder, not a file.".into());
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+/// Reveals an existing local folder (or highlights a conflicted file inside it) in the OS file manager.
+#[tauri::command]
+fn reveal_path(state: tauri::State<'_, Shared>, path: PathBuf, rel: Option<String>) -> Result<()> {
     if state.lock().unwrap().locked {
         return Err("Unlock Jalantol first.".into());
     }
     if !path.is_absolute() || !path.exists() {
         return Err("Choose an existing folder or file.".into());
     }
-    let dir = if path.is_dir() {
-        path
+    let target = if let Some(rel) = rel.filter(|r| !r.is_empty()) {
+        let base = path.canonicalize().map_err(error)?;
+        let candidate = base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        match candidate.canonicalize() {
+            Ok(real) if real.starts_with(&base) => real,
+            _ => base,
+        }
     } else {
-        path.parent().ok_or("No parent folder")?.to_path_buf()
+        path
     };
-    reveal(&dir);
+    if target.is_file() {
+        reveal_file(&target);
+    } else {
+        reveal(&target);
+    }
     Ok(())
+}
+/// Highlights a file in the OS file manager when supported, or opens its parent folder.
+fn reveal_file(file: &Path) {
+    #[cfg(windows)]
+    {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(file.as_os_str());
+        if let Ok(child) = Command::new("explorer")
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            reap(child);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(child) = Command::new("open")
+            .arg("-R")
+            .arg(file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            reap(child);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = file.parent() {
+            reveal(parent);
+        }
+    }
 }
 /// Opens a folder in the file manager, best effort.
 fn reveal(folder: &Path) {
@@ -2414,8 +2472,34 @@ fn run_tracked_sync(shared: &Shared, mut cmd: Command) -> Result<Output> {
         }
     }
 }
+fn keep_args(
+    mode: &str,
+    keep: Option<&str>,
+    path: Option<String>,
+    paths: Option<Vec<String>>,
+) -> Result<Vec<String>> {
+    let list: Vec<String> = match paths {
+        Some(v) if !v.is_empty() => v,
+        _ => path.into_iter().collect(),
+    };
+    match (keep, list.is_empty()) {
+        (None, true) => Ok(Vec::new()),
+        (Some(side @ ("local" | "remote")), false)
+            if mode == "two-way" && list.iter().all(|p| !p.is_empty() && !p.starts_with('-')) =>
+        {
+            let flag = format!("--keep-{side}");
+            let mut out = Vec::with_capacity(list.len() * 2);
+            for p in list {
+                out.push(flag.clone());
+                out.push(p);
+            }
+            Ok(out)
+        }
+        _ => Err("Choose a version to keep.".into()),
+    }
+}
 /// Runs one sync, or its plan with `dry`. `keep` ("local" or "remote") with
-/// `path` settles that conflict with one side's version.
+/// `path` (or `paths` for bulk resolution) settles conflicts with one side's version.
 #[tauri::command]
 async fn run_sync(
     state: tauri::State<'_, Shared>,
@@ -2423,6 +2507,7 @@ async fn run_sync(
     dry: bool,
     keep: Option<String>,
     path: Option<String>,
+    paths: Option<Vec<String>>,
 ) -> Result<Value> {
     let shared = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -2432,15 +2517,7 @@ async fn run_sync(
         if dry {
             cmd.arg("--dry-run");
         }
-        match (keep.as_deref(), path) {
-            (None, None) => {}
-            (Some(side @ ("local" | "remote")), Some(path))
-                if options.mode == "two-way" && !path.is_empty() && !path.starts_with('-') =>
-            {
-                cmd.arg(format!("--keep-{side}")).arg(path);
-            }
-            _ => return Err("Choose a version to keep.".into()),
-        }
+        cmd.args(keep_args(&options.mode, keep.as_deref(), path, paths)?);
         if let Ok(path) = sync_settings() {
             let _ = save(&path, &serde_json::to_vec(&options).unwrap_or_default());
         }
@@ -3020,6 +3097,7 @@ fn main() {
             share_activity,
             share_status,
             share_stats,
+            check_folder,
             reveal_path,
             cli_services,
             stop_cli_service,
@@ -3053,12 +3131,17 @@ fn main() {
                 MenuItem::with_id(app, "share", "Not sharing a folder", false, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit and stop agent", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &progress, &sharing, &quit])?;
-            let tray = TrayIconBuilder::new()
+            let builder = TrayIconBuilder::new()
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/icon.png"
                 ))?)
                 .menu(&menu)
-                .tooltip("Jalantol Drive")
+                .tooltip("Jalantol Drive");
+            // On Windows/Linux, left-click opens the window and right-click opens the menu;
+            // on macOS keep the native left-click menu-bar behavior.
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder
+                .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -3068,7 +3151,8 @@ fn main() {
                     {
                         show(tray.app_handle());
                     }
-                })
+                });
+            let tray = builder
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show(app),
                     "share" => {
@@ -3715,5 +3799,30 @@ mod tests {
         assert_eq!(redact(path), path);
         let unix = "/home/user/projects/2026-release-notes-v2/report.pdf";
         assert_eq!(redact(unix), unix);
+    }
+
+    #[test]
+    fn keep_args_supports_single_and_bulk_conflicts() {
+        assert_eq!(
+            keep_args("two-way", None, None, None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            keep_args("two-way", Some("local"), Some("notes.md".into()), None).unwrap(),
+            vec!["--keep-local", "notes.md"]
+        );
+        assert_eq!(
+            keep_args(
+                "two-way",
+                Some("remote"),
+                None,
+                Some(vec!["a.txt".into(), "dir/b.txt".into()]),
+            )
+            .unwrap(),
+            vec!["--keep-remote", "a.txt", "--keep-remote", "dir/b.txt"]
+        );
+        assert!(keep_args("two-way", Some("local"), Some("".into()), None).is_err());
+        assert!(keep_args("two-way", Some("local"), Some("-evil".into()), None).is_err());
+        assert!(keep_args("pull", Some("local"), Some("a.txt".into()), None).is_err());
     }
 }

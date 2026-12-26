@@ -262,6 +262,7 @@ const { createInterface } = require("node:readline");
           return {running,starting:false,notice:"",startup,saved:locked?null:saved,locked,windows:true,available:true};
         }
         case "share_stats": return sharing && !locked ? {downloads:2,uploads:1,bytes_sent:4096,bytes_received:1024} : null;
+        case "check_folder": return args.path;
         case "reveal_path": return;
         case "cli_services": return locked ? [] : cliServices;
         case "stop_cli_service": assert(!locked); stoppedCli=args.name; cliServices=[]; return "Removed.";

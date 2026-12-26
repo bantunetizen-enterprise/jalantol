@@ -39,7 +39,7 @@ function ready() {
   if (el("checkTrash")) el("checkTrash").disabled = busy || !el("folder").value;
   el("saveKey").disabled = busy || !el("host").value.trim() || !el("key").value;
 }
-function renderChips(outText, conflictsCount) {
+function renderChips(outText, conflictsCount, dry = false) {
   const box = el("syncChips");
   if (!box) return;
   const lines = (outText || "").split(/\r?\n/);
@@ -50,9 +50,9 @@ function renderChips(outText, conflictsCount) {
     else if (/^\s*(DELETE|TRASH)\s+/.test(l)) dels++;
   }
   const chips = [];
-  if (gets) chips.push({ text: `+${gets} to receive` });
-  if (sends) chips.push({ text: `↑${sends} to send` });
-  if (dels) chips.push({ text: `−${dels} to trash`, warn: true });
+  if (gets) chips.push({ text: dry ? `+${gets} to receive` : `+${gets} received` });
+  if (sends) chips.push({ text: dry ? `↑${sends} to send` : `↑${sends} sent` });
+  if (dels) chips.push({ text: dry ? `−${dels} to trash` : `−${dels} trashed`, warn: true });
   if (conflictsCount) chips.push({ text: `${conflictsCount} ${conflictsCount === 1 ? "conflict" : "conflicts"}`, warn: true });
   box.replaceChildren(...chips.map(c => {
     const s = document.createElement("span");
@@ -62,7 +62,7 @@ function renderChips(outText, conflictsCount) {
   }));
   box.hidden = !chips.length;
 }
-function show(title, result, banner = "") {
+function show(title, result, banner = "", dry = false) {
   hasResult = true;
   el("result").hidden = false;
   el("resultTitle").textContent = title;
@@ -72,7 +72,7 @@ function show(title, result, banner = "") {
   }
   const combined = [result.out, result.err].filter(t => t && t.trim()).join("\n").trim() || "Nothing to report.";
   el("output").textContent = combined;
-  renderChips(result.out, (result.conflicts || []).length);
+  renderChips(result.out, (result.conflicts || []).length, dry);
   const bulk = el("bulkConflicts");
   const conflictList = result.conflicts || [];
   if (bulk) {
@@ -84,7 +84,7 @@ function show(title, result, banner = "") {
         btn.textContent = label;
         btn.onclick = () => task(`Keeping ${side === "local" ? "this computer's" : "the share's"} versions for all conflicts…`, async () => {
           watch();
-          try { report(await invoke("run_sync", { options: options(), dry: false, keep: side, path: "" }), false); }
+          try { report(await invoke("run_sync", { options: options(), dry: false, keep: side, paths: conflictList }), false); }
           finally { unwatch(); }
         });
         bulk.append(btn);
@@ -101,7 +101,7 @@ function show(title, result, banner = "") {
     if (el("folder").value) {
       const openBtn = document.createElement("button");
       openBtn.textContent = "Show in folder";
-      openBtn.onclick = () => invoke("reveal_path", { path: el("folder").value }).catch(() => {});
+      openBtn.onclick = () => invoke("reveal_path", { path: el("folder").value, rel: path }).catch(() => {});
       item.append(openBtn);
     }
     for (const [side, label] of [["local", "Keep mine"], ["remote", "Keep theirs"]]) {
@@ -129,7 +129,7 @@ function report(result, dry) {
   const banner = stoppedByLimit
     ? "Stopped before writing anything: too many files would be overwritten or deleted at once (possible ransomware or folder damage). Click Preview and open a few files first; if the change is expected, raise Safety limit or set it to Off for one run."
     : "";
-  show(title, result, banner);
+  show(title, result, banner, dry);
   el("status").textContent = dry ? "Preview" : result.ok ? "In sync" : stoppedByLimit ? "Stopped by safety limit" : conflicts ? "Needs a choice" : "Sync failed";
 }
 // While a sync runs, its latest output line, and Stop; after, its result.
@@ -154,7 +154,7 @@ function unwatch() {
 let keySeq = 0, scheduleSeq = 0;
 async function keyState() {
   const seq = ++keySeq;
-  const host = el("host").value.trim();
+  const host = normalizeHost(el("host").value);
   if (!host) { el("keyState").textContent = ""; return; }
   const text = await invoke("sync_key_status", { host }).catch(e => String(e));
   if (seq !== keySeq) return;
@@ -227,7 +227,9 @@ el("choose").onclick = () => task("", async () => {
 });
 el("saveKey").onclick = () => task("Checking the key with the share…", async () => {
   keySeq++;
-  const said = await invoke("save_sync_key", { host: el("host").value.trim(), key: el("key").value });
+  const host = normalizeHost(el("host").value);
+  if (host !== el("host").value) el("host").value = host;
+  const said = await invoke("save_sync_key", { host, key: el("key").value });
   el("key").value = "";
   el("keyState").textContent = said;
 });
@@ -394,10 +396,18 @@ if (el("host")) {
     if (el("tailscaleHosts") && !el("tailscaleHosts").children.length && !el("setup").hidden) loadTailscaleDevices();
   });
 }
-window.__TAURI__?.webview?.getCurrentWebview?.()?.onDragDropEvent?.(({ payload }) => {
-  if (payload?.type === "drop" && payload.paths?.length && !el("setup").hidden && el("locked").hidden) {
-    el("folder").value = payload.paths[0];
+window.__TAURI__?.webview?.getCurrentWebview?.()?.onDragDropEvent?.(async ({ payload }) => {
+  if (payload?.type !== "drop" || !payload.paths?.length || el("setup").hidden || !el("locked").hidden || busy) return;
+  try {
+    const folder = await invoke("check_folder", { path: payload.paths[0] });
+    el("folder").value = folder;
+    if (el("trashList")) el("trashList").replaceChildren();
+    if (el("trashActions")) el("trashActions").replaceChildren();
     ready();
+    await scheduleState();
+    el("message").textContent = "Folder selected from drag and drop.";
+  } catch (err) {
+    el("message").textContent = String(err);
   }
 });
 task("", refresh);

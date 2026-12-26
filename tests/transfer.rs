@@ -1579,7 +1579,34 @@ fn serve_once_stops_after_first_download() {
             break;
         }
     }
-    let body = client()
+    // A partial byte-range request (e.g. first chunk of a resumed download)
+    // must NOT prematurely stop a --once share.
+    let c = client();
+    let part = c
+        .get(format!("{url}/file?path=one.txt"))
+        .bearer_auth(KEY)
+        .header("Range", "bytes=0-3")
+        .send()
+        .unwrap();
+    assert_eq!(part.status(), 206);
+    assert_eq!(part.text().unwrap(), "once");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "serve --once stopped on a partial range"
+    );
+    let st: serde_json::Value = c
+        .get(format!("{url}/stats"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st["downloads"], 0);
+    assert_eq!(st["bytes_sent"], 4);
+
+    // Completing the full download triggers --once cleanly.
+    let body = c
         .get(format!("{url}/file?path=one.txt"))
         .bearer_auth(KEY)
         .send()

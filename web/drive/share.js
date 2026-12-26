@@ -177,12 +177,17 @@ if (el("copySync")) {
   };
 }
 if (window.__TAURI__?.webview?.getCurrentWebview) {
-  window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(e => {
+  window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async e => {
     if (e.payload?.type !== "drop" || !e.payload.paths?.length) return;
     if (el("setup").hidden || !el("locked").hidden || busy) return;
-    el("folder").value = e.payload.paths[0];
-    ready();
-    el("message").textContent = "Folder selected from drag and drop.";
+    try {
+      const folder = await invoke("check_folder", { path: e.payload.paths[0] });
+      el("folder").value = folder;
+      ready();
+      el("message").textContent = "Folder selected from drag and drop.";
+    } catch (err) {
+      el("message").textContent = String(err);
+    }
   });
 }
 if (el("toggleQr")) {

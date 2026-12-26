@@ -192,13 +192,19 @@ pub(super) fn page(s: &Share, q: &Params) -> Result<Page, Failure> {
 }
 
 /// Sends what is written to it as body chunks.
-struct Channel(tokio::sync::mpsc::Sender<io::Result<Bytes>>);
+struct Channel {
+    tx: tokio::sync::mpsc::Sender<io::Result<Bytes>>,
+    share: Shared,
+}
 
 impl Write for Channel {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0
+        self.tx
             .blocking_send(Ok(Bytes::copy_from_slice(buf)))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        self.share
+            .bytes_sent
+            .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(buf.len())
     }
 
@@ -260,7 +266,13 @@ pub(super) async fn archive(
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     spawn_blocking(move || {
         let _permit = permit;
-        let out = io::BufWriter::with_capacity(256 * 1024, Channel(tx.clone()));
+        let out = io::BufWriter::with_capacity(
+            256 * 1024,
+            Channel {
+                tx: tx.clone(),
+                share: s.clone(),
+            },
+        );
         match write_zip(&s, items, strip, out) {
             Ok(()) => {
                 s.downloads

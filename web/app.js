@@ -54,6 +54,17 @@ function hideKey() {
 function forget() {
   key = '';
   sessionStorage.removeItem('jtKey');
+  clearTimeout(idleTimer);
+  idleTimer = null;
+  cancelled = true;
+  stopHashing?.();
+  active?.abort();
+  closePreview();
+  picked.clear();
+  listing = null;
+  if (el('rows')) el('rows').replaceChildren();
+  if (el('failures')) el('failures').replaceChildren();
+  if (el('transfers')) el('transfers').hidden = true;
   hideKey();
   el('gate').hidden = false;
   el('browser').hidden = el('leave').hidden = true;
@@ -124,16 +135,19 @@ async function openPreview(file, kind) {
   const dlg = el('previewModal');
   if (!dlg) return download(file.path);
   closePreview();
-  el('previewTitle').textContent = file.path.split('/').pop();
+  const fileName = file.path.split('/').pop();
+  el('previewTitle').textContent = fileName;
   el('previewDownload').onclick = () => download(file.path);
   el('previewBody').textContent = 'Loading preview…';
   dlg.showModal();
   try {
     const res = await api('/file?' + new URLSearchParams({path: file.path}));
     if (kind === 'text') {
+      const text = await res.text();
       const pre = document.createElement('pre');
-      pre.textContent = await res.text();
+      pre.textContent = text;
       el('previewBody').replaceChildren(pre);
+      previewUrl = URL.createObjectURL(new Blob([text], {type: 'text/plain;charset=utf-8'}));
     } else {
       const raw = await res.blob();
       const mime = kind === 'pdf' ? 'application/pdf'
@@ -154,6 +168,15 @@ async function openPreview(file, kind) {
         el('previewBody').replaceChildren(img);
       }
     }
+    // Save directly from the already-fetched Blob instead of re-downloading
+    // from the host (also works when the share used --once).
+    el('previewDownload').onclick = () => {
+      if (!previewUrl) return download(file.path);
+      const a = document.createElement('a');
+      a.href = previewUrl;
+      a.download = fileName;
+      a.click();
+    };
   } catch (e) {
     el('previewBody').textContent = 'Preview unavailable: ' + e.message;
   }
@@ -317,6 +340,7 @@ async function load(path) {
       return load(path);
     }
     sessionStorage.setItem('jtKey', key);
+    bumpIdle();
     render(data);
     el('gate').hidden = true;
     el('key').value = '';
@@ -418,7 +442,11 @@ function numberedName(rel) {
   const dir = i >= 0 ? rel.slice(0, i + 1) : '';
   const name = i >= 0 ? rel.slice(i + 1) : rel;
   const dot = name.lastIndexOf('.');
-  return dot > 0 ? dir + name.slice(0, dot) + ' (2)' + name.slice(dot) : dir + name + ' (2)';
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  const m = stem.match(/^(.*) \((\d+)\)$/);
+  const nextStem = m ? `${m[1]} (${Number(m[2]) + 1})` : `${stem} (2)`;
+  return dir + nextStem + ext;
 }
 
 async function upload(files, dir) {
@@ -438,7 +466,7 @@ async function upload(files, dir) {
     if (cancelled) { failed.push(file); continue; }
     const relName = (file._rel || file.webkitRelativePath || file.name).replace(/\\/g, '/').replace(/^\/+/, '');
     const path = dir ? dir + '/' + relName : relName;
-    const label = (sent + failed.length + 1) + ' of ' + files.length + ' · ' + path;
+    const label = (sent + failed.length + conflicts.length + 1) + ' of ' + files.length + ' · ' + path;
     waiting -= file.size;
     el('progressLabel').textContent = label + ' · checking';
     el('progress').value = 0;
@@ -537,9 +565,13 @@ document.ondragleave = event => { if (!event.relatedTarget) el('drop').classList
 document.ondrop = async event => {
   event.preventDefault();
   el('drop').classList.remove('active');
-  const items = event.dataTransfer.items ? Array.from(event.dataTransfer.items) : [];
-  const files = items.length ? await collectDropped(items) : Array.from(event.dataTransfer.files);
-  upload(files, current);
+  try {
+    const items = event.dataTransfer.items ? Array.from(event.dataTransfer.items) : [];
+    const files = items.length ? await collectDropped(items) : Array.from(event.dataTransfer.files);
+    upload(files, current);
+  } catch (e) {
+    flashStatus('Could not read dropped files: ' + (e?.message || e), 5000);
+  }
 };
 // Keyboard shortcuts: / focuses search, Backspace goes up a folder, Esc clears selection.
 addEventListener('keydown', event => {
