@@ -259,16 +259,54 @@ function closePreview() {
   const dlg = el('previewModal');
   if (dlg?.open) dlg.close();
 }
+let miniCurrentPath = null, miniSeq = 0;
+function clearMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    navigator.mediaSession.metadata = null;
+    for (const a of ['play', 'pause', 'previoustrack', 'nexttrack']) {
+      navigator.mediaSession.setActionHandler(a, null);
+    }
+  } catch {}
+}
 function closeMiniPlayer() {
+  miniSeq++;
+  miniCurrentPath = null;
   const bar = el('miniPlayer'), audio = el('miniAudio');
   if (audio) {
     audio.onloadedmetadata = null;
     try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch {}
   }
   if (bar) bar.hidden = true;
-  if ('mediaSession' in navigator) {
-    try { navigator.mediaSession.metadata = null; } catch {}
-  }
+  clearMediaSession();
+}
+function startMiniTrack(filePath, fileName, streamUrl, pos = 0, rate = 1, playing = true) {
+  const mini = el('miniAudio');
+  if (!mini || !el('miniPlayer')) return;
+  miniSeq++;
+  miniCurrentPath = filePath;
+  el('miniTitle').textContent = fileName;
+  el('miniPlayer').hidden = false;
+  mini.onloadedmetadata = () => {
+    mini.onloadedmetadata = null;
+    try { mini.currentTime = pos; } catch {}
+    if (playing) mini.play().catch(() => {});
+  };
+  mini.src = streamUrl;
+  mini.playbackRate = rate;
+  if (el('miniSpeed')) el('miniSpeed').textContent = rate + '×';
+  attachMediaSession(fileName, mini, stepMini);
+}
+async function stepMini(delta) {
+  const tracks = previewableList().filter(x => x.kind === 'audio');
+  const idx = tracks.findIndex(x => x.file.path === miniCurrentPath);
+  if (idx < 0 || tracks.length < 2) return;
+  const next = tracks[(idx + delta + tracks.length) % tracks.length];
+  const seq = ++miniSeq;
+  const rate = el('miniAudio')?.playbackRate || 1;
+  const url = await issueMediaUrl(next.file.path).catch(() => null);
+  if (!url || seq !== miniSeq || el('miniPlayer')?.hidden) return;
+  startMiniTrack(next.file.path, next.file.path.split('/').pop(), url, 0, rate, true);
 }
 if (el('miniAudio')) {
   el('miniAudio').addEventListener('play', () => {
@@ -285,17 +323,17 @@ if (el('miniSpeed')) el('miniSpeed').onclick = () => {
   a.playbackRate = next;
   el('miniSpeed').textContent = next + '×';
 };
-function attachMediaSession(title, mediaEl) {
+function attachMediaSession(title, mediaEl, stepper = stepPreview) {
   if (!('mediaSession' in navigator)) return;
   try {
     navigator.mediaSession.metadata = new MediaMetadata({ title, artist: listing?.folder || 'Jalantol Share' });
     navigator.mediaSession.setActionHandler('play', () => mediaEl.play().catch(() => {}));
     navigator.mediaSession.setActionHandler('pause', () => mediaEl.pause());
-    navigator.mediaSession.setActionHandler('previoustrack', () => stepPreview(-1));
-    navigator.mediaSession.setActionHandler('nexttrack', () => stepPreview(1));
+    navigator.mediaSession.setActionHandler('previoustrack', () => stepper(-1));
+    navigator.mediaSession.setActionHandler('nexttrack', () => stepper(1));
   } catch {}
 }
-function buildMediaControls(mediaEl, fileName, streamUrl, allowMini) {
+function buildMediaControls(mediaEl, fileName, streamUrl, allowMini, filePath = '') {
   const bar = document.createElement('div');
   bar.className = 'audio-toolbar';
   const mk = (text, fn) => {
@@ -315,22 +353,11 @@ function buildMediaControls(mediaEl, fileName, streamUrl, allowMini) {
   bar.append(back, fwd, spd);
   if (allowMini && streamUrl && el('miniPlayer') && el('miniAudio')) {
     bar.append(mk('Play in bar', () => {
-      const mini = el('miniAudio');
       const pos = mediaEl.currentTime || 0;
       const rate = mediaEl.playbackRate || 1;
       const playing = !mediaEl.paused;
       closePreview();
-      el('miniTitle').textContent = fileName;
-      el('miniPlayer').hidden = false;
-      mini.onloadedmetadata = () => {
-        mini.onloadedmetadata = null;
-        try { mini.currentTime = pos; } catch {}
-        if (playing) mini.play().catch(() => {});
-      };
-      mini.src = streamUrl;
-      mini.playbackRate = rate;
-      if (el('miniSpeed')) el('miniSpeed').textContent = rate + '×';
-      attachMediaSession(fileName, mini);
+      startMiniTrack(filePath, fileName, streamUrl, pos, rate, playing);
     }));
   }
   return bar;
@@ -432,8 +459,10 @@ async function openPreview(file, kind) {
   if (!dlg.open) dlg.showModal();
   const controller = previewAbort = new AbortController();
   try {
-    // Prefer scoped Range streaming for audio/video/pdf/images (instant start, 0 MB JS RAM).
-    if (kind !== 'text') {
+    // Prefer scoped Range streaming for audio/video/pdf/raster images (instant start, 0 MB JS RAM).
+    // SVGs stay on the safe Blob <img> fallback since the server serves them as application/octet-stream.
+    const isSvg = /\.svg$/i.test(file.path);
+    if (kind !== 'text' && !isSvg) {
       const streamUrl = await issueMediaUrl(file.path, controller.signal).catch(() => null);
       if (seq !== previewSeq || !dlg.open) return;
       if (streamUrl) {
@@ -448,7 +477,7 @@ async function openPreview(file, kind) {
           audio.controls = true;
           audio.preload = 'metadata';
           audio.addEventListener('play', () => { try { el('miniAudio')?.pause(); } catch {} });
-          el('previewBody').replaceChildren(audio, buildMediaControls(audio, fileName, streamUrl, true));
+          el('previewBody').replaceChildren(audio, buildMediaControls(audio, fileName, streamUrl, true, file.path));
           attachAudioVisualizer(audio, el('previewBody'));
           attachMediaSession(fileName, audio);
         } else if (kind === 'video') {
@@ -457,7 +486,7 @@ async function openPreview(file, kind) {
           video.controls = true;
           video.preload = 'metadata';
           video.addEventListener('play', () => { try { el('miniAudio')?.pause(); } catch {} });
-          el('previewBody').replaceChildren(video, buildMediaControls(video, fileName, streamUrl, false));
+          el('previewBody').replaceChildren(video, buildMediaControls(video, fileName, streamUrl, false, file.path));
           attachMediaSession(fileName, video);
         } else {
           const img = document.createElement('img');
@@ -466,10 +495,10 @@ async function openPreview(file, kind) {
           img.title = 'Click to toggle 1:1 zoom';
           img.onclick = () => img.classList.toggle('zoomed');
           el('previewBody').replaceChildren(img);
-          // Prefetch the next image's ticket so stepping right is instantaneous.
+          // Prefetch the next raster image's ticket so stepping right is instantaneous.
           if (multi && pos >= 0) {
             const next = list[(pos + 1) % list.length];
-            if (next.kind === 'image') issueMediaUrl(next.file.path).catch(() => {});
+            if (next.kind === 'image' && !/\.svg$/i.test(next.file.path)) issueMediaUrl(next.file.path).catch(() => {});
           }
         }
         el('previewDownload').onclick = () => download(file.path);
@@ -621,10 +650,13 @@ function pumpThumbs() {
       .finally(() => { thumbActive--; pumpThumbs(); });
   }
 }
-function clearThumbs() {
+function resetThumbQueue() {
   thumbObserver?.disconnect();
   thumbObserver = null;
   thumbQueue.length = 0;
+}
+function clearThumbs() {
+  resetThumbQueue();
   ticketCache.clear();
   ticketPending.clear();
 }
@@ -647,6 +679,7 @@ function observeThumb(img, path) {
   else { thumbQueue.push({ img, path }); pumpThumbs(); }
 }
 function draw() {
+  resetThumbQueue();
   renderCategories();
   const term = el('filter').value.trim();
   const n = listing.total;
@@ -693,7 +726,7 @@ function draw() {
       thumb.type = 'button';
       thumb.className = 'tile-thumb';
       const kind = previewKind(file);
-      if (!file.dir && kind === 'image') {
+      if (!file.dir && kind === 'image' && !/\.svg$/i.test(file.path)) {
         const img = document.createElement('img');
         img.alt = name;
         img.loading = 'lazy';
