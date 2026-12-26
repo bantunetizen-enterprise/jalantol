@@ -7,6 +7,23 @@ Release notes for each tagged version. Older releases are described on the
 
 ### CLI & background services
 
+- Added `jalantol doctor` for one-command health checks (Tailscale status,
+  port 7433 availability, stored keys, installed services, and scheduled syncs).
+- Added `jalantol ping HOST [--json]` (backed by zero-allocation `GET /ping`)
+  to measure median RTT, download throughput (MB/s), and flag slow Tailscale
+  DERP relays under 3 MB/s.
+- Added `jalantol devices --scan` to probe port 7433 on online Tailscale peers
+  and highlight active shares.
+- Added `serve --for DURATION` (auto-stop timer), `--once` (stop after one
+  completed download), `--drop-only` (upload-only inbox that hides existing
+  files and blocks downloads), and `--qr` (compact terminal QR code).
+- Added stdin/stdout streaming with SHA-256 verification via
+  `jalantol send HOST - remote.txt` and `jalantol get HOST remote.txt -`, plus
+  `jalantol ls --human` and directory destination support in `jalantol get`.
+- Added `.jalantolignore` support (UTF-8 BOM safe, glob and folder prefix
+  patterns) plus `sync --exclude PATTERN` and `--exclude-junk` (`Thumbs.db`,
+  `desktop.ini`, `node_modules/`, `target/`, `__pycache__/`, `*.tmp`, `*.part`,
+  `*.swp`), pruning ignored subtrees locally and during remote Merkle traversal.
 - `--every` now accepts human durations (`1h`, `30m`, `90s`) alongside raw
   seconds, matching `--schedule` and `--max-time`.
 - `jalantol service list [--json]` lists all installed background share
@@ -31,20 +48,59 @@ Release notes for each tagged version. Older releases are described on the
   `jalantol trash restore` gained `--day YYYY-MM-DD` and `--all` for
   conflict-safe bulk recovery.
 
+### Web share UI
+
+- Added inline **Preview** modal for images (with click-to-toggle 1:1 zoom),
+  PDFs, text (with copy button), audio, and video, with `←` / `→` gallery
+  navigation and position counter.
+- Added **Upload folder**, **Send note**, clipboard **paste-to-upload**
+  (`Ctrl+V`/`Cmd+V` for screenshots or text notes), touch-device **Take photo**
+  capture, live `--for`/`--once` countdowns, drop-only session receipts with
+  optional sender subfolder prefix, one-click per-folder **ZIP** downloads,
+  category filter pills (**Images**, **Docs**, **Media**, **Other**), keyboard
+  shortcuts (`/` search, `Backspace` up, `Esc` close), and 409 conflict
+  rename-and-retry.
+
 ### Desktop app
 
-- **Share a folder:** added an offline URL-only **QR** code viewer (cleared
-  on lock, with a local-preview hint when Tailscale is off), synced
-  **Launch Jalantol when I sign in** right on the Share page, and detects
-  conflicting CLI share services on port 7433 with one-click uninstall.
-- **Sync a folder:** exposed configurable **Safety limit (`--max-change`)**
-  with a dedicated warning banner when stopped (exit code 5), selectable
-  background schedule intervals (`15m`, `30m`, `1h`, `6h`, `1d`), a **View
-  log** button, and a collapsible **Trash (`.jalantol-trash`)** viewer with
-  per-file and per-day bulk **Restore**.
+- **Share a folder:** added **Drop-only inbox**, **Auto-stop** timers
+  (`30m`/`2h`/`6h`/`once`), live transfer stats & countdown pill, an offline
+  URL-only **QR** code viewer (cleared on lock, with a local-preview hint when
+  Tailscale is off), one-click **Invite** (key-free message) and **Sync cmd**
+  copy buttons, drag-and-drop folder picking, synced **Launch Jalantol when I
+  sign in**, and conflicting CLI share service detection on port 7433.
+- **Sync a folder:** added Tailscale device autocomplete, **Test link** speed
+  checks, side-by-side **Compare** conflict diff modal (binary-safe, bounded,
+  scrubbed on lock), single and bulk **Keep mine** / **Keep theirs**, **Skip OS
+  & build junk**, configurable **Safety limit (`--max-change`)** with a warning
+  banner on exit code 5, selectable schedule intervals (`15m`, `30m`, `1h`,
+  `6h`, `1d`), **View log**, and a collapsible **Trash (`.jalantol-trash`)**
+  viewer with per-file and per-day bulk **Restore**.
+- **Setup & Dashboard:** added collapsible 4-step Google OAuth guide with
+  allowlisted OS browser opening (`open_external`), in-app 256-bit key
+  **Generate** buttons (masked on blur), per-peer pairing key management, and
+  silent tray launch on `--startup`.
 - **System tray:** surfaces active Drive alert counts (held uploads, Drive
   health/OAuth errors, damaged copies, failing schedules) in the tray menu
-  without needing to open the dashboard first.
+  without needing to open the dashboard first, with native left-click open on
+  Windows/Linux.
+
+### Security, reliability & performance
+
+- Validated untrusted remote delta chunk metadata before allocation, enforced
+  consistent inactivity `lock_now()` checks across all Desktop commands, added
+  `form-action 'none'` to Desktop CSP, scrubbed inherited `JALANTOL_*` secrets
+  from OS helper child processes, and made keystore/schedule/service writes
+  atomic and durable.
+- Eliminated storage and resource leaks across `.jalantol-sync.lock` on
+  `--max-time`, permanent-error `.part` files, empty `.jalantol-trash`, macOS
+  `caffeinate` reaping, Baper unpair metadata/receipts, expired guard state,
+  and Drive `retired` cleanup.
+- Improved transfer and scan throughput with in-place AEAD frame encryption
+  (`encrypt_in_place_detached`), shared OAuth HTTP client, 1 MiB buffered
+  hashing, 8 MiB download buffer reuse, WAL reader pool expansion, indexed
+  SQLite virtual-column queries, zero-clone `HashCache::save()`, and
+  lock-free `fsync` snapshots during parallel syncs.
 
 ### Packaging, licensing & docs
 
