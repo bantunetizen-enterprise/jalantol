@@ -356,8 +356,16 @@ const { createInterface } = require("node:readline");
     await desktop.click("#codeSaved");
     await desktop.waitForSelector("#vault[hidden]", { state: "attached" });
     assert.equal(await desktop.textContent("#code"), "");
+    // The 4-step OAuth guide is collapsible and separate from Advanced options.
+    assert(await desktop.locator("#oauthHelp").isVisible());
     // A backup key is stored through the agent and cleared from the form.
-    await desktop.evaluate(() => (document.querySelector("#setup details").open = true));
+    await desktop.evaluate(() => (document.querySelector("#advancedOptions").open = true));
+    // Generate populates a 64-hex key and masks it again on window blur.
+    await desktop.click("#genBackup");
+    assert.match(await desktop.inputValue("#backupKey"), /^[0-9a-f]{64}$/);
+    assert.equal(await desktop.getAttribute("#backupKey", "type"), "text");
+    await desktop.evaluate(() => dispatchEvent(new Event("blur")));
+    assert.equal(await desktop.getAttribute("#backupKey", "type"), "password");
     await desktop.fill("#backupKey", "ab".repeat(32));
     await desktop.click("#storeBackup");
     await desktop.getByText(/Backup key: stored on this computer/).waitFor();
@@ -395,13 +403,15 @@ const { createInterface } = require("node:readline");
     await desktop.waitForSelector("#cancelKit[hidden]", { state: "attached" });
     await desktop.click("#runKit");
     await desktop.getByText(/Restored and verified 11 files/).waitFor();
-    await desktop.evaluate(() => (document.querySelector("#setup details").open = false));
+    await desktop.evaluate(() => (document.querySelector("#advancedOptions").open = false));
     for(const selector of ["#chooseSource","#chooseRestore","#startup","#start"]) await desktop.click(selector);
     await desktop.waitForSelector("#main");
     assert(startup);
-    // The desktop dashboard links to folder sharing; a browser one does not.
+    // The desktop dashboard links to folder sharing and syncing; a browser one does not.
     assert(await desktop.locator("#shareFolder").isVisible());
+    assert(await desktop.locator("#syncFolder").isVisible());
     assert(!(await page.locator("#shareFolder").isVisible()));
+    assert(!(await page.locator("#syncFolder").isVisible()));
     await desktop.click("#reset");
     await desktop.getByText(/Dashboard locked/).waitFor();
     assert(locked);
@@ -432,6 +442,8 @@ const { createInterface } = require("node:readline");
     assert(await desktop.locator("#resume").isEnabled());
     await desktop.click("#start");
     await desktop.waitForSelector("#running:not([hidden])");
+    await desktop.waitForSelector("#shareStats:not([hidden])");
+    assert.match(await desktop.textContent("#shareStats"), /2 downloads/);
     assert.match(await desktop.textContent("#keyHint"), /keeps its key when it restarts/);
     assert.equal(await desktop.inputValue("#url"), "http://127.0.0.1:7433/");
     assert.equal(await desktop.getAttribute("#key", "type"), "password");

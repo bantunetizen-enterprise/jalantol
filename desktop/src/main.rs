@@ -1935,12 +1935,25 @@ fn reveal_path(state: tauri::State<'_, Shared>, path: PathBuf, rel: Option<Strin
     }
     Ok(())
 }
+/// Strips the Windows `\\?\` verbatim prefix from canonicalized paths so
+/// `explorer.exe` and `explorer /select,` resolve the target instead of Documents.
+fn plain_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
 /// Highlights a file in the OS file manager when supported, or opens its parent folder.
 fn reveal_file(file: &Path) {
     #[cfg(windows)]
     {
+        let clean = plain_path(file);
         let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(file.as_os_str());
+        arg.push(clean.as_os_str());
         if let Ok(child) = Command::new("explorer")
             .arg(arg)
             .stdin(Stdio::null())
@@ -1973,6 +1986,11 @@ fn reveal_file(file: &Path) {
 }
 /// Opens a folder in the file manager, best effort.
 fn reveal(folder: &Path) {
+    let target = if cfg!(windows) {
+        plain_path(folder)
+    } else {
+        folder.to_path_buf()
+    };
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -1981,7 +1999,7 @@ fn reveal(folder: &Path) {
         "xdg-open"
     };
     if let Ok(child) = Command::new(program)
-        .arg(folder)
+        .arg(&target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3824,5 +3842,21 @@ mod tests {
         assert!(keep_args("two-way", Some("local"), Some("".into()), None).is_err());
         assert!(keep_args("two-way", Some("local"), Some("-evil".into()), None).is_err());
         assert!(keep_args("pull", Some("local"), Some("a.txt".into()), None).is_err());
+    }
+
+    #[test]
+    fn plain_path_strips_windows_verbatim_prefix() {
+        assert_eq!(
+            plain_path(Path::new(r"\\?\D:\Projects\notes.md")),
+            PathBuf::from(r"D:\Projects\notes.md")
+        );
+        assert_eq!(
+            plain_path(Path::new(r"\\?\UNC\nas\share\a.txt")),
+            PathBuf::from(r"\\nas\share\a.txt")
+        );
+        assert_eq!(
+            plain_path(Path::new("/home/user/notes.md")),
+            PathBuf::from("/home/user/notes.md")
+        );
     }
 }

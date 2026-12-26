@@ -71,9 +71,16 @@ async function showCode(){
 }
 el("revealCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
 el("showCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
+function hideSecrets(){
+  clearCode();
+  for(const id of ["backupKey","recoveryKey","pairKey"]){
+    const f=el(id);
+    if(f) f.type="password";
+  }
+}
 el("codeSaved").onclick=()=>{clearCode();el("vault").hidden=true;};
-addEventListener("blur", clearCode);
-document.addEventListener("visibilitychange", () => { if (document.hidden) clearCode(); });
+addEventListener("blur", hideSecrets);
+document.addEventListener("visibilitychange", () => { if (document.hidden) hideSecrets(); });
 async function keyStatus(){
   el("keyStatus").textContent=await invoke("keys_status").catch(e=>String(e));
 }

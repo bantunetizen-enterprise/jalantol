@@ -432,17 +432,19 @@ fn unit_endpoint(unit: &str) -> (Option<std::net::Ipv4Addr>, u16) {
 }
 
 #[derive(serde::Serialize)]
-struct ServiceEntry {
-    name: String,
-    folder: String,
-    port: u16,
-    write: bool,
-    listening: bool,
+pub struct ServiceEntry {
+    pub name: String,
+    pub folder: String,
+    pub port: u16,
+    pub write: bool,
+    pub listening: bool,
 }
 
-/// Lists all share services installed on this computer.
-pub fn list(json_out: bool) -> Result<()> {
-    supported()?;
+/// Returns all share services installed on this computer.
+pub fn installed() -> Vec<ServiceEntry> {
+    if supported().is_err() {
+        return Vec::new();
+    }
     let mut entries = Vec::new();
     // Resolve local Tailscale IPv4 at most once across all installed services.
     let mut cached_ts: Option<Option<std::net::Ipv4Addr>> = None;
@@ -512,6 +514,13 @@ pub fn list(json_out: bool) -> Result<()> {
         }
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+/// Lists all share services installed on this computer.
+pub fn list(json_out: bool) -> Result<()> {
+    supported()?;
+    let entries = installed();
     if json_out {
         println!("{}", serde_json::to_string(&entries)?);
         return Ok(());

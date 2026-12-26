@@ -62,7 +62,7 @@ function renderChips(outText, conflictsCount, dry = false) {
   }));
   box.hidden = !chips.length;
 }
-function show(title, result, banner = "", dry = false) {
+function show(title, result, banner = "", dry = false, showChips = false) {
   hasResult = true;
   el("result").hidden = false;
   el("resultTitle").textContent = title;
@@ -72,7 +72,8 @@ function show(title, result, banner = "", dry = false) {
   }
   const combined = [result.out, result.err].filter(t => t && t.trim()).join("\n").trim() || "Nothing to report.";
   el("output").textContent = combined;
-  renderChips(result.out, (result.conflicts || []).length, dry);
+  if (showChips) renderChips(result.out, (result.conflicts || []).length, dry);
+  else if (el("syncChips")) { el("syncChips").replaceChildren(); el("syncChips").hidden = true; }
   const bulk = el("bulkConflicts");
   const conflictList = result.conflicts || [];
   if (bulk) {
@@ -129,7 +130,7 @@ function report(result, dry) {
   const banner = stoppedByLimit
     ? "Stopped before writing anything: too many files would be overwritten or deleted at once (possible ransomware or folder damage). Click Preview and open a few files first; if the change is expected, raise Safety limit or set it to Off for one run."
     : "";
-  show(title, result, banner, dry);
+  show(title, result, banner, dry, true);
   el("status").textContent = dry ? "Preview" : result.ok ? "In sync" : stoppedByLimit ? "Stopped by safety limit" : conflicts ? "Needs a choice" : "Sync failed";
 }
 // While a sync runs, its latest output line, and Stop; after, its result.

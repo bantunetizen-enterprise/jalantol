@@ -1023,6 +1023,27 @@ fn doctor() -> Result<()> {
     }
     let keys = keystore::list();
     println!("  Saved keys: {} host(s)", keys.len());
+    let services = service::installed();
+    if services.is_empty() {
+        println!("  Share services: 0");
+    } else {
+        let summary: Vec<String> = services
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} (:{}, {})",
+                    s.name,
+                    s.port,
+                    if s.listening { "listening" } else { "stopped" }
+                )
+            })
+            .collect();
+        println!(
+            "  Share services: {} ({})",
+            services.len(),
+            summary.join(", ")
+        );
+    }
     let tasks = schedule::list();
     println!("  Scheduled syncs: {}", tasks.len());
     if cfg!(target_os = "linux") {

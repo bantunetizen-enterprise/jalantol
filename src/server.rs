@@ -214,10 +214,18 @@ pub async fn serve(
         shown(&state.root),
         state.host,
     );
-    if opts.qr
-        && let Some(code) = crate::qr::terminal(&format!("http://{}/", state.host))
-    {
-        print!("\n{code}");
+    if opts.qr {
+        let share_url = format!("http://{}/", state.host);
+        if let Some(code) = crate::qr::terminal(&share_url) {
+            print!("\n{code}");
+            if local.ip().is_loopback() {
+                println!(
+                    "Note: 127.0.0.1 is local-only — add --tailscale to scan from your phone."
+                );
+            }
+        } else {
+            println!("QR code skipped: address is too long for a compact terminal QR.");
+        }
     }
     // Remove staging files abandoned by a crash or a killed process, and
     // resumable uploads nobody came back for, at start and then hourly.

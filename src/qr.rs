@@ -229,11 +229,11 @@ pub fn matrix(text: &str) -> Option<Vec<Vec<bool>>> {
 }
 
 /// Renders a QR code using Unicode half-blocks (2 rows per terminal line) with
-/// a 2-module white quiet zone, suitable for dark or light terminals.
+/// the ISO 18004 standard 4-module quiet zone.
 pub fn terminal(text: &str) -> Option<String> {
     let m = matrix(text)?;
     let n = m.len();
-    let q = 2usize;
+    let q = 4usize;
     let total = n + q * 2;
     let dark = |r: usize, c: usize| -> bool {
         if r < q || c < q || r >= q + n || c >= q + n {
@@ -275,6 +275,6 @@ mod tests {
         assert!(m[0][0] && m[0][6] && m[6][0] && m[3][3]);
         assert!(!m[1][1]);
         let rendered = terminal("http://100.64.0.10:7433/").unwrap();
-        assert!(rendered.lines().count() >= 14);
+        assert!(rendered.lines().count() >= 16);
     }
 }
