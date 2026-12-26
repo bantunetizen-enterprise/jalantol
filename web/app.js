@@ -261,11 +261,19 @@ function closePreview() {
 }
 function closeMiniPlayer() {
   const bar = el('miniPlayer'), audio = el('miniAudio');
-  if (audio) { try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch {} }
+  if (audio) {
+    audio.onloadedmetadata = null;
+    try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch {}
+  }
   if (bar) bar.hidden = true;
   if ('mediaSession' in navigator) {
     try { navigator.mediaSession.metadata = null; } catch {}
   }
+}
+if (el('miniAudio')) {
+  el('miniAudio').addEventListener('play', () => {
+    el('previewBody')?.querySelectorAll('audio,video').forEach(m => { try { m.pause(); } catch {} });
+  });
 }
 if (el('miniClose')) el('miniClose').onclick = closeMiniPlayer;
 if (el('miniBack')) el('miniBack').onclick = () => { const a = el('miniAudio'); if (a) a.currentTime = Math.max(0, a.currentTime - 10); };
@@ -314,13 +322,14 @@ function buildMediaControls(mediaEl, fileName, streamUrl, allowMini) {
       closePreview();
       el('miniTitle').textContent = fileName;
       el('miniPlayer').hidden = false;
+      mini.onloadedmetadata = () => {
+        mini.onloadedmetadata = null;
+        try { mini.currentTime = pos; } catch {}
+        if (playing) mini.play().catch(() => {});
+      };
       mini.src = streamUrl;
       mini.playbackRate = rate;
       if (el('miniSpeed')) el('miniSpeed').textContent = rate + '×';
-      mini.addEventListener('loadedmetadata', () => {
-        try { mini.currentTime = pos; } catch {}
-        if (playing) mini.play().catch(() => {});
-      }, { once: true });
       attachMediaSession(fileName, mini);
     }));
   }
@@ -333,16 +342,16 @@ function attachAudioVisualizer(audioEl, container) {
   canvas.width = 480;
   canvas.height = 48;
   container.append(canvas);
-  let ctx = null, analyser = null, raf = 0, alive = true;
+  const g = canvas.getContext('2d');
+  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
+  let ctx = null, analyser = null, data = null, raf = 0, alive = true;
   const drawFrame = () => {
-    if (!alive || !analyser || audioEl.paused || document.hidden) { raf = 0; return; }
-    const data = new Uint8Array(analyser.frequencyBinCount);
+    if (!alive || !analyser || !data || audioEl.paused || document.hidden) { raf = 0; return; }
     analyser.getByteFrequencyData(data);
-    const g = canvas.getContext('2d');
     g.clearRect(0, 0, canvas.width, canvas.height);
     const bars = 40, step = Math.max(1, Math.floor(data.length / bars));
     const w = canvas.width / bars;
-    g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
+    g.fillStyle = accent;
     for (let i = 0; i < bars; i++) {
       const v = data[i * step] / 255;
       const h = Math.max(3, v * (canvas.height - 6));
@@ -358,6 +367,7 @@ function attachAudioVisualizer(audioEl, container) {
         const src = ctx.createMediaElementSource(audioEl);
         analyser = ctx.createAnalyser();
         analyser.fftSize = 128;
+        data = new Uint8Array(analyser.frequencyBinCount);
         src.connect(analyser);
         analyser.connect(ctx.destination);
       } catch { return; }
@@ -437,6 +447,7 @@ async function openPreview(file, kind) {
           audio.src = streamUrl;
           audio.controls = true;
           audio.preload = 'metadata';
+          audio.addEventListener('play', () => { try { el('miniAudio')?.pause(); } catch {} });
           el('previewBody').replaceChildren(audio, buildMediaControls(audio, fileName, streamUrl, true));
           attachAudioVisualizer(audio, el('previewBody'));
           attachMediaSession(fileName, audio);
@@ -445,6 +456,7 @@ async function openPreview(file, kind) {
           video.src = streamUrl;
           video.controls = true;
           video.preload = 'metadata';
+          video.addEventListener('play', () => { try { el('miniAudio')?.pause(); } catch {} });
           el('previewBody').replaceChildren(video, buildMediaControls(video, fileName, streamUrl, false));
           attachMediaSession(fileName, video);
         } else {
@@ -578,9 +590,41 @@ function renderCategories() {
   bar.hidden = false;
 }
 let thumbObserver = null;
+const thumbQueue = [];
+let thumbActive = 0;
+const THUMB_MAX = 4;
+function pumpThumbs() {
+  while (thumbActive < THUMB_MAX && thumbQueue.length) {
+    const job = thumbQueue.shift();
+    if (!key || !job.img.isConnected) continue;
+    thumbActive++;
+    issueMediaUrl(job.path)
+      .then(url => {
+        if (!url || !job.img.isConnected) return;
+        return new Promise(done => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(guard);
+            job.img.removeEventListener('load', finish);
+            job.img.removeEventListener('error', finish);
+            done();
+          };
+          const guard = setTimeout(finish, 8000);
+          job.img.addEventListener('load', finish, { once: true });
+          job.img.addEventListener('error', finish, { once: true });
+          job.img.src = url;
+        });
+      })
+      .catch(() => {})
+      .finally(() => { thumbActive--; pumpThumbs(); });
+  }
+}
 function clearThumbs() {
   thumbObserver?.disconnect();
   thumbObserver = null;
+  thumbQueue.length = 0;
   ticketCache.clear();
   ticketPending.clear();
 }
@@ -593,15 +637,14 @@ function observeThumb(img, path) {
         thumbObserver.unobserve(e.target);
         const p = e.target.dataset.thumb;
         if (!p || !key) continue;
-        issueMediaUrl(p).then(url => {
-          if (url && e.target.isConnected) e.target.src = url;
-        }).catch(() => {});
+        thumbQueue.push({ img: e.target, path: p });
       }
+      pumpThumbs();
     }, { rootMargin: '200px' });
   }
   img.dataset.thumb = path;
   if (thumbObserver) thumbObserver.observe(img);
-  else issueMediaUrl(path).then(url => { if (url && img.isConnected) img.src = url; }).catch(() => {});
+  else { thumbQueue.push({ img, path }); pumpThumbs(); }
 }
 function draw() {
   renderCategories();
@@ -1323,6 +1366,8 @@ addEventListener('keydown', event => {
     if (event.key === 'ArrowLeft') { event.preventDefault(); stepPreview(-1); return; }
     if (event.key === 'ArrowRight') { event.preventDefault(); stepPreview(1); return; }
     if (event.key === ' ') {
+      const focused = document.activeElement?.tagName;
+      if (focused === 'BUTTON' || focused === 'A' || focused === 'INPUT' || focused === 'TEXTAREA' || focused === 'SELECT') return;
       const m = el('previewBody')?.querySelector('audio,video');
       if (m) { event.preventDefault(); m.paused ? m.play().catch(() => {}) : m.pause(); return; }
     }

@@ -20,6 +20,13 @@ Release notes for each tagged version. Older releases are described on the
 - Added stdin/stdout streaming with SHA-256 verification via
   `jalantol send HOST - remote.txt` and `jalantol get HOST remote.txt -`, plus
   `jalantol ls --human` and directory destination support in `jalantol get`.
+- Added `jalantol sync --json` (for both `--dry-run --json` plans and live
+  `--json` runs) so scripts and dashboards can parse sync counts, items,
+  conflicts, and failures with strict stdout JSON purity.
+- Added scoped single-file media streaming (`POST /media-ticket` →
+  `GET /stream/{ticket}`, 256-entry LRU sliding TTL) with inline `Range`
+  seeking and zero synchronous SHA-256 blocking on uncached Range reads, plus a
+  reusable transfer buffer (`256 KiB` / `512 KiB`) in `server::pump()`.
 - Added `.jalantolignore` support (UTF-8 BOM safe, glob and folder prefix
   patterns) plus `sync --exclude PATTERN` and `--exclude-junk` (`Thumbs.db`,
   `desktop.ini`, `node_modules/`, `target/`, `__pycache__/`, `*.tmp`, `*.part`,
@@ -50,36 +57,50 @@ Release notes for each tagged version. Older releases are described on the
 
 ### Web share UI
 
-- Added inline **Preview** modal for images (with click-to-toggle 1:1 zoom),
-  PDFs, text (with copy button), audio, and video, with `←` / `→` gallery
-  navigation and position counter.
-- Added **Upload folder**, **Send note**, clipboard **paste-to-upload**
-  (`Ctrl+V`/`Cmd+V` for screenshots or text notes), touch-device **Take photo**
-  capture, live `--for`/`--once` countdowns, drop-only session receipts with
-  optional sender subfolder prefix, one-click per-folder **ZIP** downloads,
-  category filter pills (**Images**, **Docs**, **Media**, **Other**), keyboard
-  shortcuts (`/` search, `Backspace` up, `Esc` close), and 409 conflict
-  rename-and-retry.
+- Added **List / Grid** view toggle with concurrency-limited lazy image
+  thumbnails and color-coded file-type badges, full-viewport drag-and-drop
+  overlay, and touch swipe left/right inside the preview lightbox.
+- Added native `Range`-streamed **Preview** modal for audio, video (no browser
+  RAM ceiling), PDFs, text (with copy button), and images (1:1 zoom + next-image
+  prefetch), with `−10s`/`+10s`, `0.75×–2×` speed, `MediaSession` controls,
+  live Canvas audio visualizer, and persistent bottom **Mini-Player** bar.
+- Added one-tap private **Voice note** recorder (`MediaRecorder` Opus/WebM or
+  MP4 with live mic level meter), resumable browser uploads for files
+  `>= 4 MB` (`GET /resume` + `PUT /file?size=&offset=`), **Upload folder**,
+  **Send note**, clipboard **paste-to-upload** (`Ctrl+V`/`Cmd+V` for
+  screenshots or text notes), touch-device **Take photo** capture, live
+  `--for`/`--once` countdowns, drop-only session receipts with optional sender
+  subfolder prefix, one-click per-folder **ZIP** downloads, category filter
+  pills (**Images**, **Docs**, **Media**, **Other**), keyboard shortcuts
+  (`/` search, `Backspace` up, `Space` play/pause, `Esc` close), and 409
+  conflict rename-and-retry.
 
 ### Desktop app
 
-- **Share a folder:** added **Drop-only inbox**, **Auto-stop** timers
+- **Share a folder:** added multi-profile **Recent** share presets (up to 8
+  saved profiles), **Drop-only inbox**, **Auto-stop** timers
   (`30m`/`2h`/`6h`/`once`), live transfer stats & countdown pill, an offline
   URL-only **QR** code viewer (cleared on lock, with a local-preview hint when
   Tailscale is off), one-click **Invite** (key-free message) and **Sync cmd**
   copy buttons, drag-and-drop folder picking, synced **Launch Jalantol when I
   sign in**, and conflicting CLI share service detection on port 7433.
-- **Sync a folder:** added Tailscale device autocomplete, **Test link** speed
-  checks, side-by-side **Compare** conflict diff modal (binary-safe, bounded,
-  scrubbed on lock), single and bulk **Keep mine** / **Keep theirs**, **Skip OS
-  & build junk**, configurable **Safety limit (`--max-change`)** with a warning
-  banner on exit code 5, selectable schedule intervals (`15m`, `30m`, `1h`,
-  `6h`, `1d`), **View log**, and a collapsible **Trash (`.jalantol-trash`)**
-  viewer with per-file and per-day bulk **Restore**.
-- **Setup & Dashboard:** added collapsible 4-step Google OAuth guide with
-  allowlisted OS browser opening (`open_external`), in-app 256-bit key
-  **Generate** buttons (masked on blur), per-peer pairing key management, and
-  silent tray launch on `--startup`.
+- **Sync a folder:** added multi-profile **Recent** sync presets, Tailscale
+  device autocomplete, **Test link** speed checks, side-by-side **Compare**
+  conflict diff modal with LCS line-by-line highlighting, **Show only
+  differences** toggle, and **Keep both** (saves a confined local copy before
+  accepting the share's version), single and bulk **Keep mine** / **Keep
+  theirs**, **Skip OS & build junk**, configurable **Safety limit
+  (`--max-change`)** with a warning banner on exit code 5, selectable schedule
+  intervals (`15m`, `30m`, `1h`, `6h`, `1d`), **View log**, and a collapsible
+  **Trash (`.jalantol-trash`)** viewer with per-file and per-day bulk
+  **Restore**.
+- **Setup & Dashboard:** added real-time Tauri push events (`jalantol:status`)
+  with live cross-page nav badges, click-free singleton `AudioContext` chimes
+  with **Test sound** and optional local `speechSynthesis` **Spoken status
+  announcements**, collapsible 4-step Google OAuth guide with allowlisted OS
+  browser opening (`open_external`), in-app 256-bit key **Generate** buttons
+  (masked on blur), per-peer pairing key management, and silent tray launch on
+  `--startup`.
 - **System tray:** surfaces active Drive alert counts (held uploads, Drive
   health/OAuth errors, damaged copies, failing schedules) in the tray menu
   without needing to open the dashboard first, with native left-click open on

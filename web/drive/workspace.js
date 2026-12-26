@@ -293,18 +293,25 @@ function playTone(kind = "complete", force = false) {
     : kind === "attention"
       ? [[440, 0, 0.11], [440, 0.14, 0.11]]
       : [[523.25, 0, 0.12], [783.99, 0.11, 0.18]];
-  const now = ctx.currentTime;
-  for (const [freq, offset, dur] of notes) {
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(freq, now + offset);
-    gain.gain.setValueAtTime(0.0001, now + offset);
-    gain.gain.linearRampToValueAtTime(0.045, now + offset + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now + offset);
-    osc.stop(now + offset + dur + 0.01);
+  const schedule = (c) => {
+    const now = c.currentTime + 0.01;
+    for (const [freq, offset, dur] of notes) {
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + offset);
+      gain.gain.setValueAtTime(0.0001, now + offset);
+      gain.gain.linearRampToValueAtTime(0.045, now + offset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
+      osc.connect(gain).connect(c.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + dur + 0.01);
+    }
+  };
+  if (ctx.state === "suspended") {
+    ctx.resume().then(() => { if (ctx.state === "running") schedule(ctx); }).catch(() => {});
+  } else if (ctx.state === "running") {
+    schedule(ctx);
   }
 }
 function speakStatus(text) {
