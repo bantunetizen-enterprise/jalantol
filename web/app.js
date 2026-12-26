@@ -20,7 +20,13 @@ function updateModeText() {
   if (!listing) return;
   const parts = [listing.drop_only ? 'Drop-only inbox' : listing.write ? 'Read & write' : 'Read only'];
   if (listing.once) parts.push('1 download left');
-  if (listing.expires_at) parts.push(fmtCountdown(listing.expires_at));
+  if (listing.expires_at) {
+    parts.push(fmtCountdown(listing.expires_at));
+    if (listing.expires_at <= Date.now() / 1000) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  }
   el('mode').textContent = parts.join(' · ');
 }
 function flashStatus(text, ms = 3500) {
@@ -209,8 +215,14 @@ if (el('previewModal')) el('previewModal').addEventListener('close', () => {
   previewCurrentPath = null;
   clearPreviewMedia();
 });
+function visibleEntries() {
+  const entries = listing?.entries || [];
+  return catFilter === 'all'
+    ? entries
+    : entries.filter(f => !f.dir && fileCategory(f) === catFilter);
+}
 function previewableList() {
-  return (listing?.entries || []).map(f => ({file: f, kind: previewKind(f)})).filter(x => x.kind);
+  return visibleEntries().map(f => ({file: f, kind: previewKind(f)})).filter(x => x.kind);
 }
 function stepPreview(delta) {
   const list = previewableList();
@@ -358,9 +370,7 @@ function draw() {
   const term = el('filter').value.trim();
   const n = listing.total;
   const start = page * perPage;
-  const visible = catFilter === 'all'
-    ? listing.entries
-    : listing.entries.filter(f => !f.dir && fileCategory(f) === catFilter);
+  const visible = visibleEntries();
   const rows = document.createDocumentFragment();
   for (const file of visible) {
     // Search results from subfolders show where they are.
@@ -442,14 +452,15 @@ function draw() {
     }
   }
   el('rows').replaceChildren(rows);
-  el('all').hidden = !listing.entries.length;
-  el('all').textContent = listing.entries.length && listing.entries.every(f => picked.has(f.path))
+  el('all').hidden = !visible.length;
+  el('all').textContent = visible.length && visible.every(f => picked.has(f.path))
     ? 'Unselect page' : 'Select page';
   el('pages').hidden = n <= perPage;
   el('previous').disabled = page === 0;
   el('next').disabled = start + perPage >= n;
   const range = n > perPage ? (start+1) + '–' + Math.min(n,start+perPage) + ' of ' : '';
-  el('count').textContent = range + n + (n === 1 ? ' item' : ' items') +
+  const filteredNote = catFilter !== 'all' ? ` (showing ${visible.length} filtered)` : '';
+  el('count').textContent = range + n + (n === 1 ? ' item' : ' items') + filteredNote +
     (listing.truncated ? ' · search stopped early, narrow it' : '') +
     (listing.skipped ? ' · ' + listing.skipped + ' hidden or unsupported' : '') +
     (listing.unreadable?.length ? ' · ' + listing.unreadable.length + ' unreadable' : '');
@@ -468,7 +479,8 @@ function selection() {
   if (dirs > 0) extra.push((bytes > 0 ? '+ ' : '') + dirs + (dirs === 1 ? ' folder' : ' folders'));
   el('selected').textContent = picked.size + ' selected' + (extra.length ? ' · ' + extra.join(' ') : '');
   if (listing) {
-    el('all').textContent = listing.entries.length && listing.entries.every(f => picked.has(f.path))
+    const visible = visibleEntries();
+    el('all').textContent = visible.length && visible.every(f => picked.has(f.path))
       ? 'Unselect page' : 'Select page';
   }
 }
@@ -480,8 +492,9 @@ function clearSelection() {
 
 el('clear').onclick = clearSelection;
 el('all').onclick = () => {
-  const every = listing.entries.every(f => picked.has(f.path));
-  for (const f of listing.entries) every ? picked.delete(f.path) : picked.set(f.path, {dir: !!f.dir, size: f.size || 0});
+  const visible = visibleEntries();
+  const every = visible.every(f => picked.has(f.path));
+  for (const f of visible) every ? picked.delete(f.path) : picked.set(f.path, {dir: !!f.dir, size: f.size || 0});
   draw();
 };
 el('zip').onclick = () => downloadZipPaths([...picked.keys()]);

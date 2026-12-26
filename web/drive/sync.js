@@ -204,6 +204,11 @@ async function refresh() {
   if (state.locked) {
     el("status").textContent = "Locked";
     el("key").value = "";
+    if (el("linkState")) el("linkState").textContent = "";
+    if (el("compareModal")?.open) el("compareModal").close();
+    if (el("compareLocal")) el("compareLocal").textContent = "";
+    if (el("compareRemote")) el("compareRemote").textContent = "";
+    if (el("compareMeta")) el("compareMeta").replaceChildren();
     if (el("tailscaleHosts")) el("tailscaleHosts").replaceChildren();
     return;
   }
@@ -296,6 +301,7 @@ el("host").addEventListener("change", () => {
 });
 if (el("testLink")) {
   el("testLink").onclick = () => task("Testing connection speed…", async () => {
+    if (el("linkState")) el("linkState").textContent = "";
     const host = normalizeHost(el("host").value);
     if (host !== el("host").value) el("host").value = host;
     const res = await invoke("test_sync_link", { host });

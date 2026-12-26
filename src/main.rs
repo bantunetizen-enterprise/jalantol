@@ -709,6 +709,14 @@ fn run(action: Action) -> Result<()> {
             unschedule,
             schedule_status,
         } => {
+            for pat in &exclude {
+                ensure!(
+                    !pat.trim().is_empty()
+                        && pat.len() <= 256
+                        && !pat.chars().any(char::is_control),
+                    "invalid --exclude pattern: use a non-empty pattern without control characters"
+                );
+            }
             if schedule_status {
                 let folder = schedule::without_trailing_slash(&PathBuf::from(server::shown(
                     &std::path::absolute(&folder)?,

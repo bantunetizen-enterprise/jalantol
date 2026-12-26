@@ -221,7 +221,10 @@ if (el("copyInvite")) {
       document.execCommand("copy");
       ta.remove();
     }
-    el("message").textContent = "Invite message copied (access key is kept separate).";
+    const localNote = /^https?:\/\/127\.0\.0\.1\b/i.test(url)
+      ? " Note: 127.0.0.1 is local-only; turn on Tailscale to share this with another device."
+      : "";
+    el("message").textContent = "Invite message copied (access key is kept separate)." + localNote;
   };
 }
 if (el("copySync")) {

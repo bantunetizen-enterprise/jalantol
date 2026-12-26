@@ -773,8 +773,14 @@ impl Peer {
     }
 
     /// Fetch only the subtrees whose Merkle hash differs from the local tree;
-    /// identical subtrees are filled in from the local listing.
-    fn descend(&self, first: Listing, local: &Listing) -> Result<Listing> {
+    /// identical subtrees are filled in from the local listing, and ignored
+    /// remote folders/files are skipped before descending.
+    fn descend(
+        &self,
+        first: Listing,
+        local: &Listing,
+        ignore: Option<&files::IgnoreRules>,
+    ) -> Result<Listing> {
         let files: BTreeMap<&str, &files::Entry> = local
             .entries
             .iter()
@@ -823,6 +829,9 @@ impl Peer {
                     "unexpected entry {:?} in tree listing",
                     entry.path
                 );
+                if ignore.is_some_and(|rules| rules.is_ignored(&entry.path, entry.dir)) {
+                    continue;
+                }
                 if !entry.dir {
                     out.entries.push(entry);
                 } else if entry.hash.is_some() && entry.hash.as_ref() == mine.get(&entry.path) {
@@ -965,7 +974,7 @@ impl Peer {
             let size = response.content_length().context("missing file size")?;
             let claimed = header_str(&response, "x-jalantol-sha256").map(str::to_owned);
             let mut digest = Sha256::new();
-            let show = io::stderr().is_terminal();
+            let show = io::stderr().is_terminal() && !io::stdout().is_terminal();
             let count = {
                 let stdout = io::stdout();
                 let mut out = BufWriter::new(stdout.lock());
@@ -2131,8 +2140,8 @@ impl Peer {
             (folder.to_owned(), local, HashCache::memory())
         };
         let mut remote = match first.tree {
-            Some(_) if local.entries.is_empty() => self.list("", true)?,
-            Some(_) => self.descend(first, &local)?,
+            Some(_) if local.entries.is_empty() && ignore_ref.is_none() => self.list("", true)?,
+            Some(_) => self.descend(first, &local, ignore_ref)?,
             None => first,
         };
         if let Some(rules) = ignore_ref {

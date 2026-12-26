@@ -247,6 +247,50 @@ fn clean_command(program: &str) -> Command {
     }
     cmd
 }
+/// Runs a short CLI helper with a timeout and returns raw stdout bytes (up to `cap`)
+/// without lossy UTF-8 conversion, for binary-safe inspection.
+fn run_bounded_bytes(
+    mut cmd: Command,
+    limit: Duration,
+    cap: u64,
+) -> Result<(bool, Vec<u8>, String)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(error)?;
+    job::assign(&child);
+    let out = child.stdout.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(cap).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err = child.stderr.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait().map_err(error)? {
+            Some(status) => break status,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("The operation timed out.".into());
+            }
+        }
+    };
+    Ok((
+        status.success(),
+        out.and_then(|h| h.join().ok()).unwrap_or_default(),
+        err.and_then(|h| h.join().ok()).unwrap_or_default(),
+    ))
+}
 /// Runs a short CLI helper with a timeout, Windows Job Object ownership, and
 /// bounded concurrent stdout/stderr draining so it can never deadlock or leak.
 fn run_bounded(mut cmd: Command, limit: Duration) -> Result<Output> {
@@ -2804,16 +2848,17 @@ async fn compare_conflict(
             ls_cmd.arg(parent_dir);
         }
         let ls_out = run_bounded(ls_cmd, Duration::from_secs(15))?;
-        let remote_size: Option<u64> = if ls_out.ok {
-            ls_out.out.lines().find_map(|line| {
-                let (left, right) = line.split_once("  ")?;
-                (right.trim() == rel)
-                    .then(|| left.trim().parse::<u64>().ok())
-                    .flatten()
-            })
-        } else {
-            None
-        };
+        if !ls_out.ok {
+            return Err(ls_out.failure(
+                "Could not inspect the remote file. Check the share address and access key.",
+            ));
+        }
+        let remote_size: Option<u64> = ls_out.out.lines().find_map(|line| {
+            let (left, right) = line.split_once("  ")?;
+            (right == rel)
+                .then(|| left.trim().parse::<u64>().ok())
+                .flatten()
+        });
 
         const MAX_PREVIEW: u64 = 256 * 1024;
         const TEXT_CAP: usize = 32 * 1024;
@@ -2838,15 +2883,12 @@ async fn compare_conflict(
         } else {
             None
         };
-        let remote_text = if remote_size.is_some_and(|s| s <= MAX_PREVIEW) {
+        let remote_text = if local_text.is_some() && remote_size.is_some_and(|s| s <= MAX_PREVIEW) {
             let mut get_cmd = executable()?;
             get_cmd.args(["get", &host, &rel, "-"]);
-            let get_out = run_bounded(get_cmd, Duration::from_secs(15))?;
-            if get_out.ok {
-                to_text(get_out.out.as_bytes())
-            } else {
-                None
-            }
+            let (ok, raw, _) =
+                run_bounded_bytes(get_cmd, Duration::from_secs(15), MAX_PREVIEW + 1)?;
+            if ok { to_text(&raw) } else { None }
         } else {
             None
         };

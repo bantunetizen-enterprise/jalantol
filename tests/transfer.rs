@@ -1773,4 +1773,27 @@ fn sync_respects_jalantolignore_and_exclude_junk() {
     assert!(!host.path().join("notes.secret").exists());
     assert!(!host.path().join("Thumbs.db").exists());
     assert!(!host.path().join("node_modules").exists());
+
+    // Pulling with --exclude-junk also skips ignored remote subtrees cleanly.
+    fs::create_dir_all(host.path().join("node_modules/deep")).unwrap();
+    fs::write(host.path().join("node_modules/deep/lib.js"), "ignored").unwrap();
+    let pull_dir = tempdir().unwrap();
+    share.run(pull_dir.path(), "sync", &["pulled", "--exclude-junk"], true);
+    assert_eq!(
+        fs::read_to_string(pull_dir.path().join("pulled/keep.txt")).unwrap(),
+        "hello"
+    );
+    assert!(!pull_dir.path().join("pulled/node_modules").exists());
+
+    // Empty --exclude pattern is rejected before syncing.
+    let bad = share
+        .command(pull_dir.path(), "sync", &["pulled", "--exclude", ""])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("invalid --exclude pattern"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
 }

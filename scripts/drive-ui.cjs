@@ -554,7 +554,15 @@ const { createInterface } = require("node:readline");
     await desktop.waitForSelector("#compareModal[open]");
     await desktop.getByText("local version line").waitFor();
     await desktop.getByText("remote version line").waitFor();
-    await desktop.click("#compareClose");
+    // Locking while the compare modal is open closes and scrubs it immediately.
+    locked = true;
+    await desktop.evaluate(() => dispatchEvent(new Event("focus")));
+    await desktop.waitForSelector("#locked:not([hidden])");
+    assert(await desktop.evaluate(() => !document.getElementById("compareModal").open));
+    assert.equal(await desktop.textContent("#compareLocal"), "");
+    assert.equal(await desktop.textContent("#linkState"), "");
+    await desktop.click("#unlock");
+    await desktop.waitForSelector("#setup:not([hidden])");
     await desktop.click("#conflicts button:has-text('Keep mine')");
     await desktop.getByText("Synced", { exact: true }).waitFor();
     assert.equal(await desktop.locator("#conflicts li").count(), 0);
