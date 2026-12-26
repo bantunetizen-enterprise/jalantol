@@ -982,13 +982,22 @@ impl Supervisor {
     }
     /// Notices a share that stopped on its own.
     fn reap_share(&mut self) {
-        if self
+        let exited = self
             .share
             .as_mut()
-            .is_some_and(|r| r.child.try_wait().ok().flatten().is_some())
-        {
-            self.share.take();
-            self.share_notice = "The share stopped. See diagnostics, then start it again.".into();
+            .and_then(|r| r.child.try_wait().ok().flatten());
+        if let Some(status) = exited {
+            let ended = self.share.take();
+            self.share_notice = match ended {
+                Some(r) if status.success() && r.options.once => {
+                    "Share finished after 1 completed download.".into()
+                }
+                Some(r) if status.success() && r.options.auto_stop.is_some() => format!(
+                    "Share stopped after its {} timer.",
+                    r.options.auto_stop.as_deref().unwrap_or("")
+                ),
+                _ => "The share stopped. See diagnostics, then start it again.".into(),
+            };
         }
     }
 }

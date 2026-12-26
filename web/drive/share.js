@@ -20,13 +20,14 @@ function ready() {
   el("resume").disabled = busy || !el("keep").checked;
   if (!el("keep").checked) el("resume").checked = false;
   if (el("dropOnly") && el("write")) {
-    if (el("dropOnly").checked) {
+    const drop = el("dropOnly").checked;
+    if (drop) {
       el("write").checked = true;
-      el("write").disabled = true;
       if (el("autoStop")?.value === "once") el("autoStop").value = "";
     }
+    el("write").disabled = busy || drop;
     const onceOpt = el("autoStop")?.querySelector('option[value="once"]');
-    if (onceOpt) onceOpt.disabled = el("dropOnly").checked;
+    if (onceOpt) onceOpt.disabled = drop;
   }
   el("start").disabled = busy || !el("folder").value;
   el("missing").textContent = el("folder").value ? "" : "To continue: choose a folder.";
@@ -101,9 +102,12 @@ async function pollStats() {
     const s = await invoke("share_stats");
     if (!s || el("running").hidden || !el("locked").hidden) { pill.hidden = true; return; }
     const dl = Number(s.downloads) || 0, ul = Number(s.uploads) || 0;
+    const isDrop = el("mode").textContent.startsWith("Drop-only");
     const parts = [];
-    parts.push(`${dl} download${dl === 1 ? "" : "s"}${s.bytes_sent ? " (" + fmtBytes(s.bytes_sent) + ")" : ""}`);
-    if (ul > 0 || !el("mode").textContent.startsWith("Read only")) {
+    if (!isDrop) {
+      parts.push(`${dl} download${dl === 1 ? "" : "s"}${s.bytes_sent ? " (" + fmtBytes(s.bytes_sent) + ")" : ""}`);
+    }
+    if (isDrop || ul > 0 || !el("mode").textContent.startsWith("Read only")) {
       parts.push(`${ul} upload${ul === 1 ? "" : "s"}${s.bytes_received ? " (" + fmtBytes(s.bytes_received) + ")" : ""}`);
     }
     pill.textContent = "Live activity · " + parts.join(" · ");

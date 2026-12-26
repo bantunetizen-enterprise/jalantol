@@ -67,6 +67,7 @@ function forget() {
   if (el('noteModal')?.open) el('noteModal').close();
   picked.clear();
   sentThisSession.length = 0;
+  sentTotal = 0;
   listing = null;
   if (el('retry')) { el('retry').hidden = true; el('retry').onclick = null; }
   if (el('rows')) el('rows').replaceChildren();
@@ -93,6 +94,12 @@ function size(n) {
 }
 
 const sentThisSession = [];
+let sentTotal = 0;
+function recordSent(path, sizeBytes) {
+  sentTotal++;
+  sentThisSession.unshift({path, size: sizeBytes});
+  if (sentThisSession.length > 200) sentThisSession.length = 200;
+}
 function render(data) {
   listing = data;
   const dropOnly = !!data.drop_only;
@@ -125,6 +132,18 @@ const PREVIEW_TXT = /\.(txt|md|json|csv|log|ya?ml|toml|ini|conf|sh|ps1|py|rs|js|
 const PREVIEW_PDF = /\.pdf$/i;
 const PREVIEW_AUD = /\.(mp3|wav|m4a|ogg|flac|aac)$/i;
 const PREVIEW_VID = /\.(mp4|webm|mov)$/i;
+function previewMime(path, kind) {
+  if (kind === 'pdf') return 'application/pdf';
+  const ext = (path.match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
+  const map = {
+    svg: 'image/svg+xml', png: 'image/png', webp: 'image/webp', gif: 'image/gif',
+    jpg: 'image/jpeg', jpeg: 'image/jpeg',
+    mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg',
+    flac: 'audio/flac', aac: 'audio/aac',
+    mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime'
+  };
+  return map[ext] || (kind === 'audio' ? 'audio/mpeg' : kind === 'video' ? 'video/mp4' : 'image/jpeg');
+}
 function previewKind(file) {
   if (file.dir) return null;
   if (PREVIEW_IMG.test(file.path) && file.size <= 15 * 1024 * 1024) return 'image';
@@ -211,13 +230,7 @@ async function openPreview(file, kind) {
     } else {
       const raw = await res.blob();
       if (seq !== previewSeq || !dlg.open) return;
-      const mime = kind === 'pdf' ? 'application/pdf'
-        : kind === 'audio' ? (raw.type || 'audio/mpeg')
-        : kind === 'video' ? (raw.type || 'video/mp4')
-        : /\.svg$/i.test(file.path) ? 'image/svg+xml'
-        : /\.png$/i.test(file.path) ? 'image/png'
-        : /\.webp$/i.test(file.path) ? 'image/webp'
-        : /\.gif$/i.test(file.path) ? 'image/gif' : 'image/jpeg';
+      const mime = previewMime(file.path, kind);
       previewUrl = URL.createObjectURL(new Blob([raw], {type: mime}));
       if (kind === 'pdf') {
         const frame = document.createElement('iframe');
@@ -327,7 +340,8 @@ function draw() {
     if (listing.drop_only && sentThisSession.length) {
       const hdr = document.createElement('div');
       hdr.className = 'sent-item';
-      hdr.innerHTML = '<strong>Sent this session (' + sentThisSession.length + ')</strong><span>Existing inbox files stay private</span>';
+      const extra = sentTotal > sentThisSession.length ? ` (showing newest ${sentThisSession.length})` : '';
+      hdr.innerHTML = '<strong>Sent this session (' + sentTotal + extra + ')</strong><span>Existing inbox files stay private</span>';
       rows.append(hdr);
       for (const s of sentThisSession) {
         const row = document.createElement('div');
@@ -562,42 +576,58 @@ function numberedName(rel) {
   return dir + nextStem + ext;
 }
 
+const RESERVED_WIN = /^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9]|LPT[0-9])$/i;
 function dropPrefix() {
   if (!listing?.drop_only || !el('dropPrefix')) return '';
-  return el('dropPrefix').value.trim().replace(/[\\/:*?"<>|]/g, '-').replace(/^\.+|\.+$/g, '').trim();
+  const clean = el('dropPrefix').value.trim().replace(/[\\/:*?"<>|]/g, '-').replace(/^\.+|\.+$/g, '').trim();
+  if (!clean) return '';
+  const stem = clean.split('.')[0].trim();
+  if (RESERVED_WIN.test(stem)) {
+    flashStatus(`"${clean}" is a reserved folder name — choose another name.`, 5000);
+    return null;
+  }
+  return clean;
 }
-async function resolveConflict(c, nextName, row, dir) {
-  const btn = row.querySelector('button');
-  if (btn) btn.disabled = true;
-  const fullPath = dir ? dir + '/' + nextName : nextName;
+let resolvingConflict = false;
+async function resolveConflict(c, nextName, row, targetDir, baseDir) {
+  if (resolvingConflict || el('upload').disabled) return;
+  resolvingConflict = true;
+  const conflictBtns = Array.from(el('failures').querySelectorAll('button'));
+  conflictBtns.forEach(b => b.disabled = true);
+  const fullPath = targetDir ? targetDir + '/' + nextName : nextName;
   try {
     const hash = await digest(c.file, () => {});
     await sendFile(c.file, fullPath, hash, () => {});
-    sentThisSession.unshift({path: fullPath, size: c.file.size});
+    recordSent(fullPath, c.file.size);
     row.remove();
     flashStatus('Uploaded as ' + nextName);
-    if (current === dir && key) await load(current);
+    if (listing?.drop_only) draw();
+    else if (current === baseDir && key) await load(current);
   } catch (err) {
     if (err.status === 409) {
       const again = numberedName(nextName);
+      const btn = row.querySelector('button');
       if (btn) {
-        btn.disabled = false;
         btn.textContent = 'Upload as ' + again.split('/').pop();
-        btn.onclick = () => resolveConflict(c, again, row, dir);
+        btn.onclick = () => resolveConflict(c, again, row, targetDir, baseDir);
       }
       flashStatus(nextName + ' also exists — click again to try ' + again.split('/').pop());
     } else {
-      if (btn) btn.disabled = false;
       flashStatus(nextName + ' — ' + err.message, 5000);
     }
-  } finally { active = null; }
+  } finally {
+    active = null;
+    resolvingConflict = false;
+    el('failures').querySelectorAll('button').forEach(b => b.disabled = false);
+  }
 }
 async function upload(files, dir) {
-  if (!listing?.write || el('upload').disabled) return;
+  if (!listing?.write || el('upload').disabled || resolvingConflict) return;
   if (!files.length) { flashStatus('No files found in the dropped selection.'); return; }
+  const prefix = dropPrefix();
+  if (prefix === null) return;
   const failed = [], errors = [], conflicts = [];
   let sent = 0;
-  const prefix = dropPrefix();
   const targetDir = prefix ? (dir ? dir + '/' + prefix : prefix) : dir;
   // Bytes still to send, for the time estimate of the whole queue.
   let waiting = files.reduce((n, f) => n + f.size, 0);
@@ -639,7 +669,7 @@ async function upload(files, dir) {
         }
       }
       sent++;
-      sentThisSession.unshift({path, size: file.size});
+      recordSent(path, file.size);
     }
     catch (error) {
       if (error.status === 409) conflicts.push({file, relName, message: error.message});
@@ -665,7 +695,7 @@ async function upload(files, dir) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = 'Upload as ' + nextName.split('/').pop();
-    btn.onclick = () => resolveConflict(c, nextName, row, targetDir);
+    btn.onclick = () => resolveConflict(c, nextName, row, targetDir, dir);
     row.append(msg, btn);
     failBox.append(row);
   }

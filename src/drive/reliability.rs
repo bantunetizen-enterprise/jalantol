@@ -141,6 +141,31 @@ impl Hub {
         }
         drop(preview);
         drop(_frames);
+        // Sweep orphaned `.tmp*` files left by interrupted Baper receipt writes.
+        if let Ok(entries) = fs::read_dir(self.dir.join("baper")) {
+            for e in entries.flatten() {
+                let Ok(meta) = e.metadata() else { continue };
+                if !meta.is_file()
+                    || meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .unwrap_or_default()
+                        .as_secs()
+                        < p.stale_hours * 3600
+                {
+                    continue;
+                }
+                if e.file_name().to_str().is_some_and(|n| {
+                    n.strip_prefix(".tmp").is_some_and(|tail| {
+                        tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                }) && fs::remove_file(e.path()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
         // Sweep orphaned `.jalantol-*` staging files in `self.restore` and inside
         // `restore-*` subdirectories (plus empty stale `restore-test-*` canary trees).
         let stale_secs = p.stale_hours * 3600;

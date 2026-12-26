@@ -437,6 +437,11 @@ const { createInterface } = require("node:readline");
     assert(await desktop.locator("#firewall").isVisible());
     await desktop.uncheck("#tailscale");
     await desktop.click("#choose");
+    // Drop-only inbox forces write on and disables the checkbox, then restores it when unchecked.
+    await desktop.check("#dropOnly");
+    assert(await desktop.isDisabled("#write"));
+    await desktop.uncheck("#dropOnly");
+    assert(!(await desktop.isDisabled("#write")));
     await desktop.check("#write");
     // Sharing again at startup needs the same key, so it waits for "keep".
     assert(await desktop.locator("#resume").isDisabled());
