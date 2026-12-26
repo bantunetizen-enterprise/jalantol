@@ -349,14 +349,14 @@ fn receive_with_progress(
     let mut count = 0u64;
     let started = Instant::now();
     let mut last_print: Option<Instant> = None;
-    let mut printed = false;
+    let mut prev_len = 0usize;
     loop {
         let n = match response.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                if printed {
+                if prev_len > 0 {
                     eprintln!();
                 }
                 return Err(anyhow!(e).context("transfer interrupted"));
@@ -394,14 +394,16 @@ fn receive_with_progress(
                 }
                 None => format!("  {}", size(done)),
             };
-            eprint!("\r\x1b[2K{line}");
+            let len = line.chars().count();
+            let pad = " ".repeat(prev_len.saturating_sub(len));
+            eprint!("\r{line}{pad}");
             let _ = io::stderr().flush();
             last_print = Some(Instant::now());
-            printed = true;
+            prev_len = len;
         }
     }
-    if printed {
-        eprint!("\r\x1b[2K");
+    if prev_len > 0 {
+        eprint!("\r{}\r", " ".repeat(prev_len));
         let _ = io::stderr().flush();
     }
     Ok(count)
@@ -763,9 +765,7 @@ impl Peer {
         files::validate(path)?;
         let leaf = path.rsplit('/').next().unwrap();
         let dest = match output {
-            Some(out) if out.is_dir() => out.join(leaf),
-            Some(out) if out.to_string_lossy().ends_with(['/', '\\']) => {
-                fs::create_dir_all(&out)?;
+            Some(out) if out.is_dir() || out.to_string_lossy().ends_with(['/', '\\']) => {
                 out.join(leaf)
             }
             Some(out) => out,
@@ -774,8 +774,9 @@ impl Peer {
         ensure!(!dest.try_exists()?, "destination already exists");
         let show_progress = io::stderr().is_terminal();
         let (hash, size) = if self.features().range {
+            let checking = format!("Checking {path}…");
             if show_progress {
-                eprint!("\r\x1b[2KChecking {path}…");
+                eprint!("\r{checking}");
                 let _ = io::stderr().flush();
             }
             let head_res = checked(
@@ -785,7 +786,7 @@ impl Peer {
                     .query(&[("path", path)]),
             );
             if show_progress {
-                eprint!("\r\x1b[2K");
+                eprint!("\r{}\r", " ".repeat(checking.chars().count()));
                 let _ = io::stderr().flush();
             }
             let head = head_res?;

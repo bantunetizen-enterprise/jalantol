@@ -231,7 +231,7 @@ const { createInterface } = require("node:readline");
           pairStored=false;
           return "Pairing key for spark removed from this computer.";
         case "tailscale_devices":
-          return [
+          return locked ? [] : [
             {name:"spark",ip:"100.64.0.10",online:true},
             {name:"lab",ip:"100.64.0.11",online:true},
             {name:"lab",ip:"100.64.1.2",online:false},

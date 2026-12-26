@@ -1473,10 +1473,13 @@ async fn store_key(
     Ok(o.out.trim().to_owned())
 }
 /// Tailscale peers discovered via `jalantol devices --json` for autocomplete.
-/// Returns an empty list gracefully when Tailscale is unavailable.
+/// Returns an empty list gracefully when locked or when Tailscale is unavailable.
 #[tauri::command]
-async fn tailscale_devices() -> Vec<Value> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn tailscale_devices(state: tauri::State<'_, Shared>) -> Result<Vec<Value>> {
+    if state.lock().unwrap().locked {
+        return Ok(vec![]);
+    }
+    Ok(tauri::async_runtime::spawn_blocking(|| {
         let Ok(mut cmd) = executable() else {
             return vec![];
         };
@@ -1515,7 +1518,7 @@ async fn tailscale_devices() -> Vec<Value> {
         serde_json::from_str::<Vec<Value>>(&out).unwrap_or_default()
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_default())
 }
 /// Removes a stored backup, recovery or pairing key from this computer.
 #[tauri::command]

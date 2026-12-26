@@ -115,7 +115,12 @@ async function refresh() {
   el("locked").hidden = !state.locked;
   el("setup").hidden = state.locked;
   el("result").hidden = state.locked || !hasResult;
-  if (state.locked) { el("status").textContent = "Locked"; return; }
+  if (state.locked) {
+    el("status").textContent = "Locked";
+    if (el("tailscaleHosts")) el("tailscaleHosts").replaceChildren();
+    return;
+  }
+  if (el("tailscaleHosts") && !el("tailscaleHosts").children.length) loadTailscaleDevices();
   if (state.running) watch();
   else if (state.last && !shown) { shown = true; report(state.last, !!state.last.dry); }
   if (state.saved && !el("host").value && !el("folder").value) {
@@ -329,8 +334,7 @@ function loadTailscaleDevices() {
 }
 if (el("host")) {
   el("host").addEventListener("focus", () => {
-    if (el("tailscaleHosts") && !el("tailscaleHosts").children.length) loadTailscaleDevices();
+    if (el("tailscaleHosts") && !el("tailscaleHosts").children.length && !el("setup").hidden) loadTailscaleDevices();
   });
 }
-loadTailscaleDevices();
 task("", refresh);

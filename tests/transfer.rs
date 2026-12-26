@@ -1468,7 +1468,17 @@ fn get_into_existing_directory_and_ls_human() {
         false,
     );
 
-    // Passing a non-existent destination with a trailing slash creates the directory and saves inside it.
+    // Passing a non-existent destination with a trailing slash creates the directory and saves inside it,
+    // but a failed download (e.g. missing remote file) never leaves an empty directory behind.
+    let missing_dir = format!("{}/", dest.path().join("never-created").to_string_lossy());
+    server.run(
+        dest.path(),
+        "get",
+        &["sub/missing.bin", &missing_dir],
+        false,
+    );
+    assert!(!dest.path().join("never-created").exists());
+
     let new_dir = format!("{}/", dest.path().join("fresh-dir").to_string_lossy());
     server.run(dest.path(), "get", &["sub/weights.bin", &new_dir], true);
     assert_eq!(
