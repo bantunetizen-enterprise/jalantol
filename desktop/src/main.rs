@@ -1947,15 +1947,32 @@ fn plain_path(path: &Path) -> PathBuf {
         path.to_path_buf()
     }
 }
+/// Formats the Windows `explorer.exe` `/select,"<path>"` raw argument so paths
+/// with spaces are highlighted instead of falling back to Documents.
+#[cfg(any(windows, test))]
+fn explorer_select_arg(file: &Path) -> Option<std::ffi::OsString> {
+    let clean = plain_path(file);
+    if clean.to_string_lossy().contains('"') {
+        return None;
+    }
+    let mut raw = std::ffi::OsString::from("/select,\"");
+    raw.push(clean.as_os_str());
+    raw.push("\"");
+    Some(raw)
+}
 /// Highlights a file in the OS file manager when supported, or opens its parent folder.
 fn reveal_file(file: &Path) {
     #[cfg(windows)]
     {
-        let clean = plain_path(file);
-        let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(clean.as_os_str());
+        use std::os::windows::process::CommandExt;
+        let Some(raw) = explorer_select_arg(file) else {
+            if let Some(parent) = file.parent() {
+                reveal(parent);
+            }
+            return;
+        };
         if let Ok(child) = Command::new("explorer")
-            .arg(arg)
+            .raw_arg(raw)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3858,5 +3875,10 @@ mod tests {
             plain_path(Path::new("/home/user/notes.md")),
             PathBuf::from("/home/user/notes.md")
         );
+        assert_eq!(
+            explorer_select_arg(Path::new(r"\\?\D:\Day One\notes.md")).unwrap(),
+            std::ffi::OsString::from(r#"/select,"D:\Day One\notes.md""#)
+        );
+        assert!(explorer_select_arg(Path::new(r#"D:\bad"quote\a.txt"#)).is_none());
     }
 }

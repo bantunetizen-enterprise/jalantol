@@ -118,7 +118,7 @@ Connect both devices to the same Tailscale network. [Get the Windows executable]
 .\jalantol.exe serve "D:\Studio" --tailscale
 ```
 
-This starts a **read-only** share. Keep the terminal open and the PC awake. Press **Ctrl+C** to stop. For a local preview on the host, omit `--tailscale`.
+This starts a **read-only** share. Keep the terminal open and the PC awake. Press **Ctrl+C** to stop. For a local preview on the host, omit `--tailscale`. Useful options on `serve`: `--for 30m` (auto-stop after a duration), `--once` (auto-stop after one completed download), `--drop-only` (upload-only inbox that hides existing files and blocks downloads), and `--qr` (print a scannable QR code in the terminal). Run `jalantol doctor` any time to check Tailscale, port `7433`, saved keys, services and scheduled syncs.
 
 ### Open from a Mac
 
@@ -126,9 +126,9 @@ This starts a **read-only** share. Keep the terminal open and the PC awake. Pres
   <img src="docs/screenshots/studio.png" width="80%" alt="A shared Studio folder in the browser, with two files ticked and a Download ZIP button">
 </p>
 
-Open the exact URL printed by the host in a browser and paste the access key from the same terminal. Click a folder to browse or a file to download. Tick several files or folders to download them as one ZIP. Search covers the current folder, or its subfolders too when you tick **Include subfolders in search**. Sort by name, size, or modification time. The folder is part of the address, so Back and refresh keep your place. The browser keeps the key for that tab until you close it or choose **Disconnect**.
+Open the exact URL printed by the host in a browser and paste the access key from the same terminal. Click a folder to browse (or **ZIP** to download that folder in one click), click a file to download, or click **Preview** to inspect images, PDFs and text files inline. Tick several files or folders to download them as one ZIP. Search covers the current folder, or its subfolders too when you tick **Include subfolders in search** (press `/` to search, `Backspace` to go up, `Esc` to close preview or clear selection). Sort by name, size, or modification time. The folder is part of the address, so Back and refresh keep your place. The browser keeps the key for that tab until you close it, choose **Disconnect**, or sit idle for 30 minutes.
 
-To send files back, stop the host and restart it with `--write`. Use the new key, then drop files into the destination folder or choose **Upload files**.
+To send files or whole folders back, stop the host and restart it with `--write` (or `--drop-only` for a private upload-only inbox). Use the new key, then drag and drop files/folders or choose **Upload files** / **Upload folder**.
 
 ```powershell
 .\jalantol.exe serve "D:\Studio" --tailscale --write

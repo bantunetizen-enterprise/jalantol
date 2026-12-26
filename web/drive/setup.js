@@ -95,8 +95,11 @@ for(const [genBtn,inputId,label] of [["genBackup","backupKey","backup key"],["ge
     const field=el(inputId);
     field.value=key;
     field.type="text";
-    try{await navigator.clipboard.writeText(key);}catch{}
-    el("message").textContent="Generated a fresh 256-bit "+label+" and copied it to your clipboard. Save it in your password manager, then click Store.";
+    let copied=false;
+    try{await navigator.clipboard.writeText(key);copied=true;}catch{}
+    el("message").textContent=copied
+      ? "Generated a fresh 256-bit "+label+" and copied it to your clipboard. Save it in your password manager, then click Store."
+      : "Generated a fresh 256-bit "+label+". Copy it from the field above and save it in your password manager before clicking Store.";
   };
 }
 for(const [name,id,btn] of [["backup","backupKey","storeBackup"],["recovery","recoveryKey","storeRecovery"],["pair","pairKey","storePair"]])
