@@ -348,7 +348,7 @@ async function captureExtras(browser, cliPath, work, procs) {
     const tab = async (name) => { await page.click(`[data-tab="${name}"]`); await page.waitForTimeout(900); };
     await page.goto(url);
     await page.fill("#owner", "demo");
-    await page.locator("#login button").first().click();
+    await page.locator("#login button.primary").first().click();
     await page.waitForSelector("#new");
     await page.waitForTimeout(1200);
     const done = async () => {
