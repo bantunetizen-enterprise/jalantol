@@ -31,6 +31,8 @@ async function inspect(initial=false) {
   el("checks").textContent=["Agent executable · "+(state.available?"Found":"Missing"),"OS credential file · "+(state.signedIn?"Found":"Not connected"),"Automatic restarts · "+state.restarts,state.notice].join("\n");
   el("setup").hidden=!!state.port;
   el("running").hidden=!state.port;
+  if (el("fromKit")) el("fromKit").hidden = !!state.locked;
+  if (state.locked) hideSecrets(true);
   el("agentStatus").textContent=state.locked?"Dashboard locked. Reopen with your operating system keyring.":"The agent is running on port "+state.port+".";
   el("verified").hidden=!state.signedIn;
   el("drop").hidden=state.signedIn;
@@ -79,16 +81,18 @@ if(el("copyCode")) el("copyCode").onclick=async()=>{
 };
 el("revealCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
 el("showCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
-function hideSecrets(){
+function hideSecrets(clearValues = false){
   clearCode();
-  for(const id of ["backupKey","recoveryKey","pairKey"]){
+  for(const id of ["backupKey","recoveryKey","pairKey","kitRecovery","kitBackup"]){
     const f=el(id);
-    if(f) f.type="password";
+    if(!f) continue;
+    f.type="password";
+    if(clearValues) f.value="";
   }
 }
 el("codeSaved").onclick=()=>{clearCode();el("vault").hidden=true;};
-addEventListener("blur", hideSecrets);
-document.addEventListener("visibilitychange", () => { if (document.hidden) hideSecrets(); });
+addEventListener("blur", () => hideSecrets(false));
+document.addEventListener("visibilitychange", () => { if (document.hidden) hideSecrets(true); });
 async function keyStatus(){
   el("keyStatus").textContent=await invoke("keys_status").catch(e=>String(e));
 }

@@ -472,9 +472,9 @@ impl Write for Hashing {
 
 fn file_hash(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path)?;
-    let mut h = Hashing(Sha256::new());
-    std::io::copy(&mut f, &mut h)?;
-    Ok(hex::encode(h.0.finalize()))
+    let mut h = Sha256::new();
+    transfer::hash_reader(&mut f, &mut h)?;
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Files under `root`, as `/`-separated paths, at most `limit`.
@@ -897,13 +897,20 @@ pub fn fetch_kit(google: &google::Google, device: &str, output: &Path) -> Result
     let mut tmp = files::stage(output)?;
     let mut hash = Sha256::new();
     let mut start = 0;
+    // Stream in 1 MiB reusable chunks instead of allocating 128 MiB per range.
+    let mut buf = vec![0u8; 1 << 20];
     while start < size {
         let end = (start + 16 * CHUNK).min(size);
         let mut stream = google.download_range(id, start, end, size)?;
-        let mut buf = vec![0; (end - start) as usize];
-        stream.read_exact(&mut buf)?;
-        hash.update(&buf);
-        tmp.write_all(&buf)?;
+        let mut left = end - start;
+        while left > 0 {
+            let want = (left as usize).min(buf.len());
+            let n = stream.read(&mut buf[..want])?;
+            ensure!(n > 0, "unexpected end of kit download");
+            hash.update(&buf[..n]);
+            tmp.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
         start = end;
     }
     ensure!(
@@ -927,7 +934,7 @@ impl Hub {
         // Hashed first, then sent in frames: a large catalog never sits in memory.
         let mut source = fs::File::open(file)?;
         let mut hash = Sha256::new();
-        let total = std::io::copy(&mut source, &mut hash)?;
+        let total = transfer::hash_reader(&mut source, &mut hash)?;
         let name = file
             .file_name()
             .context("kit name")?

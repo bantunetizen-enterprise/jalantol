@@ -589,6 +589,31 @@ fn redact(line: &str) -> String {
             && tok.bytes().any(|b| b.is_ascii_digit());
         if dash_grouped_hex || oauth_prefix || long_secret {
             out.push_str("[redacted]");
+        } else if tok.contains('/') {
+            // Also catch path-embedded tickets like /g/<48hex> or /stream/<48hex>
+            // without breaking OAuth refresh prefixes (1//...) handled above.
+            let mut first = true;
+            for seg in tok.split('/') {
+                if !first {
+                    out.push('/');
+                }
+                first = false;
+                let seg_hex = seg.chars().filter(|c| c.is_ascii_hexdigit()).count();
+                let seg_secret = (seg_hex >= 32
+                    && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+                    || (seg.len() >= 32
+                        && seg
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        && seg.bytes().any(|b| b.is_ascii_uppercase())
+                        && seg.bytes().any(|b| b.is_ascii_lowercase())
+                        && seg.bytes().any(|b| b.is_ascii_digit()));
+                if seg_secret {
+                    out.push_str("[redacted]");
+                } else {
+                    out.push_str(seg);
+                }
+            }
         } else {
             out.push_str(tok);
         }
@@ -814,17 +839,23 @@ impl Sharing {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-    /// What the share page shows. A locked desktop hides the address and key.
+    /// What the share page shows. A locked desktop hides the address, key, and full local path.
     fn info(&self, locked: bool) -> Value {
-        let mut info = json!({"folder":self.options.folder,"write":self.options.write,
-            "drop_only":self.options.drop_only,"once":self.options.once,
-            "auto_stop":self.options.auto_stop,"limit_mb_s":self.options.limit_mb_s,
-            "tailscale":self.options.tailscale,"keep":self.options.keep});
-        if !locked {
-            info["url"] = json!(self.url);
-            info["key"] = json!(self.key);
+        if locked {
+            return json!({"folder": self.name()});
         }
-        info
+        json!({
+            "folder": self.options.folder,
+            "write": self.options.write,
+            "drop_only": self.options.drop_only,
+            "once": self.options.once,
+            "auto_stop": self.options.auto_stop,
+            "limit_mb_s": self.options.limit_mb_s,
+            "tailscale": self.options.tailscale,
+            "keep": self.options.keep,
+            "url": self.url,
+            "key": self.key,
+        })
     }
     /// The shared folder's name, short enough for a menu or a question.
     fn name(&self) -> String {
@@ -1102,7 +1133,7 @@ impl Supervisor {
             self.idle_seconds = SHARE_IDLE_SECONDS;
         }
     }
-    /// Notices a share that stopped on its own.
+    /// Notices a share that stopped on its own, dropping its handle off-mutex.
     fn reap_share(&mut self) {
         let exited = self
             .share
@@ -1110,7 +1141,7 @@ impl Supervisor {
             .and_then(|r| r.child.try_wait().ok().flatten());
         if let Some(status) = exited {
             let ended = self.share.take();
-            self.share_notice = match ended {
+            self.share_notice = match ended.as_ref() {
                 Some(r) if status.success() && r.options.once => {
                     "Share finished after 1 completed download.".into()
                 }
@@ -1120,6 +1151,12 @@ impl Supervisor {
                 ),
                 _ => "The share stopped. See diagnostics, then start it again.".into(),
             };
+            if let Some(sharing) = ended {
+                // Avoid blocking the Supervisor mutex inside Unix Awake::drop.
+                let _ = thread::Builder::new()
+                    .name("drop-share".into())
+                    .spawn(move || drop(sharing));
+            }
         }
     }
 }
@@ -1542,7 +1579,7 @@ fn diagnostics(app: tauri::AppHandle, state: tauri::State<Shared>) -> Result<Val
     Ok(
         json!({"config":config,"device":fallback,"signedIn":base()?.join("oauth.bin").is_file(),
         "available":agent().is_ok(),"starting":s.starting,"notice":if locked { "" } else { &s.notice },"restarts":s.restarts,
-        "busy":s.busy,"port":s.running.as_ref().map(|r|r.port),"locked":locked,
+        "busy":s.busy,"port":if locked { None } else { s.running.as_ref().map(|r|r.port) },"locked":locked,
         "startup":app.autolaunch().is_enabled().unwrap_or(false),"log":log}),
     )
 }
@@ -2391,7 +2428,7 @@ fn share_state(s: &mut Supervisor) -> Value {
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|v| serde_json::from_slice::<ShareOptions>(&v).ok());
     json!({"running":s.share.as_ref().map(|r| r.info(locked)),"starting":s.share_starting,
-        "notice":s.share_notice,"saved":if locked { None } else { saved },"locked":locked,
+        "notice":if locked { "" } else { &s.share_notice },"saved":if locked { None } else { saved },"locked":locked,
         "windows":cfg!(windows),"available":executable().is_ok()})
 }
 #[tauri::command]
@@ -2904,8 +2941,20 @@ async fn run_sync(
         record_sync_preset(&options);
         emit_status(&app_clone, &shared);
         let result = run_tracked_sync(&shared, cmd)?;
-        let value = json!({"ok": result.ok, "code": result.code, "out": result.out, "err": result.err,
-            "conflicts": conflicts(&result.out), "dry": dry});
+        let out_clean = result
+            .out
+            .lines()
+            .map(redact)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let err_clean = result
+            .err
+            .lines()
+            .map(redact)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let value = json!({"ok": result.ok, "code": result.code, "out": out_clean, "err": err_clean,
+            "conflicts": conflicts(&out_clean), "dry": dry});
         shared.lock().unwrap().sync_last = Some(value.clone());
         Ok(value)
     })

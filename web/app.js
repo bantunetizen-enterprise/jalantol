@@ -8,7 +8,7 @@ const picked = new Map();
 let statusTimer = null, countdownTimer = null, catFilter = 'all';
 let shareView = localStorage.jtShareView === 'grid' ? 'grid' : 'list';
 let lastPickIdx = -1, kbIdx = -1;
-const listEtags = new Map();
+let lastListEtag = { query: '', etag: '' };
 let lastRenderedQuery = '';
 const waveCache = new Map();
 let sseAbort = null;
@@ -90,9 +90,14 @@ function startShareEvents() {
     while (!ctrl.signal.aborted && key) {
       if (document.hidden) {
         await new Promise(done => {
-          const onVis = () => { if (!document.hidden) { document.removeEventListener('visibilitychange', onVis); done(); } };
+          const cleanup = () => {
+            document.removeEventListener('visibilitychange', onVis);
+            ctrl.signal.removeEventListener('abort', onAbort);
+          };
+          const onVis = () => { if (!document.hidden) { cleanup(); done(); } };
+          const onAbort = () => { cleanup(); done(); };
           document.addEventListener('visibilitychange', onVis);
-          ctrl.signal.addEventListener('abort', () => { document.removeEventListener('visibilitychange', onVis); done(); }, { once: true });
+          ctrl.signal.addEventListener('abort', onAbort, { once: true });
         });
         if (ctrl.signal.aborted || !key) break;
       }
@@ -120,7 +125,7 @@ function startShareEvents() {
             let ev;
             try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
             if (ev.kind === 'upload' || ev.kind === 'trash' || ev.kind === 'refresh') {
-              listEtags.clear();
+              lastListEtag = { query: '', etag: '' };
               const busyUi = el('upload')?.disabled || listing?.drop_only
                 || el('previewModal')?.open || el('noteModal')?.open || el('voiceModal')?.open
                 || picked.size > 0 || document.activeElement === el('filter');
@@ -220,21 +225,30 @@ function sanitizeKey(raw) {
 // The key lives in this tab only, so a refresh does not ask for it again.
 function forget() {
   key = '';
+  request++;
+  current = '';
+  page = 0;
   sessionStorage.removeItem('jtKey');
+  if (location.hash) {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch {}
+  }
   clearTimeout(idleTimer);
   idleTimer = null;
   clearTimeout(typing);
   typing = null;
   clearTimeout(statusTimer);
   statusTimer = null;
+  clearTimeout(hashWorkerIdle);
+  hashWorkerIdle = null;
   clearInterval(countdownTimer);
   countdownTimer = null;
   catFilter = 'all';
   cancelled = true;
+  voiceStarting = false;
   stopHashing?.();
   if (hashWorker) { hashWorker.terminate(); hashWorker = null; }
   stopShareEvents();
-  listEtags.clear();
+  lastListEtag = { query: '', etag: '' };
   lastRenderedQuery = '';
   waveCache.clear();
   try { localStorage.removeItem(POS_KEY); } catch {}
@@ -250,6 +264,16 @@ function forget() {
   sentThisSession.length = 0;
   sentTotal = 0;
   listing = null;
+  for (const id of ['key', 'noteName', 'noteText', 'dropPrefix', 'filter', 'voiceName']) {
+    if (el(id)) el(id).value = '';
+  }
+  if (el('deep')) el('deep').checked = false;
+  for (const id of ['title', 'mode', 'count', 'status', 'progressLabel', 'rate', 'miniTitle', 'previewTitle', 'dropTarget']) {
+    if (el(id)) el(id).textContent = '';
+  }
+  if (el('crumbs')) el('crumbs').replaceChildren();
+  if (el('catBar')) { el('catBar').replaceChildren(); el('catBar').hidden = true; }
+  if (el('compBar')) { el('compBar').replaceChildren(); el('compBar').hidden = true; }
   if (el('retry')) { el('retry').hidden = true; el('retry').onclick = null; }
   if (el('rows')) el('rows').replaceChildren();
   if (el('failures')) el('failures').replaceChildren();
@@ -304,6 +328,7 @@ function render(data) {
   if (el('viewMode')) {
     el('viewMode').hidden = dropOnly;
     el('viewMode').textContent = shareView === 'grid' ? 'List' : 'Grid';
+    el('viewMode').setAttribute('aria-pressed', String(shareView === 'grid'));
   }
   if (el('catBar') && dropOnly) el('catBar').hidden = true;
   document.querySelector('.tools').hidden = dropOnly;
@@ -371,7 +396,7 @@ async function issueMediaUrl(path, signal) {
     if (res.status === 401) { forget(); return null; }
     if (!res.ok) return null;
     const data = await res.json();
-    if (!data.ticket) return null;
+    if (!key || !data.ticket) return null;
     const url = '/stream/' + data.ticket;
     if (ticketCache.size >= 128) ticketCache.delete(ticketCache.keys().next().value);
     ticketCache.set(path, { url, exp: Date.now() + ((data.ttl_secs || 900) * 1000) });
@@ -386,18 +411,25 @@ async function issueMediaUrl(path, signal) {
 
 let previewUrl = null, previewSeq = 0, previewAbort = null, previewCurrentPath = null;
 let previewVizStop = null;
+function clearGuestQr() {
+  const box = el('guestQrBox');
+  if (box) { box.replaceChildren(); box.hidden = true; }
+}
 function clearPreviewMedia() {
   previewVizStop?.();
   previewVizStop = null;
   previewAbort?.abort();
   previewAbort = null;
+  clearGuestQr();
   if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
   const body = el('previewBody');
   if (body) {
     body.querySelectorAll('audio,video').forEach(m => { try { m.pause(); m.removeAttribute('src'); m.load(); } catch {} });
     body.replaceChildren();
   }
-  if (el('previewCopy')) el('previewCopy').hidden = true;
+  if (el('previewCopy')) { el('previewCopy').hidden = true; el('previewCopy').onclick = null; }
+  if (el('previewDownload')) el('previewDownload').onclick = null;
+  if (el('previewGuest')) el('previewGuest').onclick = null;
 }
 function syncMediaSessionAfterPreview() {
   if (!el('miniPlayer')?.hidden && miniCurrentPath && el('miniAudio')) {
@@ -436,6 +468,7 @@ function closeMiniPlayer() {
   if (el('miniPrev')) el('miniPrev').hidden = true;
   if (el('miniNext')) el('miniNext').hidden = true;
   if (bar) bar.hidden = true;
+  document.body.classList.remove('has-mini');
   clearMediaSession();
 }
 function startMiniTrack(filePath, fileName, streamUrl, pos = 0, rate = 1, playing = true) {
@@ -445,6 +478,7 @@ function startMiniTrack(filePath, fileName, streamUrl, pos = 0, rate = 1, playin
   miniCurrentPath = filePath;
   el('miniTitle').textContent = fileName;
   el('miniPlayer').hidden = false;
+  document.body.classList.add('has-mini');
   const multi = miniQueue.length > 1;
   if (el('miniPrev')) el('miniPrev').hidden = !multi;
   if (el('miniNext')) el('miniNext').hidden = !multi;
@@ -591,7 +625,13 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
   canvas.className = 'audio-wave';
   canvas.width = 540;
   canvas.height = 58;
-  canvas.title = 'Click anywhere on the waveform to seek';
+  canvas.tabIndex = 0;
+  canvas.setAttribute('role', 'slider');
+  canvas.setAttribute('aria-label', 'Audio seek bar');
+  canvas.setAttribute('aria-valuemin', '0');
+  canvas.setAttribute('aria-valuemax', '100');
+  canvas.setAttribute('aria-valuenow', '0');
+  canvas.title = 'Click or use Left/Right arrows to seek';
   canvas.hidden = true;
   container.append(canvas);
   const g = canvas.getContext('2d');
@@ -603,6 +643,7 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
     canvas.hidden = false;
     g.clearRect(0, 0, canvas.width, canvas.height);
     const pct = audioEl.duration ? Math.min(1, Math.max(0, audioEl.currentTime / audioEl.duration)) : 0;
+    canvas.setAttribute('aria-valuenow', String(Math.round(pct * 100)));
     const w = canvas.width / peaks.length;
     for (let i = 0; i < peaks.length; i++) {
       const h = Math.max(4, peaks[i] * (canvas.height - 8));
@@ -616,6 +657,13 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
     const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     audioEl.currentTime = frac * audioEl.duration;
     renderWave();
+  });
+  canvas.addEventListener('keydown', e => {
+    if (!audioEl.duration) return;
+    if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); audioEl.currentTime = Math.max(0, audioEl.currentTime - 5); renderWave(); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 5); renderWave(); }
+    else if (e.key === 'Home') { e.preventDefault(); audioEl.currentTime = 0; renderWave(); }
+    else if (e.key === 'End') { e.preventDefault(); audioEl.currentTime = audioEl.duration; renderWave(); }
   });
   audioEl.addEventListener('timeupdate', renderWave);
   audioEl.addEventListener('loadedmetadata', renderWave);
@@ -768,6 +816,163 @@ function stepPreview(delta) {
 if (el('previewPrev')) el('previewPrev').onclick = () => stepPreview(-1);
 if (el('previewNext')) el('previewNext').onclick = () => stepPreview(1);
 
+function parseCsvRows(text, maxRows = 500) {
+  const rows = [];
+  let row = [], cell = '', inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inQuotes) {
+      if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+      else if (c === '"') inQuotes = false;
+      else cell += c;
+    } else if (c === '"') {
+      inQuotes = true;
+    } else if (c === ',') {
+      row.push(cell); cell = '';
+    } else if (c === '\r' || c === '\n') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(cell); cell = '';
+      if (row.some(x => x !== '')) rows.push(row);
+      row = [];
+      if (rows.length >= maxRows) break;
+    } else {
+      cell += c;
+    }
+  }
+  if ((cell !== '' || row.length) && rows.length < maxRows) {
+    row.push(cell);
+    if (row.some(x => x !== '')) rows.push(row);
+  }
+  return rows;
+}
+function renderImagePreview(container, src, file) {
+  const meta = document.createElement('div');
+  meta.className = 'preview-meta';
+  const info = document.createElement('span');
+  info.textContent = size(file.size);
+  const actions = document.createElement('div');
+  actions.className = 'preview-meta-actions';
+  let rot = 0;
+  const img = document.createElement('img');
+  img.src = src;
+  img.alt = file.path;
+  img.title = 'Click to toggle 1:1 zoom';
+  img.onclick = () => img.classList.toggle('zoomed');
+  img.onload = () => {
+    if (img.naturalWidth && img.naturalHeight) {
+      info.textContent = `${img.naturalWidth} × ${img.naturalHeight} · ${size(file.size)}`;
+    }
+  };
+  const rotBtn = document.createElement('button');
+  rotBtn.type = 'button';
+  rotBtn.textContent = 'Rotate 90°';
+  rotBtn.onclick = () => {
+    rot = (rot + 90) % 360;
+    img.style.transform = rot ? `rotate(${rot}deg)` : '';
+  };
+  actions.append(rotBtn);
+  if (navigator.clipboard?.write && window.ClipboardItem && !/\.svg$/i.test(file.path)) {
+    const cpBtn = document.createElement('button');
+    cpBtn.type = 'button';
+    cpBtn.textContent = 'Copy image';
+    cpBtn.onclick = async () => {
+      try {
+        const w = img.naturalWidth, h = img.naturalHeight;
+        if (!w || !h) return;
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(img, 0, 0);
+        const blob = await new Promise(res => c.toBlob(res, 'image/png'));
+        if (!blob) throw new Error('encode failed');
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        flashStatus('Image copied to clipboard.');
+      } catch {
+        flashStatus('Could not copy image to clipboard.', 3500);
+      }
+    };
+    actions.append(cpBtn);
+  }
+  meta.append(info, actions);
+  container.replaceChildren(meta, img);
+}
+async function createGuestLink(file, fileName, maxDownloads = null) {
+  const body = maxDownloads ? { path: file.path, ttl_secs: 3600, max_downloads: maxDownloads } : { path: file.path, ttl_secs: 3600 };
+  const res = await fetch('/guest-link', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    redirect: 'error',
+    body: JSON.stringify(body),
+  });
+  if (res.status === 401) { forget(); return; }
+  if (!res.ok) throw new Error(await res.text() || 'Could not create link');
+  const info = await res.json();
+  if (!key) return;
+  const link = location.origin + info.url;
+  const ticket = (info.url || '').split('/').pop() || '';
+  await copyText(link);
+  const modeNote = maxDownloads === 1 ? '1-time link (1 hour)' : '1-hour single-file link';
+  flashStatus(`Copied ${modeNote} for ${fileName} (folder key stays private).`, 4500);
+  const box = el('guestQrBox');
+  if (!box) return;
+  box.replaceChildren();
+  const svg = typeof window.qrSvg === 'function' ? window.qrSvg(link) : '';
+  if (svg) {
+    const qrWrap = document.createElement('div');
+    qrWrap.className = 'qr-svg';
+    qrWrap.setAttribute('aria-label', 'QR code for single-file link');
+    qrWrap.innerHTML = svg;
+    box.append(qrWrap);
+  }
+  const col = document.createElement('div');
+  col.className = 'qr-info';
+  const caption = document.createElement('small');
+  caption.textContent = maxDownloads === 1
+    ? 'Scan or share — expires after 1 download or 1 hour (folder key stays private).'
+    : 'Scan or share — valid for 1 hour for this file only (folder key stays private).';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.readOnly = true;
+  input.className = 'qr-url';
+  input.value = link;
+  input.setAttribute('aria-label', 'Single-file share URL');
+  input.onclick = () => input.select();
+  const acts = document.createElement('div');
+  acts.className = 'qr-actions';
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.textContent = 'Copy link';
+  copyBtn.onclick = async () => { await copyText(link); flashStatus('Link copied.'); };
+  const onceBtn = document.createElement('button');
+  onceBtn.type = 'button';
+  onceBtn.textContent = maxDownloads === 1 ? 'Multi-use (1h)' : '1-time link';
+  onceBtn.onclick = () => createGuestLink(file, fileName, maxDownloads === 1 ? null : 1).catch(e => flashStatus(e?.message || 'Could not create link', 4000));
+  const revokeBtn = document.createElement('button');
+  revokeBtn.type = 'button';
+  revokeBtn.textContent = 'Revoke';
+  revokeBtn.onclick = async () => {
+    if (!ticket) return;
+    try {
+      const r = await fetch('/guest-link/' + encodeURIComponent(ticket), {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer ' + key },
+        redirect: 'error',
+      });
+      if (r.status === 401) { forget(); return; }
+      clearGuestQr();
+      flashStatus('Share link revoked.');
+    } catch {
+      flashStatus('Could not revoke link.', 3500);
+    }
+  };
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.textContent = 'Hide';
+  closeBtn.onclick = clearGuestQr;
+  acts.append(copyBtn, onceBtn, revokeBtn, closeBtn);
+  col.append(caption, input, acts);
+  box.append(col);
+  box.hidden = false;
+}
 async function openPreview(file, kind) {
   const dlg = el('previewModal');
   if (!dlg) return download(file.path);
@@ -786,18 +991,7 @@ async function openPreview(file, kind) {
     el('previewGuest').hidden = !!listing?.drop_only;
     el('previewGuest').onclick = async () => {
       try {
-        const res = await fetch('/guest-link', {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-          redirect: 'error',
-          body: JSON.stringify({ path: file.path, ttl_secs: 3600 }),
-        });
-        if (res.status === 401) { forget(); return; }
-        if (!res.ok) throw new Error(await res.text() || 'Could not create link');
-        const info = await res.json();
-        const link = location.origin + info.url;
-        await copyText(link);
-        flashStatus(`Copied 1-hour single-file link for ${fileName} (folder key stays private).`, 4500);
+        await createGuestLink(file, fileName, null);
       } catch (err) {
         flashStatus(err?.message || 'Could not create share link', 4000);
       }
@@ -843,12 +1037,7 @@ async function openPreview(file, kind) {
           el('previewBody').replaceChildren(video, buildMediaControls(video, fileName, streamUrl, false, file.path));
           attachMediaSession(fileName, video);
         } else {
-          const img = document.createElement('img');
-          img.src = streamUrl;
-          img.alt = file.path;
-          img.title = 'Click to toggle 1:1 zoom';
-          img.onclick = () => img.classList.toggle('zoomed');
-          el('previewBody').replaceChildren(img);
+          renderImagePreview(el('previewBody'), streamUrl, file);
           // Prefetch the next raster image's ticket so stepping right is instantaneous.
           if (multi && pos >= 0) {
             const next = list[(pos + 1) % list.length];
@@ -870,9 +1059,65 @@ async function openPreview(file, kind) {
     if (kind === 'text') {
       const text = await res.text();
       if (seq !== previewSeq || !dlg.open) return;
+      const lineCount = text ? text.split(/\r?\n/).length : 0;
+      const meta = document.createElement('div');
+      meta.className = 'preview-meta';
+      const info = document.createElement('span');
+      info.textContent = `${lineCount} ${lineCount === 1 ? 'line' : 'lines'} · ${size(file.size)}`;
+      const actions = document.createElement('div');
+      actions.className = 'preview-meta-actions';
+      meta.append(info, actions);
       const pre = document.createElement('pre');
       pre.textContent = text;
-      el('previewBody').replaceChildren(pre);
+      const isCsv = /\.csv$/i.test(file.path);
+      if (isCsv) {
+        const csvRows = parseCsvRows(text, 500);
+        if (csvRows.length > 0) {
+          let tableMode = true;
+          const wrap = document.createElement('div');
+          wrap.className = 'csv-wrap';
+          const tbl = document.createElement('table');
+          tbl.className = 'csv-table';
+          const thead = document.createElement('thead');
+          const hr = document.createElement('tr');
+          for (const h of csvRows[0]) {
+            const th = document.createElement('th');
+            th.textContent = h;
+            hr.append(th);
+          }
+          thead.append(hr);
+          const tbody = document.createElement('tbody');
+          for (let r = 1; r < csvRows.length; r++) {
+            const tr = document.createElement('tr');
+            for (let c = 0; c < Math.max(csvRows[0].length, csvRows[r].length); c++) {
+              const td = document.createElement('td');
+              td.textContent = csvRows[r][c] ?? '';
+              tr.append(td);
+            }
+            tbody.append(tr);
+          }
+          tbl.append(thead, tbody);
+          wrap.append(tbl);
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.className = 'active';
+          toggle.textContent = 'Table view';
+          toggle.setAttribute('aria-pressed', 'true');
+          toggle.onclick = () => {
+            tableMode = !tableMode;
+            toggle.classList.toggle('active', tableMode);
+            toggle.textContent = tableMode ? 'Table view' : 'Raw text';
+            toggle.setAttribute('aria-pressed', String(tableMode));
+            el('previewBody').replaceChildren(meta, tableMode ? wrap : pre);
+          };
+          actions.append(toggle);
+          el('previewBody').replaceChildren(meta, wrap);
+        } else {
+          el('previewBody').replaceChildren(meta, pre);
+        }
+      } else {
+        el('previewBody').replaceChildren(meta, pre);
+      }
       previewUrl = URL.createObjectURL(new Blob([text], {type: 'text/plain;charset=utf-8'}));
       if (el('previewCopy')) {
         el('previewCopy').hidden = false;
@@ -902,12 +1147,7 @@ async function openPreview(file, kind) {
         video.controls = true;
         el('previewBody').replaceChildren(video);
       } else {
-        const img = document.createElement('img');
-        img.src = previewUrl;
-        img.alt = file.path;
-        img.title = 'Click to toggle 1:1 zoom';
-        img.onclick = () => img.classList.toggle('zoomed');
-        el('previewBody').replaceChildren(img);
+        renderImagePreview(el('previewBody'), previewUrl, file);
       }
     }
     el('previewDownload').onclick = () => {
@@ -949,8 +1189,13 @@ function renderCategories() {
   if (!bar) return;
   if (!listing || listing.drop_only) { bar.hidden = true; return; }
   const counts = { images: 0, docs: 0, media: 0, other: 0 };
+  const bytes = { images: 0, docs: 0, media: 0, other: 0 };
   for (const f of listing.entries) {
-    if (!f.dir) counts[fileCategory(f)]++;
+    if (!f.dir) {
+      const cat = fileCategory(f);
+      counts[cat]++;
+      bytes[cat] += f.size || 0;
+    }
   }
   const present = Object.entries(counts).filter(([, c]) => c > 0);
   if (present.length < 2) {
@@ -960,7 +1205,10 @@ function renderCategories() {
   }
   if (catFilter !== 'all' && !counts[catFilter]) catFilter = 'all';
   const labels = { images: 'Images', docs: 'Docs', media: 'Media', other: 'Other' };
-  const pills = [['all', 'All (' + listing.entries.length + ')'], ...present.map(([k, c]) => [k, labels[k] + ' (' + c + ')'])];
+  const pills = [
+    ['all', 'All (' + listing.entries.length + ')'],
+    ...present.map(([k, c]) => [k, `${labels[k]} (${c} · ${size(bytes[k])})`]),
+  ];
   bar.replaceChildren(...pills.map(([id, text]) => {
     const b = document.createElement('button');
     b.type = 'button';
@@ -1051,11 +1299,16 @@ function renderCompBar() {
     ['other', 'seg-other', 'Other'],
   ];
   bar.replaceChildren(...defs.filter(([k]) => totals[k] > 0).map(([k, cls, label]) => {
-    const seg = document.createElement('span');
-    seg.className = cls;
+    const seg = document.createElement('button');
+    seg.type = 'button';
+    seg.className = 'comp-seg ' + cls + (catFilter !== 'all' && catFilter !== k ? ' dim' : '');
     const pct = (totals[k] / sum) * 100;
     seg.style.flex = `${Math.max(1.5, pct)} 0 0`;
-    seg.title = `${label}: ${size(totals[k])} (${Math.round(pct)}%)`;
+    const tip = `${label}: ${size(totals[k])} (${Math.round(pct)}%) — click to filter`;
+    seg.title = tip;
+    seg.setAttribute('aria-label', tip);
+    seg.setAttribute('aria-pressed', String(catFilter === k));
+    seg.onclick = () => { catFilter = catFilter === k ? 'all' : k; draw(); };
     return seg;
   }));
   bar.hidden = false;
@@ -1102,6 +1355,7 @@ function draw() {
     const name = current ? file.path.slice(current.length + 1) : file.path;
     const item = document.createElement('div');
     item.className = 'item';
+    item.dataset.dir = file.dir ? '1' : '0';
     if (file.dir && listing.write) bindDropTarget(item, file.path);
     const pick = document.createElement('input');
     pick.type = 'checkbox';
@@ -1211,12 +1465,29 @@ function draw() {
         rows.append(row);
       }
     } else {
+      const box = document.createElement('div');
+      box.className = 'empty-box';
       const empty = document.createElement('p');
       empty.className = 'empty';
       empty.textContent = listing.drop_only
         ? 'Drop-only inbox — upload files, folders, or a text note above. Existing files stay private.'
         : term ? (el('deep').checked ? 'No matches here or in subfolders.' : 'No matches in this folder.') : 'No files to show in this folder.';
-      rows.append(empty);
+      box.append(empty);
+      if (term && !el('deep').checked && !listing.drop_only) {
+        const deepBtn = document.createElement('button');
+        deepBtn.type = 'button';
+        deepBtn.textContent = 'Search subfolders too →';
+        deepBtn.onclick = () => { el('deep').checked = true; restart(); };
+        box.append(deepBtn);
+      } else if (!term && listing.write && !listing.drop_only) {
+        const upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.className = 'primary';
+        upBtn.textContent = 'Upload files';
+        upBtn.onclick = () => el('picker').click();
+        box.append(upBtn);
+      }
+      rows.append(box);
     }
   }
   el('rows').replaceChildren(rows);
@@ -1299,7 +1570,7 @@ async function load(path, silent = false) {
     });
     const qKey = query.toString();
     const hdrs = { Authorization: 'Bearer ' + key };
-    const cachedTag = qKey === lastRenderedQuery ? listEtags.get(qKey) : null;
+    const cachedTag = qKey === lastRenderedQuery && lastListEtag.query === qKey ? lastListEtag.etag : null;
     if (cachedTag && listing && !el('browser').hidden) hdrs['If-None-Match'] = cachedTag;
     let res;
     try {
@@ -1307,16 +1578,21 @@ async function load(path, silent = false) {
     } catch {
       throw new Error('Cannot reach ' + location.host + ' — check that Tailscale is connected and jalantol serve is still running.');
     }
-    if (res.status === 401) { forget(); return; }
+    if (res.status === 401) {
+      const msg = (await res.text().catch(() => '')) || 'Invalid access key';
+      forget();
+      el('error').textContent = msg;
+      return;
+    }
     if (res.status === 304) {
       if (seq === request && !silent) el('status').textContent = '';
       return;
     }
     if (!res.ok) throw new Error(await res.text() || 'Connection failed');
     const etag = res.headers.get('etag');
-    if (etag) listEtags.set(qKey, etag);
     const data = await res.json();
-    if (seq !== request) return;
+    if (seq !== request || !key) return;
+    if (etag) lastListEtag = { query: qKey, etag };
     // The folder shrank under us: show its last page instead of an empty one.
     if (page && !data.entries.length) {
       page = Math.max(0, Math.ceil(data.total / perPage) - 1);
@@ -1364,7 +1640,17 @@ if (el('viewMode')) {
     shareView = shareView === 'grid' ? 'list' : 'grid';
     try { localStorage.jtShareView = shareView; } catch {}
     el('viewMode').textContent = shareView === 'grid' ? 'List' : 'Grid';
+    el('viewMode').setAttribute('aria-pressed', String(shareView === 'grid'));
     if (listing) draw();
+  };
+}
+if (el('drop')) {
+  el('drop').onclick = () => { if (!el('upload').disabled) el('picker').click(); };
+  el('drop').onkeydown = e => {
+    if ((e.key === 'Enter' || e.key === ' ') && !el('upload').disabled) {
+      e.preventDefault();
+      el('picker').click();
+    }
   };
 }
 el('upload').onclick = () => el('picker').click();
@@ -1414,7 +1700,7 @@ if (el('sendNote') && el('noteModal')) {
   };
 }
 // Studio-clean private Voice Note recorder (80 Hz rumble cut + compressor, Pause/Resume & Review).
-let voiceRec = null, voiceStream = null, voiceCtx = null, voiceRaf = 0, voiceClock = null;
+let voiceRec = null, voiceStream = null, voiceCtx = null, voiceRaf = 0, voiceClock = null, voiceStarting = false;
 let voiceCancelled = false, voiceElapsedMs = 0, voiceSegStart = 0, voiceBlob = null, voiceBlobUrl = null, voiceMime = 'audio/webm';
 function clearVoiceReview() {
   if (voiceBlobUrl) { URL.revokeObjectURL(voiceBlobUrl); voiceBlobUrl = null; }
@@ -1447,15 +1733,25 @@ function stopVoiceRecording(discard = false) {
   }
 }
 async function beginVoiceCapture() {
-  if (el('upload').disabled || !canRecordVoice()) return;
+  if (el('upload').disabled || !canRecordVoice() || voiceStarting || voiceRec) return;
+  voiceStarting = true;
   clearVoiceReview();
   stopVoiceHardware();
+  let stream;
   try {
-    voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch {
+    voiceStarting = false;
     flashStatus('Microphone permission denied or unavailable.', 4000);
     return;
   }
+  if (!key || !voiceStarting) {
+    stream.getTracks().forEach(t => t.stop());
+    voiceStarting = false;
+    return;
+  }
+  voiceStream = stream;
+  voiceStarting = false;
   const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
     .find(t => MediaRecorder.isTypeSupported?.(t)) || '';
   const chunks = [];
@@ -1618,9 +1914,20 @@ addEventListener('paste', event => {
 
 // The host verifies uploads against this hash. Reuse one Web Worker across
 // batches instead of spawning a new thread per file; Cancel terminates it.
-let hashWorker = null, stopHashing = null;
+let hashWorker = null, stopHashing = null, hashWorkerIdle = null;
+function scheduleHashWorkerIdle() {
+  clearTimeout(hashWorkerIdle);
+  hashWorkerIdle = setTimeout(() => {
+    if (hashWorker && !stopHashing) {
+      hashWorker.terminate();
+      hashWorker = null;
+    }
+  }, 30000);
+}
 function digest(file, progress) {
   if (!globalThis.Worker) return Promise.resolve(null);
+  clearTimeout(hashWorkerIdle);
+  hashWorkerIdle = null;
   return new Promise(resolve => {
     const worker = hashWorker || (hashWorker = new Worker('/hash-worker.js'));
     let done = false;
@@ -1630,6 +1937,7 @@ function digest(file, progress) {
       stopHashing = null;
       worker.onmessage = worker.onerror = null;
       if (kill) { worker.terminate(); hashWorker = null; }
+      else scheduleHashWorkerIdle();
       resolve(hash);
     };
     stopHashing = () => finish(null, true);
@@ -1885,6 +2193,7 @@ async function upload(files, dir) {
     }
     finally { active = null; el('rate').textContent = ''; }
   }
+  if (!key) return;
   el('cancel').hidden = el('progress').hidden = true;
   el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to /' + targetDir;
   const failBox = el('failures');
@@ -2015,7 +2324,8 @@ addEventListener('keydown', event => {
     const node = items[kbIdx];
     if (node) {
       event.preventDefault();
-      (node.querySelector('.row-action') || node.querySelector('.row'))?.click();
+      if (node.dataset.dir === '1') node.querySelector('.row')?.click();
+      else (node.querySelector('.row-action') || node.querySelector('.row'))?.click();
     }
   } else if (event.key === 'Backspace' && !typing && current) {
     event.preventDefault();

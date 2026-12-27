@@ -53,7 +53,11 @@ enum Action {
         scan: bool,
     },
     /// Run a quick health check: Tailscale, port 7433, stored keys, services and schedules.
-    Doctor,
+    Doctor {
+        /// Print as JSON (for monitors and scripts).
+        #[arg(long)]
+        json: bool,
+    },
     /// Measure latency and throughput to a Jalantol share (detects slow Tailscale relays).
     Ping {
         host: String,
@@ -65,7 +69,11 @@ enum Action {
     #[command(subcommand)]
     Key(KeyAction),
     /// List the syncs scheduled on this computer with `sync --schedule`.
-    Schedules,
+    Schedules {
+        /// Print as JSON (for monitors and scripts).
+        #[arg(long)]
+        json: bool,
+    },
     /// List, restore or empty a synced folder's .jalantol-trash.
     #[command(subcommand)]
     Trash(TrashAction),
@@ -128,18 +136,30 @@ enum Action {
         /// Show human-readable file sizes (e.g. 4.6 MB).
         #[arg(short = 'H', long)]
         human: bool,
+        /// List subfolders recursively.
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// Print as JSON (for scripts).
+        #[arg(long)]
+        json: bool,
     },
     /// Download a file to a new local file (use `-` to stream to stdout).
     Get {
         host: String,
         path: String,
         output: Option<PathBuf>,
+        /// Cap transfer speed (e.g. 10M, 500K, or 25 for 25 MB/s).
+        #[arg(long, value_name = "RATE", value_parser = server::parse_rate)]
+        limit: Option<u64>,
     },
     /// Upload one file without replacing an existing file (use `-` to read from stdin).
     Send {
         host: String,
         file: PathBuf,
         remote: Option<String>,
+        /// Cap transfer speed (e.g. 10M, 500K, or 25 for 25 MB/s).
+        #[arg(long, value_name = "RATE", value_parser = server::parse_rate)]
+        limit: Option<u64>,
     },
     /// Copy new files from the share into a local folder, recursively.
     Sync {
@@ -239,7 +259,12 @@ enum KeyAction {
 #[derive(Subcommand)]
 enum TrashAction {
     /// What is in FOLDER's trash, newest day first.
-    List { folder: PathBuf },
+    List {
+        folder: PathBuf,
+        /// Print as JSON (for scripts).
+        #[arg(long)]
+        json: bool,
+    },
     /// Put PATH back where it was, from the newest day that has it,
     /// or restore every non-conflicting file from --day YYYY-MM-DD or --all.
     Restore {
@@ -498,12 +523,12 @@ fn run(action: Action) -> Result<()> {
         #[cfg(feature = "drive")]
         Action::Drive(action) => drive::run(*action),
         Action::Devices { json, scan } => devices::show(json, scan),
-        Action::Doctor => doctor(),
+        Action::Doctor { json } => doctor(json),
         Action::Ping { host, json } => Peer::new(host)?.ping(json),
         Action::Key(action) => key_command(action),
-        Action::Schedules => list_schedules(),
+        Action::Schedules { json } => list_schedules(json),
         Action::Trash(action) => match action {
-            TrashAction::List { folder } => trash::list(&folder),
+            TrashAction::List { folder, json } => trash::list(&folder, json),
             TrashAction::Restore {
                 folder,
                 path,
@@ -699,9 +724,33 @@ fn run(action: Action) -> Result<()> {
             drop(_stop_event);
             result
         }
-        Action::Ls { host, path, human } => Peer::new(host)?.ls(&path, human),
-        Action::Get { host, path, output } => Peer::new(host)?.get(&path, output),
-        Action::Send { host, file, remote } => Peer::new(host)?.send(&file, remote),
+        Action::Ls {
+            host,
+            path,
+            human,
+            recursive,
+            json,
+        } => Peer::new(host)?.ls(&path, human, recursive, json),
+        Action::Get {
+            host,
+            path,
+            output,
+            limit,
+        } => {
+            let mut peer = Peer::new(host)?;
+            peer.set_limit(limit);
+            peer.get(&path, output)
+        }
+        Action::Send {
+            host,
+            file,
+            remote,
+            limit,
+        } => {
+            let mut peer = Peer::new(host)?;
+            peer.set_limit(limit);
+            peer.send(&file, remote)
+        }
         Action::Sync {
             host,
             folder,
@@ -902,8 +951,29 @@ fn friendly_interval(seconds: u64) -> String {
 }
 
 /// `jalantol schedules`: every scheduled sync, with its next and last run.
-fn list_schedules() -> Result<()> {
+fn list_schedules(json: bool) -> Result<()> {
     let all = schedule::list();
+    if json {
+        let items: Vec<serde_json::Value> = all
+            .iter()
+            .map(|job| {
+                let state = schedule::describe(&job.name).ok();
+                let last = runlog::last_outcome(&job.log);
+                serde_json::json!({
+                    "name": schedule::shown_name(&job.name),
+                    "host": job.host,
+                    "folder": server::shown(&job.folder),
+                    "every_seconds": job.every,
+                    "interval": friendly_interval(job.every),
+                    "state": state,
+                    "last_sync": last,
+                    "log": server::shown(&job.log),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&items)?);
+        return Ok(());
+    }
     if all.is_empty() {
         println!(
             "No syncs are scheduled on this computer. Add one with: jalantol sync HOST FOLDER --schedule 1h"
@@ -1085,39 +1155,16 @@ fn schedule_sync(
 
 /// One-shot health check for beginners: binary location, Tailscale, port 7433,
 /// stored keys, services and scheduled syncs.
-fn doctor() -> Result<()> {
-    println!(
-        "Jalantol {} ({}/{})",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
-        let shown = server::shown(&exe);
-        if service::fragile_exe(&exe) {
-            println!(
-                "  Binary:    {shown}  [WARN: temporary/Downloads folder — move to a permanent folder]"
-            );
-        } else {
-            println!("  Binary:    {shown}  [ok]");
-        }
-    }
+fn doctor(json: bool) -> Result<()> {
+    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    let exe_shown = exe.as_deref().map(server::shown);
+    let exe_fragile = exe.as_deref().is_some_and(service::fragile_exe);
     let ts_out = devices::tailscale().args(["ip", "-4"]).output();
     let ts_ip: Option<Ipv4Addr> = ts_out
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok());
-    match ts_ip {
-        Some(ip) => {
-            let peers = devices::online_count()
-                .map(|n| format!(" · {n} online peer{}", if n == 1 { "" } else { "s" }))
-                .unwrap_or_default();
-            println!("  Tailscale: connected ({ip}{peers})  [ok]");
-        }
-        None => println!(
-            "  Tailscale: not connected or CLI not installed  [hint: install & sign in at tailscale.com to share across devices]"
-        ),
-    }
+    let online_peers = ts_ip.and_then(|_| devices::online_count());
     let on_path = std::env::var_os("PATH").is_some_and(|p| {
         let bin = if cfg!(windows) {
             "jalantol.exe"
@@ -1126,6 +1173,85 @@ fn doctor() -> Result<()> {
         };
         std::env::split_paths(&p).any(|d| d.join(bin).is_file())
     });
+    let port_ip = ts_ip.unwrap_or(Ipv4Addr::LOCALHOST);
+    let port_7433_in_use = std::net::TcpListener::bind((port_ip, 7433)).is_err();
+    let keys = keystore::list();
+    let services = service::installed();
+    let tasks = schedule::list();
+    if json {
+        let mut ports = std::collections::HashSet::new();
+        let mut duplicate_port = None;
+        for s in &services {
+            if !ports.insert(s.port) {
+                duplicate_port = Some(s.port);
+                break;
+            }
+        }
+        let failing_schedules: Vec<serde_json::Value> = tasks
+            .iter()
+            .filter_map(|job| {
+                let last = runlog::last_outcome(&job.log)?;
+                (!last.starts_with("ok")).then(|| {
+                    serde_json::json!({
+                        "name": schedule::shown_name(&job.name),
+                        "host": job.host,
+                        "last_sync": last,
+                    })
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "binary": exe_shown,
+                "binary_fragile": exe_fragile,
+                "on_path": on_path,
+                "tailscale_ip": ts_ip.map(|ip| ip.to_string()),
+                "online_peers": online_peers,
+                "port_7433_bind": port_ip.to_string(),
+                "port_7433_in_use": port_7433_in_use,
+                "saved_keys": keys.len(),
+                "services": services.iter().map(|s| serde_json::json!({
+                    "name": s.name,
+                    "port": s.port,
+                    "listening": s.listening,
+                })).collect::<Vec<_>>(),
+                "duplicate_service_port": duplicate_port,
+                "scheduled_syncs": tasks.len(),
+                "failing_schedules": failing_schedules,
+            })
+        );
+        return Ok(());
+    }
+    println!(
+        "Jalantol {} ({}/{})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    if let Some(shown) = &exe_shown {
+        if exe_fragile {
+            println!(
+                "  Binary:    {shown}  [WARN: temporary/Downloads folder — move to a permanent folder]"
+            );
+        } else {
+            println!("  Binary:    {shown}  [ok]");
+        }
+    }
+    match ts_ip {
+        Some(ip) => {
+            let peers = online_peers
+                .map(|n| format!(" · {n} online peer{}", if n == 1 { "" } else { "s" }))
+                .unwrap_or_default();
+            println!("  Tailscale: connected ({ip}{peers})  [ok]");
+        }
+        None => println!(
+            "  Tailscale: not connected or CLI not installed  [hint: install & sign in at tailscale.com to share across devices]"
+        ),
+    }
     println!(
         "  PATH:      {}",
         if on_path {
@@ -1134,23 +1260,20 @@ fn doctor() -> Result<()> {
             "not on PATH  [hint: run with ./jalantol or install into a PATH folder]"
         }
     );
-    let port_busy = |ip: Ipv4Addr| std::net::TcpListener::bind((ip, 7433)).is_err();
     if let Some(ip) = ts_ip {
-        if port_busy(ip) {
+        if port_7433_in_use {
             println!("  Port 7433: in use on {ip} (a Jalantol share may already be running)");
         } else {
             println!("  Port 7433: available on {ip}  [ok]");
         }
-    } else if port_busy(Ipv4Addr::LOCALHOST) {
+    } else if port_7433_in_use {
         println!(
             "  Port 7433: in use on 127.0.0.1 (a local Jalantol share may already be running)"
         );
     } else {
         println!("  Port 7433: available on 127.0.0.1  [ok]");
     }
-    let keys = keystore::list();
     println!("  Saved keys: {} host(s)", keys.len());
-    let services = service::installed();
     if services.is_empty() {
         println!("  Share services: 0");
     } else {
@@ -1181,7 +1304,6 @@ fn doctor() -> Result<()> {
             }
         }
     }
-    let tasks = schedule::list();
     println!("  Scheduled syncs: {}", tasks.len());
     for job in &tasks {
         if let Some(last) = runlog::last_outcome(&job.log)

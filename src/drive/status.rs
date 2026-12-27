@@ -125,24 +125,46 @@ pub fn status_with(
         .query_row("SELECT v FROM meta WHERE k='health'", [], |r| r.get(0))
         .optional()?
         .unwrap_or_default();
-    // A held upload also leaves its schedule with an error: counted once.
-    let failing = db
-        .prepare("SELECT source,dest,error FROM schedules WHERE error!=''")?
+    let schedules = db
+        .prepare("SELECT id,source,dest,rule,next,error FROM schedules ORDER BY id")?
         .query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|(source, dest, _)| {
-            !held
-                .iter()
-                .any(|h| h["source"] == *source && h["dest"] == *dest)
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A held upload also leaves its schedule with an error: counted once.
+    let failing: Vec<(String, String, String)> = schedules
+        .iter()
+        .filter(|(_, source, dest, _, _, error)| {
+            !error.is_empty()
+                && !held
+                    .iter()
+                    .any(|h| h["source"] == *source && h["dest"] == *dest)
         })
-        .collect::<Vec<_>>();
+        .map(|(_, source, dest, _, _, error)| (source.clone(), dest.clone(), error.clone()))
+        .collect();
+    if !schedules.is_empty() {
+        say!("  Schedules ({}):", schedules.len());
+        for (id, source, dest, rule, next, error) in &schedules {
+            let label = if source.is_empty() {
+                dest.clone()
+            } else {
+                format!("{dest} / {source}")
+            };
+            let suffix = if error.is_empty() {
+                format!("next {}", when(*next))
+            } else {
+                format!("error: {error}")
+            };
+            say!("    #{id} {label} ({rule}) · {suffix}");
+        }
+    }
     if !health.is_empty() {
         say!("  Last Drive check failed: {health}");
     }
@@ -278,6 +300,17 @@ pub fn status_with(
             "failing_schedules": failing
                 .iter()
                 .map(|(source, dest, error)| json!({"source": source, "dest": dest, "error": error}))
+                .collect::<Vec<_>>(),
+            "schedules": schedules
+                .iter()
+                .map(|(id, source, dest, rule, next, error)| json!({
+                    "id": id,
+                    "source": source,
+                    "dest": dest,
+                    "rule": rule,
+                    "next": next,
+                    "error": if error.is_empty() { Value::Null } else { Value::String(error.clone()) },
+                }))
                 .collect::<Vec<_>>(),
             "tls_certs": tls_certs,
             "tls_error": tls_error,

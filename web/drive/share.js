@@ -43,11 +43,17 @@ function show(state) {
     : state.starting ? "Starting…" : "Not sharing";
   el("locked").hidden = !state.locked;
   if (state.locked) {
-    // Never keep the key in the page while locked.
+    // Never keep the key, local paths, or messages in the page while locked.
+    window.jtSound?.cancelSpeech?.();
     el("setup").hidden = el("running").hidden = true;
     el("url").value = el("key").value = "";
+    if (el("folder")) el("folder").value = "";
+    if (el("name")) el("name").textContent = "";
+    if (el("mode")) el("mode").textContent = "";
+    if (el("message")) el("message").textContent = "";
     el("key").type = "password";
     el("reveal").textContent = "Show";
+    el("reveal").setAttribute("aria-pressed", "false");
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
     if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
     resetShareTelemetry();
@@ -356,7 +362,7 @@ el("reveal").onclick = () => {
 };
 // Notice a share that stopped on its own (folder removed, Tailscale down),
 // and sample live transfer stats every 2 s while a share is actively visible.
-setInterval(() => { if (!busy && !document.hidden) refresh().catch(() => {}); }, 5000);
+setInterval(() => { if (!busy && !document.hidden && el("locked").hidden) refresh().catch(() => {}); }, 5000);
 setInterval(() => { if (!busy && !document.hidden && !el("running").hidden && el("locked").hidden) pollStats().catch(() => {}); }, 2000);
 // The window may come back from the tray after the desktop locked: hide the
 // key while away, and ask again the moment the page is seen, not 5 s later.
@@ -402,6 +408,7 @@ async function loadSharePresets() {
     del.type = "button";
     del.className = "preset-del";
     del.title = "Remove preset";
+    del.setAttribute("aria-label", "Remove preset " + base(p.folder || ""));
     del.textContent = "×";
     del.onclick = async () => {
       await invoke("delete_share_preset", { folder: p.folder }).catch(() => {});

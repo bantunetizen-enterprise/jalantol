@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::Response,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use base64::Engine;
 use http_body_util::BodyExt;
@@ -51,6 +51,7 @@ pub fn shown(path: &Path) -> String {
 pub const FEATURES: &str = "tree,range,resume,delta,small,trash,ping,media,events,guest";
 /// Scoped single-file media stream ticket limits.
 const MEDIA_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
+const MEDIA_TICKET_MAX_LIFE: Duration = Duration::from_secs(4 * 3600);
 const MEDIA_TICKET_CAP: usize = 256;
 /// Scoped single-file guest link limits (read-only download/preview without master key).
 const GUEST_TICKET_DEFAULT_SECS: u64 = 3600;
@@ -61,12 +62,15 @@ const GUEST_TICKET_CAP: usize = 128;
 struct MediaTicket {
     path: String,
     expires_at: Instant,
+    max_expires_at: Instant,
     last_used: Instant,
 }
 
 struct GuestTicket {
     path: String,
     expires_at: Instant,
+    max_downloads: Option<u32>,
+    downloads: u32,
 }
 
 /// Simple token-bucket rate limiter shared across active transfers (bytes/sec).
@@ -201,6 +205,7 @@ struct Share {
     media_tickets: std::sync::Mutex<HashMap<String, MediaTicket>>,
     guest_tickets: std::sync::Mutex<HashMap<String, GuestTicket>>,
     events: broadcast::Sender<String>,
+    shutdown: Arc<tokio::sync::Notify>,
     limiter: Option<Arc<RateLimiter>>,
     idle: Duration,
 }
@@ -306,6 +311,7 @@ pub async fn serve(
         media_tickets: Default::default(),
         guest_tickets: Default::default(),
         events: broadcast::channel(64).0,
+        shutdown: Arc::new(tokio::sync::Notify::new()),
         limiter: opts.rate_limit.map(|bps| Arc::new(RateLimiter::new(bps))),
         idle: Duration::from_secs(idle),
     });
@@ -400,6 +406,12 @@ pub async fn serve(
             }),
         )
         .route(
+            "/qr.js",
+            get(async |h: HeaderMap| {
+                web::asset(&h, "text/javascript", include_str!("../web/drive/qr.js"))
+            }),
+        )
+        .route(
             "/style.css",
             get(async |h: HeaderMap| web::asset(&h, "text/css", include_str!("../web/style.css"))),
         )
@@ -435,10 +447,13 @@ pub async fn serve(
         .route("/media-ticket", post(issue_media_ticket))
         .route("/stream/{ticket}", get(stream_ticket))
         .route("/guest-link", post(issue_guest_link))
+        .route("/guest-links", get(list_guest_links))
+        .route("/guest-link/{ticket}", delete(revoke_guest_link))
         .route("/g/{ticket}", get(guest_download))
         .layer(web::compression())
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state.clone());
+    let stop_events = state.shutdown.clone();
     let stop = async move {
         if let Some(once) = once_notify {
             tokio::select! {
@@ -450,6 +465,7 @@ pub async fn serve(
         } else {
             shutdown.await;
         }
+        stop_events.notify_waiters();
     };
     run(listener, app, stop).await;
     sweeper.abort();
@@ -530,6 +546,7 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Result<Resp
             req.uri().path(),
             "/" | "/app.js"
                 | "/hash-worker.js"
+                | "/qr.js"
                 | "/style.css"
                 | "/tokens.css"
                 | "/components.css"
@@ -651,6 +668,7 @@ async fn ping(Query(q): Query<Params>) -> Response {
 /// Authenticated Server-Sent Events stream for live folder & stats updates.
 async fn share_events(State(s): State<Shared>) -> Response {
     let mut rx = s.events.subscribe();
+    let shutdown = s.shutdown.clone();
     let (tx, stream_rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(16);
     tokio::spawn(async move {
         if tx
@@ -660,32 +678,35 @@ async fn share_events(State(s): State<Shared>) -> Response {
         {
             return;
         }
+        let mut ping = tokio::time::interval(Duration::from_secs(25));
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await;
         loop {
-            match tokio::time::timeout(Duration::from_secs(25), rx.recv()).await {
-                Ok(Ok(payload)) => {
-                    let frame = format!("data: {payload}\n\n");
-                    if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+            tokio::select! {
+                () = tx.closed() => break,
+                () = shutdown.notified() => break,
+                _ = ping.tick() => {
+                    if tx.send(Ok(Bytes::from_static(b": ping\n\n"))).await.is_err() {
                         break;
                     }
                 }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                    if tx
-                        .send(Ok(Bytes::from_static(b"data: {\"kind\":\"refresh\"}\n\n")))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                msg = rx.recv() => match msg {
+                    Ok(payload) => {
+                        let frame = format!("data: {payload}\n\n");
+                        if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                            break;
+                        }
                     }
-                }
-                Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                Err(_) => {
-                    if tx
-                        .send(Ok(Bytes::from_static(b": ping\n\n")))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if tx
+                            .send(Ok(Bytes::from_static(b"data: {\"kind\":\"refresh\"}\n\n")))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
@@ -869,6 +890,7 @@ async fn issue_media_ticket(
             MediaTicket {
                 path: verified_path,
                 expires_at: now + MEDIA_TICKET_TTL,
+                max_expires_at: now + MEDIA_TICKET_MAX_LIFE,
                 last_used: now,
             },
         );
@@ -899,9 +921,9 @@ async fn stream_ticket(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match map.get_mut(&ticket) {
-            Some(entry) if entry.expires_at > now => {
+            Some(entry) if entry.expires_at > now && entry.max_expires_at > now => {
                 entry.last_used = now;
-                entry.expires_at = now + MEDIA_TICKET_TTL;
+                entry.expires_at = (now + MEDIA_TICKET_TTL).min(entry.max_expires_at);
                 entry.path.clone()
             }
             Some(_) => {
@@ -920,6 +942,7 @@ async fn stream_ticket(
         method == axum::http::Method::HEAD,
         Some(mime),
         false,
+        false,
     )
     .await
 }
@@ -928,6 +951,7 @@ async fn stream_ticket(
 struct GuestLinkRequest {
     path: String,
     ttl_secs: Option<u64>,
+    max_downloads: Option<u32>,
 }
 
 /// Issues a short-lived, single-file, read-only guest link (`/g/{ticket}`) so a
@@ -943,6 +967,7 @@ async fn issue_guest_link(
         .ttl_secs
         .unwrap_or(GUEST_TICKET_DEFAULT_SECS)
         .clamp(GUEST_TICKET_MIN_SECS, GUEST_TICKET_MAX_SECS);
+    let max_downloads = body.max_downloads.filter(|&n| n > 0);
     let share = s.clone();
     let path = body.path;
     let verified_path = blocking(move || {
@@ -973,6 +998,8 @@ async fn issue_guest_link(
             GuestTicket {
                 path: verified_path.clone(),
                 expires_at: now + Duration::from_secs(ttl_secs),
+                max_downloads,
+                downloads: 0,
             },
         );
     }
@@ -980,8 +1007,49 @@ async fn issue_guest_link(
         "ticket": ticket,
         "path": verified_path,
         "ttl_secs": ttl_secs,
+        "max_downloads": max_downloads,
         "url": format!("/g/{ticket}"),
     })))
+}
+
+async fn list_guest_links(State(s): State<Shared>) -> Json<serde_json::Value> {
+    let now = Instant::now();
+    let mut map = s
+        .guest_tickets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.retain(|_, v| v.expires_at > now);
+    let items: Vec<serde_json::Value> = map
+        .iter()
+        .map(|(ticket, v)| {
+            serde_json::json!({
+                "ticket": ticket,
+                "path": v.path,
+                "expires_in_secs": v.expires_at.saturating_duration_since(now).as_secs(),
+                "downloads": v.downloads,
+                "max_downloads": v.max_downloads,
+                "url": format!("/g/{ticket}"),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "links": items }))
+}
+
+async fn revoke_guest_link(
+    State(s): State<Shared>,
+    AxumPath(ticket): AxumPath<String>,
+) -> StatusCode {
+    let removed = s
+        .guest_tickets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&ticket)
+        .is_some();
+    if removed {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 async fn guest_download(
@@ -997,14 +1065,35 @@ async fn guest_download(
     if ticket.len() != 48 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(DENIED);
     }
+    let is_head = method == axum::http::Method::HEAD;
     let path = {
         let now = Instant::now();
         let mut map = s
             .guest_tickets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match map.get(&ticket) {
-            Some(entry) if entry.expires_at > now => entry.path.clone(),
+        match map.get_mut(&ticket) {
+            Some(entry) if entry.expires_at > now => {
+                if !is_head {
+                    if let Some(max) = entry.max_downloads {
+                        if entry.downloads >= max {
+                            map.remove(&ticket);
+                            return Err(DENIED);
+                        }
+                        entry.downloads += 1;
+                    } else {
+                        entry.downloads = entry.downloads.saturating_add(1);
+                    }
+                }
+                let p = entry.path.clone();
+                if entry
+                    .max_downloads
+                    .is_some_and(|max| entry.downloads >= max)
+                {
+                    map.remove(&ticket);
+                }
+                p
+            }
             Some(_) => {
                 map.remove(&ticket);
                 return Err(DENIED);
@@ -1017,16 +1106,10 @@ async fn guest_download(
         .inline
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "yes"))
-        .then(|| media_mime(&path));
-    stream_inner(
-        s,
-        path,
-        headers,
-        method == axum::http::Method::HEAD,
-        inline,
-        false,
-    )
-    .await
+        .then(|| media_mime(&path))
+        .filter(|&m| m != "application/octet-stream");
+    // Guest link access always counts as a real download (never bypasses --once).
+    stream_inner(s, path, headers, is_head, inline, false, true).await
 }
 
 async fn download(
@@ -1223,7 +1306,7 @@ async fn stream(
     let hash_on_demand = !(headers.contains_key(header::RANGE)
         && !headers.contains_key(header::IF_MATCH)
         && !headers.contains_key(header::IF_RANGE));
-    stream_inner(s, path, headers, head_only, None, hash_on_demand).await
+    stream_inner(s, path, headers, head_only, None, hash_on_demand, true).await
 }
 
 async fn stream_inner(
@@ -1233,6 +1316,7 @@ async fn stream_inner(
     head_only: bool,
     inline_mime: Option<&'static str>,
     hash_on_demand: bool,
+    count_download: bool,
 ) -> Result<Response, Failure> {
     if s.drop_only {
         return Err(DROP_ONLY);
@@ -1304,7 +1388,7 @@ async fn stream_inner(
     let reached_eof = start.saturating_add(count) == len;
     let idle = stats_share.idle;
     let handle = tokio::runtime::Handle::current();
-    let is_download = inline_mime.is_none();
+    let is_download = count_download;
     spawn_blocking(move || {
         let (completed, delivered) = pump_limited(
             file,
@@ -1597,6 +1681,9 @@ async fn upload(
     body: Body,
 ) -> Result<StatusCode, Failure> {
     writable(&s)?;
+    if s.drop_only && q.old.is_some() {
+        return Err(DROP_ONLY);
+    }
     let size = declared(&headers)?;
     // A resumable part is one piece of a large file, however short it is.
     let slots = if q.offset.is_none() && size < crate::files::SMALL {
@@ -1817,6 +1904,9 @@ async fn delta(
     body: Body,
 ) -> Result<StatusCode, Failure> {
     writable(&s)?;
+    if s.drop_only {
+        return Err(DROP_ONLY);
+    }
     let _permit = s
         .uploads
         .clone()

@@ -25,8 +25,12 @@ fn redact(result: &mut Value) {
     }
     result["info"]["held"] = json!([]);
     result["info"]["source"] = json!("");
+    result["info"]["health"] = json!("");
     result["info"]["readonly"] = json!(true);
     result["last"] = json!("");
+    result["proven"] = Value::Null;
+    result["kit"] = Value::Null;
+    result["next"] = Value::Null;
 }
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().context("missing request field")
@@ -742,6 +746,23 @@ async fn api(
         }
     }
     let hub = s.hub.clone();
+    // Ensure a cancelled/disconnected HTTP request clears its pending idempotency
+    // slot immediately instead of wedging the key for 10 minutes.
+    struct IdemGuard {
+        hub: Arc<Hub>,
+        key: Option<String>,
+    }
+    impl Drop for IdemGuard {
+        fn drop(&mut self) {
+            if let Some(k) = self.key.take() {
+                self.hub.runtime.replies.lock().unwrap().remove(&k);
+            }
+        }
+    }
+    let mut idem_guard = IdemGuard {
+        hub: hub.clone(),
+        key: idem,
+    };
     let result = tokio::task::spawn_blocking(move || {
         if peer {
             s.hub
@@ -754,20 +775,17 @@ async fn api(
     .await;
     let body = match result {
         Ok(Ok(v)) => {
-            if let Some(key) = &idem {
+            if let Some(key) = idem_guard.key.take() {
                 hub.runtime
                     .replies
                     .lock()
                     .unwrap()
-                    .insert(key.clone(), (Instant::now(), Some(v.clone())));
+                    .insert(key, (Instant::now(), Some(v.clone())));
             }
             v
         }
         failed => {
-            // Errors are not remembered: a retry runs the operation again.
-            if let Some(key) = &idem {
-                hub.runtime.replies.lock().unwrap().remove(key);
-            }
+            // Errors are not remembered: IdemGuard drops and removes the pending key.
             match failed {
                 Ok(Err(e)) => json!({"error":e.to_string()}),
                 _ => json!({"error":"Operation failed"}),

@@ -242,6 +242,11 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Reclaim unused SQLite pages and truncate the WAL file of a stopped device catalog.
+    Vacuum {
+        #[arg(long)]
+        device: String,
+    },
     /// List uploads the ransomware guard is holding, or let one through once.
     Holds {
         #[arg(long)]
@@ -1162,6 +1167,15 @@ pub fn run(action: Action) -> Result<()> {
                     google.as_ref(),
                     json,
                 )?
+            );
+            return Ok(());
+        }
+        Action::Vacuum { device } => {
+            validate_device(&device)?;
+            let vault = auth::vault(false)?;
+            println!(
+                "{}",
+                reliability::vacuum_cli(&base.join(&device), &vault, &device)?
             );
             return Ok(());
         }

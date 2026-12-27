@@ -5,11 +5,46 @@ Release notes for each tagged version. Older releases are described on the
 
 ## Unreleased
 
+### Security, leaks & reliability
+
+- Hardened `drop_only` shares to reject conditional overwrites (`PUT /file?old=`)
+  and delta patches (`POST /delta`) with `403 Forbidden`, enforced `--once` and
+  `max_downloads` on inline guest downloads, and restricted `?inline=1` to safe
+  preview MIME types.
+- Added absolute 4-hour lifetime caps (`MEDIA_TICKET_MAX_LIFE`) on sliding
+  `/media-ticket` sessions, plus `GET /guest-links`, `DELETE /guest-link/{ticket}`
+  revocation, and `max_downloads` limits on guest links.
+- Added graceful shutdown wakeup (`Notify`) and instant client-disconnect
+  detection (`tx.closed()`) to SSE `GET /events` so `jalantol serve` shuts down
+  immediately even with open browser tabs.
+- Fixed Web Share `401` login error reporting (`#error`), wiped all session DOM
+  state, hash URLs, and timers on `forget()`, bounded ETag caching, guarded
+  `getUserMedia` cancellation races, and added 30s idle Web Worker termination.
+- Hardened Desktop lock-screen isolation (`desktop/src/main.rs`, `share.js`,
+  `sync.js`, `setup.js`, `drive.js`): scrubbed local paths, notice text, ports,
+  and `/g/` / `/stream/` secret segments from redacted output and locked IPC
+  responses, cleared secret inputs & cached sync results on lock, cancelled
+  speech synthesis on lock/unload, and moved `Sharing` drop off the Supervisor
+  mutex.
+- Hardened Drive agent reliability (`src/drive/`): redacted `proven`, `kit`,
+  `info.health`, and `next` in read-only views, released idempotency slots on
+  cancelled requests via an RAII guard, cleaned up stale `restore-test-*` trees
+  and deduplicated `.jtref` markers on retention/prune, prevented `cloud_plan`
+  wedging on externally modified files, added transient accept-error backoff on
+  mTLS listeners, normalized Windows environment variable lookups, removed
+  synchronous `flush_log()` from read-only `insights()`, and switched remaining
+  Drive hash paths to 1 MiB buffered reads and streaming kit fetches.
+
 ### Performance & system design
 
-- Reused per-worker `256 KiB` hashing buffers in `files::hash_jobs()` and a
-  single frame buffer in `drive::transfer::recover()`, eliminating per-file and
-  per-8 MiB-frame heap zero-fills on large scans and restores.
+- Reused per-worker `256 KiB` hashing buffers in `files::hash_jobs()`, a
+  reusable chunk buffer in `client::download_delta()`, and a single frame buffer
+  in `drive::transfer::recover()`, eliminating repeated multi-MiB heap
+  allocations on large scans, delta downloads, and restores.
+- Added `jalantol ls --recursive --json`, `jalantol get/send --limit RATE`,
+  `jalantol doctor --json`, `jalantol schedules --json`,
+  `jalantol trash list --json`, `jalantol drive vacuum --device NAME`, and
+  schedule ID listings in `jalantol drive status`.
 - Added an ASCII fast path to natural filename sorting and weak `ETag` /
   `304 Not Modified` revalidation on paged `GET /list` responses.
 - Added authenticated real-time Server-Sent Events (`GET /events`) on
@@ -26,6 +61,20 @@ Release notes for each tagged version. Older releases are described on the
 
 ### Web share UI, voice & audio
 
+- Added inline **QR code**, **1-time link**, and **Revoke** controls to the
+  Preview **Share link** popover (powered by offline `/qr.js`).
+- Made **Folder Composition Bar** segments clickable filters, added per-category
+  byte totals to category pills, added **smart empty states** ("Search
+  subfolders too →" and inline "Upload files"), made the drop zone clickable,
+  and fixed `Enter` on keyboard-focused folders to open folders instead of
+  downloading ZIPs.
+- Enhanced **Image** previews with pixel dimensions, **Rotate 90°**, and **Copy
+  image**, and enhanced **Text / CSV** previews with line counts and a
+  **Table view / Raw text** toggle for `.csv` files.
+- Improved accessibility and layout: added keyboard seeking (`Left`/`Right`/
+  `Home`/`End`) on the audio waveform scrubber, bottom padding when the
+  Mini-Player is visible, mobile header wrapping, and proper `aria-pressed` /
+  `aria-expanded` / `:focus-visible` states across Web Share and Desktop UI.
 - Added **Auto / Dark / Light** theme switcher and **Compact** layout toggle in
   the Web Share header, `Shift+Click` range checkbox selection, drag-and-drop
   directly onto subfolder rows and breadcrumbs, a proportional **Folder
@@ -38,13 +87,17 @@ Release notes for each tagged version. Older releases are described on the
   sending.
 - Upgraded the Web Share audio player with a **Voice boost** speech-clarity EQ
   toggle (`110 Hz` cut + `+4.5 dB` @ `2.8 kHz` + compressor), clickable
-  **Waveform Scrubber** (`<= 15 MB`), automatic **Playback Resume** memory for
+  **Waveform Scrubber** (`<= 8 MB`), automatic **Playback Resume** memory for
   long tracks (`> 2 min`), and one-click **Copy timestamp** / **Note @ time**.
 - Added one-click **Share link** (1-hour single-file guest link) in the Preview
   modal and live SSE arrival notifications.
 
 ### Desktop app
 
+- Added a collapsed **"Can't connect from your phone?"** 3-step self-check on
+  the Share screen, a Show/Hide toggle + key sanitization on the Drive owner
+  login field, and platform-aware shortcut hints (`⌘K` on macOS, `Ctrl K` on
+  Windows/Linux).
 - Added **Speed limit** selectors (`Unlimited`, `5`, `15`, `50 MB/s`) on both
   Share and Sync pages (persisted in saved settings and presets).
 - Added lightweight inline SVG **throughput sparklines** on Share and Sync, a

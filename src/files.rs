@@ -1831,13 +1831,13 @@ pub fn chunks(path: &Path) -> Result<(Chunks, Stamp)> {
     Ok((chunks, before))
 }
 
-/// Read exactly `len` bytes at `offset`.
-pub fn read_at(file: &mut File, offset: u64, len: u64) -> Result<Vec<u8>> {
+/// Read exactly `len` bytes at `offset` into a reusable buffer `buf`.
+pub fn read_at_into(file: &mut File, offset: u64, len: u64, buf: &mut Vec<u8>) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0; usize::try_from(len).context("chunk too large")?];
-    file.read_exact(&mut buf)?;
-    Ok(buf)
+    buf.resize(usize::try_from(len).context("chunk too large")?, 0);
+    file.read_exact(buf)?;
+    Ok(())
 }
 
 #[cfg(test)]

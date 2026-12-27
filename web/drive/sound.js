@@ -11,14 +11,18 @@
     }, 15000);
     return ctx;
   }
+  function cancelSpeech() {
+    try { window.speechSynthesis?.cancel(); } catch {}
+  }
   addEventListener("pagehide", () => {
     clearTimeout(idle);
+    cancelSpeech();
     if (ctx && ctx.state !== "closed") ctx.close().catch(() => {});
     ctx = null;
   });
   for (const ev of ["pointerdown", "keydown"]) {
     addEventListener(ev, () => {
-      if (ctx?.state === "suspended") ctx.resume().catch(() => {});
+      if (localStorage.jtSound === "1" && ctx?.state === "suspended") ctx.resume().catch(() => {});
     }, { passive: true });
   }
   function schedule(c, kind) {
@@ -42,6 +46,7 @@
     }
   }
   window.jtSound = {
+    cancelSpeech,
     play(kind = "complete", speech = "", force = false) {
       if (force || localStorage.jtSound === "1") {
         const c = ensure();

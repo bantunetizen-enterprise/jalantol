@@ -328,8 +328,24 @@ pub(super) async fn serve(
     routes: axum::Router,
 ) -> Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut backoff = Duration::from_millis(50);
+    let mut logged = None::<Instant>;
     loop {
-        let (tcp, addr) = listener.accept().await?;
+        let (tcp, addr) = match listener.accept().await {
+            Ok(pair) => {
+                backoff = Duration::from_millis(50);
+                pair
+            }
+            Err(e) => {
+                if logged.is_none_or(|at| at.elapsed() > Duration::from_secs(60)) {
+                    eprintln!("Peer TLS accept failed: {e}");
+                    logged = Some(Instant::now());
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+                continue;
+            }
+        };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             continue;
         };

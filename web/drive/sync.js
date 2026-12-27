@@ -236,15 +236,35 @@ async function refresh() {
   el("setup").hidden = state.locked;
   el("result").hidden = state.locked || !hasResult;
   if (state.locked) {
+    window.jtSound?.cancelSpeech?.();
     el("status").textContent = "Locked";
     el("key").value = "";
+    hideSyncKey();
+    if (el("host")) el("host").value = "";
+    if (el("folder")) el("folder").value = "";
+    if (el("message")) el("message").textContent = "";
+    if (el("output")) el("output").textContent = "";
+    if (el("resultTitle")) el("resultTitle").textContent = "";
+    if (el("safetyBanner")) { el("safetyBanner").textContent = ""; el("safetyBanner").hidden = true; }
+    if (el("conflicts")) el("conflicts").replaceChildren();
+    if (el("bulkConflicts")) { el("bulkConflicts").replaceChildren(); el("bulkConflicts").hidden = true; }
+    if (el("syncChips")) { el("syncChips").replaceChildren(); el("syncChips").hidden = true; }
+    if (el("trashList")) el("trashList").replaceChildren();
+    if (el("trashActions")) el("trashActions").replaceChildren();
+    if (el("progress")) el("progress").textContent = "";
+    if (el("keyState")) el("keyState").textContent = "";
+    if (el("scheduleState")) el("scheduleState").textContent = "";
     if (el("linkState")) el("linkState").textContent = "";
     if (el("compareModal")?.open) el("compareModal").close();
+    if (el("compareTitle")) el("compareTitle").textContent = "";
     if (el("compareLocal")) el("compareLocal").textContent = "";
     if (el("compareRemote")) el("compareRemote").textContent = "";
     if (el("compareMeta")) el("compareMeta").replaceChildren();
+    if (el("compareOnlyDiff")) el("compareOnlyDiff").onchange = null;
     if (el("syncPresets")) { el("syncPresets").replaceChildren(); el("syncPresets").hidden = true; }
     if (el("tailscaleHosts")) el("tailscaleHosts").replaceChildren();
+    hasResult = false;
+    shown = false;
     return;
   }
   loadSyncPresets();
@@ -524,6 +544,7 @@ async function loadSyncPresets() {
     del.type = "button";
     del.className = "preset-del";
     del.title = "Remove preset";
+    del.setAttribute("aria-label", `Remove preset ${p.host} ${folderBase}`);
     del.textContent = "×";
     del.onclick = async () => {
       await invoke("delete_sync_preset", { host: p.host, folder: p.folder }).catch(() => {});

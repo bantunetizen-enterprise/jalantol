@@ -71,7 +71,7 @@ input[type="checkbox"] {
 select {
   cursor: pointer;
 }
-:is(button, input, select, summary, a):focus-visible {
+:is(button, input, select, textarea, summary, a, [tabindex]):focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 2px;
 }

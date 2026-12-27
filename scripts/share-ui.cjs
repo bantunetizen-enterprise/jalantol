@@ -37,6 +37,7 @@ function tinyWav() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jalantol-share-ui-"));
   const key = crypto.randomBytes(24).toString("hex");
   fs.writeFileSync(path.join(dir, "readme.txt"), "hello from share ui");
+  fs.writeFileSync(path.join(dir, "metrics.csv"), "name,score\nalpha,98\nbeta,87\n");
   fs.writeFileSync(path.join(dir, "pixel.png"), PNG_1X1);
   fs.writeFileSync(
     path.join(dir, "icon.svg"),
@@ -92,13 +93,22 @@ function tinyWav() {
     assert(await page.evaluate(() => document.body.classList.contains("compact")));
     await page.click("#compactBtn");
 
-    // Category filter pills & Folder Composition bar render and filter cleanly.
+    // Category filter pills & clickable Folder Composition bar filter cleanly.
     await page.waitForSelector("#catBar:not([hidden])");
     await page.waitForSelector("#compBar:not([hidden])");
     await page.click("#catBar button:has-text('Media')");
     assert.equal(await page.locator("#rows .item").count(), 2);
-    await page.click("#catBar button:has-text('All')");
-    assert.equal(await page.locator("#rows .item").count(), 6);
+    await page.click("#compBar button.seg-doc");
+    assert.equal(await page.locator("#rows .item").count(), 2);
+    await page.click("#compBar button.seg-doc");
+    assert.equal(await page.locator("#rows .item").count(), 7);
+
+    // Keyboard J + Enter on focused folder opens the folder (never downloads ZIP).
+    await page.keyboard.press("j");
+    await page.keyboard.press("Enter");
+    await page.locator("#rows .item").getByText("nested.txt").waitFor();
+    await page.click('#crumbs button:has-text("Home")');
+    await page.locator("#rows .item").getByText("readme.txt").waitFor();
 
     // Navigating A -> B -> A -> B must always render B (never get stuck on A via ETag 304).
     await page.locator('#rows .item:has-text("sub") .row').click();
@@ -118,12 +128,27 @@ function tinyWav() {
     await page.click("#viewMode");
     await page.waitForSelector("#rows:not(.grid-view)");
 
-    // Text preview shows file contents, Guest share link button, and Copy button.
+    // Text preview shows file contents, Share link QR popover + Revoke, and Copy button.
     await page.locator('#rows .item:has-text("readme.txt") .row-action').click();
     await page.waitForSelector("#previewModal[open]");
     await page.locator("#previewBody pre").getByText("hello from share ui").waitFor();
     assert(await page.locator("#previewCopy").isVisible());
     assert(await page.locator("#previewGuest").isVisible());
+    await page.click("#previewGuest");
+    await page.waitForSelector("#guestQrBox:not([hidden])");
+    await page.waitForSelector("#guestQrBox .qr-svg svg");
+    await page.click('#guestQrBox button:has-text("Revoke")');
+    await page.waitForSelector("#guestQrBox[hidden]", { state: "attached" });
+    await page.click("#previewClose");
+    await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
+
+    // CSV preview renders a structured HTML table and toggles cleanly to raw text.
+    await page.locator('#rows .item:has-text("metrics.csv") .row-action').click();
+    await page.waitForSelector("#previewModal[open]");
+    await page.waitForSelector("#previewBody table.csv-table");
+    await page.locator("#previewBody table.csv-table td").getByText("alpha").waitFor();
+    await page.click('#previewBody button:has-text("Table view")');
+    await page.waitForSelector("#previewBody pre");
     await page.click("#previewClose");
     await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
 

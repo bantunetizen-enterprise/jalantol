@@ -20,8 +20,13 @@ function prefill() {
 let view = localStorage.jtView || "list",
   logFilter = "",
   onlyFav = false;
-const remembered = (k) => JSON.parse(localStorage.getItem("jt" + k) || "[]");
-const remember = (k, items) => localStorage.setItem("jt" + k, JSON.stringify(items.slice(0, 100)));
+const remembered = (k) => {
+  try { const v = JSON.parse(localStorage.getItem("jt" + k) || "[]"); return Array.isArray(v) ? v : []; }
+  catch { return []; }
+};
+const remember = (k, items) => {
+  try { localStorage.setItem("jt" + k, JSON.stringify(items.slice(0, 100))); } catch {}
+};
 const idFor = (j) => j.device + ":" + j.id;
 const onlineDevices = () => devices.filter((d) => !d.offline);
 const allJobs = (key) => devices.flatMap((d) => (d[key] || []).map((j) => ({ ...j, device: d.device })));
@@ -847,7 +852,9 @@ function download(name, data) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([data], { type: "text/plain" }));
   a.download = name;
+  document.body.append(a);
   a.click();
+  a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 function csv(items) {

@@ -47,9 +47,28 @@ fn root(folder: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-pub fn list(folder: &Path) -> Result<()> {
+pub fn list(folder: &Path, json: bool) -> Result<()> {
     let root = root(folder)?;
     let found = contents(&root)?;
+    if json {
+        let total_bytes: u64 = found.iter().map(|(_, _, sz)| *sz).sum();
+        let entries: Vec<serde_json::Value> = found
+            .iter()
+            .map(|(day, path, size)| serde_json::json!({ "day": day, "path": path, "size": size }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "folder": crate::server::shown(&root),
+                "trash_dir": crate::server::shown(&root.join(TRASH)),
+                "retention_days": files::TRASH_DAYS,
+                "count": entries.len(),
+                "total_bytes": total_bytes,
+                "entries": entries,
+            })
+        );
+        return Ok(());
+    }
     if found.is_empty() {
         println!(
             "The trash of {} is empty. `sync --two-way --delete` moves files it removes here.",

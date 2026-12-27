@@ -485,7 +485,7 @@ function render() {
     ["All", "Uploading", "Waiting", "Review"]
       .map(
         (f) =>
-          '<button class="' + (filter === f ? "active" : "") + '" data-filter="' + f + '">' + f + "</button>",
+          '<button class="' + (filter === f ? "active" : "") + '" data-filter="' + f + '" aria-pressed="' + (filter === f) + '">' + f + "</button>",
       )
       .join(""),
   );
@@ -612,9 +612,34 @@ async function refresh() {
 function report(e) {
   $("error").textContent = e.message;
 }
+function sanitizeOwnerKey(raw) {
+  return raw.trim().replace(/^(?:owner|access)\s+key:\s*/i, "").trim().replace(/^["']|["']$/g, "").trim();
+}
+function hideOwnerKey() {
+  if ($("owner")) $("owner").type = "password";
+  if ($("toggleOwner")) {
+    $("toggleOwner").textContent = "Show";
+    $("toggleOwner").setAttribute("aria-pressed", "false");
+    $("toggleOwner").setAttribute("aria-label", "Show owner key");
+  }
+}
+if ($("toggleOwner")) {
+  $("toggleOwner").onclick = () => {
+    const show = $("owner").type === "password";
+    $("owner").type = show ? "text" : "password";
+    $("toggleOwner").textContent = show ? "Hide" : "Show";
+    $("toggleOwner").setAttribute("aria-pressed", String(show));
+    $("toggleOwner").setAttribute("aria-label", show ? "Hide owner key" : "Show owner key");
+  };
+}
+addEventListener("blur", hideOwnerKey);
+if ($("quick")?.querySelector("kbd") && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)) {
+  $("quick").querySelector("kbd").textContent = "⌘K";
+}
 $("login").onsubmit = (e) => {
   e.preventDefault();
-  return signIn($("owner").value.trim());
+  hideOwnerKey();
+  return signIn(sanitizeOwnerKey($("owner").value));
 };
 async function signIn(credential) {
   owner = credential;
@@ -688,9 +713,11 @@ let locking = false;
 $("reset").onclick = async () => {
   if (locking) return;
   locking = true;
+  window.jtSound?.cancelSpeech?.();
   if (typeof stream !== "undefined") stream?.abort();
   try {
-    await api("lock");
+    await api("lock", {}, { timeout: 10000 });
+  } catch {
   } finally {
     owner = "";
     if (nativeDrive) location.replace("setup.html?locked");

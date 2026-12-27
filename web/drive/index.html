@@ -13,7 +13,7 @@
   <body>
     <header>
       <div class="wrap spread">
-        <button id="collapse" class="square" aria-label="Toggle navigation" hidden>☰</button>
+        <button id="collapse" class="square" aria-label="Toggle navigation" aria-expanded="false" aria-controls="menu" hidden>☰</button>
         <div class="brand">
           <svg width="35" height="35" viewBox="0 0 34 34" aria-hidden="true">
             <rect width="34" height="34" rx="10" fill="#096848" />
@@ -57,14 +57,18 @@
       <h1>Drive uploads</h1>
       <p class="muted">Use the owner key from your Drive agent. File share keys are separate.</p>
       <form class="stack" id="login">
-        <input
-          type="password"
-          autocomplete="off"
-          id="owner"
-          aria-label="Drive owner key"
-          placeholder="Owner key"
-          required
-        /><button class="primary">Open dashboard</button><span id="failure" role="alert"></span>
+        <div class="tools">
+          <input
+            type="password"
+            autocomplete="off"
+            id="owner"
+            aria-label="Drive owner key"
+            placeholder="Owner key"
+            style="flex:1;min-width:0"
+            required
+          /><button type="button" id="toggleOwner" class="outline" aria-pressed="false" aria-label="Show owner key">Show</button>
+        </div>
+        <button class="primary">Open dashboard</button><span id="failure" role="alert"></span>
       </form>
     </section>
     <main class="wrap" hidden id="main">

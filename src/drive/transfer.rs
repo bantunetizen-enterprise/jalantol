@@ -16,7 +16,7 @@ fn legacy_format() -> u8 {
 }
 
 /// Streams `r` into `h` using a 1 MiB buffer (128x larger than `io::copy`'s 8 KiB).
-fn hash_reader(r: &mut impl Read, h: &mut Sha256) -> std::io::Result<u64> {
+pub(super) fn hash_reader(r: &mut impl Read, h: &mut Sha256) -> std::io::Result<u64> {
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0u64;
     loop {

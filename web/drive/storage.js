@@ -252,6 +252,10 @@ for(const name of ["pointerdown","keydown","wheel","touchstart"]){
     }
   },{passive:true,capture:true});
 }
-setInterval(()=>{
-  if(!locking && overview && owner && Date.now()-lastInput>=prefs().idle_minutes*60000)$("reset").click();
-},3000);
+function checkIdleLock() {
+  if (!locking && overview && owner && Date.now() - lastInput >= prefs().idle_minutes * 60000) {
+    $("reset").click();
+  }
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkIdleLock(); });
+setInterval(() => { if (!document.hidden) checkIdleLock(); }, 3000);

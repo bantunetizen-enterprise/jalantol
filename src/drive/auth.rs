@@ -35,7 +35,7 @@ pub fn capture_env() {
                 continue;
             };
             if let Ok(v) = value.into_string() {
-                keys.insert(name.clone(), Zeroizing::new(v));
+                keys.insert(name.to_ascii_uppercase(), Zeroizing::new(v));
             }
             // SAFETY: called at the start of `drive::run`, before this process
             // starts any thread that could read the environment concurrently.
@@ -67,7 +67,10 @@ fn parse_key(name: &str, text: &str) -> Result<Zeroizing<[u8; 32]>> {
 
 pub fn env_key(name: &str) -> Result<Option<Zeroizing<[u8; 32]>>> {
     if let Some(keys) = CAPTURED.get() {
-        return keys.get(name).map(|v| parse_key(name, v)).transpose();
+        return keys
+            .get(&name.to_ascii_uppercase())
+            .map(|v| parse_key(name, v))
+            .transpose();
     }
     match std::env::var(name) {
         Ok(s) => Ok(Some(parse_key(name, &Zeroizing::new(s))?)),

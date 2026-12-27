@@ -889,8 +889,24 @@ impl Peer {
         Ok((out, excluded))
     }
 
-    pub fn ls(&self, path: &str, human: bool) -> Result<()> {
-        let list = self.list(path, false)?;
+    pub fn ls(&self, path: &str, human: bool, recursive: bool, json: bool) -> Result<()> {
+        let list = self.list(path, recursive)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "folder": list.folder,
+                    "path": path,
+                    "recursive": recursive,
+                    "drop_only": list.drop_only,
+                    "write": list.write,
+                    "skipped": list.skipped,
+                    "unreadable": list.unreadable,
+                    "entries": list.entries,
+                })
+            );
+            return Ok(());
+        }
         if list.drop_only {
             println!(
                 "Drop-only inbox: browsing is disabled. Upload a file with: jalantol send <host> <file>"
@@ -1336,7 +1352,17 @@ impl Peer {
             );
             // Keep whatever arrived for the next attempt.
             out.flush()?;
-            received?
+            received
+        };
+        let received = match received {
+            Ok(n) => n,
+            Err(e) => {
+                if have == 0 && file.metadata().is_ok_and(|m| m.len() == 0) {
+                    drop(file);
+                    let _ = fs::remove_file(&part);
+                }
+                return Err(e);
+            }
         };
         ensure!(
             have + received == total,
@@ -1387,14 +1413,16 @@ impl Peer {
         {
             let mut out = BufWriter::with_capacity(1 << 20, tmp.as_file_mut());
             let mut source = File::open(dest)?;
+            // Reuse one buffer across chunks instead of allocating up to 4 MiB per chunk.
+            let mut chunk_buf: Vec<u8> = Vec::new();
             let mut i = 0;
             while i < remote.chunks.len() {
                 let chunk = &remote.chunks[i];
                 if let Some(mine) = reusable(chunk) {
-                    let data = files::read_at(&mut source, mine.offset, mine.len)?;
-                    ensure!(sha256(&data) == chunk.hash, CommitError::Changed);
-                    whole.update(&data);
-                    out.write_all(&data)?;
+                    files::read_at_into(&mut source, mine.offset, mine.len, &mut chunk_buf)?;
+                    ensure!(sha256(&chunk_buf) == chunk.hash, CommitError::Changed);
+                    whole.update(&chunk_buf);
+                    out.write_all(&chunk_buf)?;
                     reused += chunk.len;
                     i += 1;
                     continue;
@@ -1426,18 +1454,19 @@ impl Peer {
                     "host ignored the range request"
                 );
                 for missing in &remote.chunks[i..j] {
-                    let mut data = vec![0; usize::try_from(missing.len)?];
-                    response.read_exact(&mut data)?;
+                    let len = usize::try_from(missing.len)?;
+                    chunk_buf.resize(len, 0);
+                    response.read_exact(&mut chunk_buf[..len])?;
                     if let Some(lim) = &self.limiter {
                         lim.throttle_blocking(missing.len);
                     }
                     MOVED.fetch_add(missing.len, Ordering::Relaxed);
                     ensure!(
-                        sha256(&data) == missing.hash,
+                        sha256(&chunk_buf[..len]) == missing.hash,
                         "source changed during transfer"
                     );
-                    whole.update(&data);
-                    out.write_all(&data)?;
+                    whole.update(&chunk_buf[..len]);
+                    out.write_all(&chunk_buf[..len])?;
                 }
                 i = j;
             }

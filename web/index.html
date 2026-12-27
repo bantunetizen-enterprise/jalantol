@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/tokens.css">
   <link rel="stylesheet" href="/components.css">
   <link rel="stylesheet" href="/style.css">
+  <script src="/qr.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -88,7 +89,7 @@
       <label for="dropPrefix">Your name or subfolder (optional)</label>
       <input id="dropPrefix" type="text" maxlength="64" autocomplete="off" placeholder="e.g. Alex — saves files into Alex/">
     </div>
-    <div id="drop" hidden>Drop files or folders here to upload</div>
+    <div id="drop" role="button" tabindex="0" hidden>Drop files or folders here, click to browse, or press Ctrl+V to paste</div>
     <div id="transfers" class="card" hidden>
       <div class="bar">
         <strong id="progressLabel" role="status"></strong>
@@ -102,7 +103,7 @@
     <p id="status" role="status"></p>
     <div class="panel card" id="filePanel">
       <div class="bar" id="panelHead"><nav id="crumbs" aria-label="Folder path"></nav>
-        <button id="viewMode" title="Switch list/grid view">Grid</button><button id="all">Select page</button><button id="reload" title="Refresh" aria-label="Refresh"><svg class="icon"><use href="#refresh"/></svg></button>
+        <button id="viewMode" title="Switch list/grid view" aria-pressed="false">Grid</button><button id="all">Select page</button><button id="reload" title="Refresh" aria-label="Refresh"><svg class="icon"><use href="#refresh"/></svg></button>
       </div>
       <div id="selection" class="bar" hidden>
         <strong id="selected" role="status"></strong>
@@ -110,7 +111,7 @@
       </div>
       <div id="rows"></div>
       <footer class="bar" id="panelFoot"><span id="count"></span>
-        <span class="shortcuts" aria-hidden="true">Shortcuts: <code>/</code> search · <code>Backspace</code> up · <code>Esc</code> close</span>
+        <span class="shortcuts" aria-hidden="true">Shortcuts: <code>/</code> search · <code>J</code>/<code>K</code> navigate · <code>Enter</code> open · <code>Backspace</code> up · <code>Ctrl+V</code> paste · <code>Esc</code> close</span>
         <div id="pages" hidden>
           <button id="previous">Previous</button><button id="next">Next</button>
         </div>
@@ -130,7 +131,7 @@
       <button type="button" id="miniNext" title="Next track" aria-label="Next track" hidden>›</button>
       <button type="button" id="miniBack" title="Back 10 seconds">−10s</button>
       <button type="button" id="miniFwd" title="Forward 10 seconds">+10s</button>
-      <button type="button" id="miniSpeed" title="Playback speed">1×</button>
+      <button type="button" id="miniSpeed" title="Playback speed" aria-label="Playback speed">1×</button>
       <button type="button" id="miniClose" title="Close audio player" aria-label="Close audio player">✕</button>
     </div>
   </div>
@@ -169,6 +170,7 @@
         <button type="button" id="previewClose">Close</button>
       </div>
     </div>
+    <div id="guestQrBox" class="guest-qr" hidden></div>
     <div id="previewBody"></div>
   </dialog>
   <dialog id="noteModal" aria-labelledby="noteTitle">

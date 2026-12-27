@@ -480,10 +480,12 @@ impl Hub {
         result["snapshot"] = json!(snap);
         result["scan_error"] = json!(scan_error);
         drop(db);
-        // Age and outcome of the last end-to-end restore (health canary).
+        // Age and pass/fail of the last end-to-end restore (health canary) — never
+        // expose global user file paths (`path`/`detail`) to a project bridge.
         result["proven"] = self
             .config("proven")?
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .map(|p| json!({"at": p["at"], "ok": p["ok"]}))
             .unwrap_or(Value::Null);
         Ok(result)
     }

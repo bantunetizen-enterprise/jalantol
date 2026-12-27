@@ -38,6 +38,35 @@ impl Drop for Server {
     }
 }
 impl Server {
+    fn start_args(root: &Path, extra: &[&str]) -> Self {
+        let cache = tempdir().unwrap();
+        let mut command = Command::new(BIN);
+        command
+            .env("JALANTOL_TOKEN", KEY)
+            .env("JALANTOL_CACHE_DIR", cache.path())
+            .env("JALANTOL_STATE_DIR", state())
+            .arg("serve")
+            .arg(root)
+            .args(["--port", "0"])
+            .args(extra);
+        let mut server = Server(
+            command.stdout(Stdio::piped()).spawn().unwrap(),
+            String::new(),
+            cache,
+        );
+        let lines = BufReader::new(server.0.stdout.take().unwrap()).lines();
+        for line in lines {
+            let line = line.unwrap();
+            if let Some(url) = line.strip_prefix("Open: ") {
+                server.1 = url.trim_end_matches('/').to_owned();
+            }
+            if line.starts_with("Press Ctrl") {
+                break;
+            }
+        }
+        assert!(server.1.starts_with("http://127.0.0.1:"));
+        server
+    }
     fn start(root: &Path, write: bool) -> Self {
         Self::start_with(root, write, &[])
     }
@@ -2057,4 +2086,243 @@ fn guest_link_list_etag_304_sse_events_and_rate_limit() {
         fs::read_to_string(local.path().join("limited/fresh.txt")).unwrap(),
         "live-event-body"
     );
+}
+
+#[test]
+fn drop_only_blocks_overwrite_and_delta_guest_management_and_cli_json_flags() {
+    use std::io::Read;
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    fs::write(host.path().join("secret.txt"), "existing-secret").unwrap();
+    fs::write(host.path().join("page.html"), "<script>alert(1)</script>").unwrap();
+    fs::create_dir_all(host.path().join("sub")).unwrap();
+    fs::write(host.path().join("sub/deep.txt"), "nested").unwrap();
+    let c = client();
+
+    // 1. drop_only rejects PUT ?old= and POST /delta (403), while still allowing new uploads.
+    let drop_share = Server::start_args(host.path(), &["--drop-only"]);
+    let overwrite = c
+        .put(format!(
+            "{}/file?path=secret.txt&old={}",
+            drop_share.1,
+            "0".repeat(64)
+        ))
+        .bearer_auth(KEY)
+        .body("overwrite-attempt")
+        .send()
+        .unwrap();
+    assert_eq!(overwrite.status(), 403);
+    let delta = c
+        .post(format!(
+            "{}/delta?path=secret.txt&old={}&hash={}",
+            drop_share.1,
+            "0".repeat(64),
+            "1".repeat(64)
+        ))
+        .bearer_auth(KEY)
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(delta.status(), 403);
+    let dropped = c
+        .put(format!("{}/file?path=inbox.txt", drop_share.1))
+        .bearer_auth(KEY)
+        .body("hello-inbox")
+        .send()
+        .unwrap();
+    assert_eq!(dropped.status(), 201);
+    drop(drop_share);
+
+    // 2. Guest link management: /qr.js unauthenticated, max_downloads=1, GET /guest-links, DELETE revoke, safe inline MIME.
+    let share = Server::start(host.path(), true);
+    let qr_js = c.get(format!("{}/qr.js", share.1)).send().unwrap();
+    assert_eq!(qr_js.status(), 200);
+    assert!(qr_js.text().unwrap().contains("window.qrSvg"));
+
+    // One-time guest link enforces max_downloads=1 even with ?inline=1.
+    let once_link: serde_json::Value = c
+        .post(format!("{}/guest-link", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "secret.txt", "ttl_secs": 300, "max_downloads": 1}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let once_url = once_link["url"].as_str().unwrap();
+    let first_dl = c
+        .get(format!("{}{once_url}?inline=1", share.1))
+        .send()
+        .unwrap();
+    assert_eq!(first_dl.status(), 200);
+    assert_eq!(first_dl.text().unwrap(), "existing-secret");
+    let second_dl = c.get(format!("{}{once_url}", share.1)).send().unwrap();
+    assert_eq!(second_dl.status(), 401);
+
+    // HTML guest link with ?inline=1 must still force attachment (no XSS).
+    let html_link: serde_json::Value = c
+        .post(format!("{}/guest-link", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "page.html", "ttl_secs": 300}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let html_url = html_link["url"].as_str().unwrap();
+    let html_ticket = html_url.rsplit('/').next().unwrap();
+    let html_resp = c
+        .get(format!("{}{html_url}?inline=1", share.1))
+        .send()
+        .unwrap();
+    assert_eq!(html_resp.status(), 200);
+    assert!(
+        html_resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+
+    // GET /guest-links lists active links; DELETE /guest-link/{ticket} revokes immediately.
+    let listed: serde_json::Value = c
+        .get(format!("{}/guest-links", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let links = listed["links"].as_array().unwrap();
+    assert!(links.iter().any(|l| l["ticket"] == html_ticket));
+    let revoked = c
+        .delete(format!("{}/guest-link/{html_ticket}", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap();
+    assert_eq!(revoked.status(), 204);
+    assert_eq!(
+        c.get(format!("{}{html_url}", share.1))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 3. CLI parity flags: ls --recursive --json, get --limit, send --limit, trash list --json, schedules --json, doctor --json.
+    let ls_out = share.run(local.path(), "ls", &["--recursive", "--json"], true);
+    let ls_json: serde_json::Value = serde_json::from_str(ls_out.trim()).unwrap();
+    assert!(
+        ls_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "sub/deep.txt")
+    );
+
+    share.run(
+        local.path(),
+        "get",
+        &["sub/deep.txt", "got.txt", "--limit", "5M"],
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(local.path().join("got.txt")).unwrap(),
+        "nested"
+    );
+    fs::write(local.path().join("up.txt"), "uploaded-limited").unwrap();
+    share.run(
+        local.path(),
+        "send",
+        &["up.txt", "up-remote.txt", "--limit", "5M"],
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(host.path().join("up-remote.txt")).unwrap(),
+        "uploaded-limited"
+    );
+
+    let trash_dir = local.path().join("trash-test");
+    fs::create_dir_all(trash_dir.join(".jalantol-trash/2026-12-27")).unwrap();
+    fs::write(
+        trash_dir.join(".jalantol-trash/2026-12-27/old.txt"),
+        "trash-bytes",
+    )
+    .unwrap();
+    let trash_out = Command::new(BIN)
+        .args(["trash", "list", "--json"])
+        .arg(&trash_dir)
+        .output()
+        .unwrap();
+    assert!(trash_out.status.success());
+    let trash_json: serde_json::Value = serde_json::from_slice(&trash_out.stdout).unwrap();
+    assert_eq!(trash_json["count"], 1);
+    assert_eq!(trash_json["entries"][0]["path"], "old.txt");
+
+    let sched_out = Command::new(BIN)
+        .args(["schedules", "--json"])
+        .output()
+        .unwrap();
+    assert!(sched_out.status.success());
+    let sched_json: serde_json::Value = serde_json::from_slice(&sched_out.stdout).unwrap();
+    assert!(sched_json.is_array());
+
+    let doc_out = Command::new(BIN)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert!(doc_json["version"].is_string());
+    drop(share);
+
+    // 4. Open SSE /events client must not delay serve shutdown by 10s when --for expires.
+    let mut timed = Command::new(BIN)
+        .args(["serve"])
+        .arg(host.path())
+        .args(["--port", "0", "--for", "1s"])
+        .env("JALANTOL_TOKEN", KEY)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(timed.stdout.take().unwrap());
+    let mut url = String::new();
+    let mut line = String::new();
+    while stdout.read_line(&mut line).unwrap() > 0 {
+        if let Some(u) = line.strip_prefix("Open: ") {
+            url = u.trim().trim_end_matches('/').to_owned();
+            break;
+        }
+        line.clear();
+    }
+    assert!(!url.is_empty());
+    let sse_url = url.clone();
+    let sse_client = std::thread::spawn(move || {
+        if let Ok(mut resp) = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap()
+            .get(format!("{sse_url}/events"))
+            .bearer_auth(KEY)
+            .send()
+        {
+            let mut sink = [0u8; 64];
+            while resp.read(&mut sink).unwrap_or(0) > 0 {}
+        }
+    });
+    let started = std::time::Instant::now();
+    let status = timed.wait().unwrap();
+    assert!(status.success());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "serve with open SSE client took too long to shut down: {:?}",
+        started.elapsed()
+    );
+    let _ = sse_client.join();
 }

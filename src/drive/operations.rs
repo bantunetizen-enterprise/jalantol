@@ -19,7 +19,6 @@ impl Hub {
         let audit = self.config("audit_report")?;
         let checked = self.config("last_check")?;
         let audited = self.config("audit_at")?;
-        self.flush_log();
         let db = self.reader()?;
         let mut stmt = db.prepare("SELECT at,op,detail FROM events ORDER BY id DESC LIMIT 100")?;
         let events=stmt.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"detail":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -187,7 +186,7 @@ impl Hub {
                 let f = scan::open_checked(&self.root, &j.path)?;
                 let m = f.metadata()?;
                 let mut hash = <sha2::Sha256 as sha2::Digest>::new();
-                std::io::copy(&mut &f, &mut hash)?;
+                transfer::hash_reader(&mut &f, &mut hash)?;
                 j.hash = hex::encode(sha2::Digest::finalize(hash));
                 j.size = m.len();
                 j.modified = queue::modified(&m);
