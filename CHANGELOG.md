@@ -3,7 +3,7 @@
 Release notes for each tagged version. Older releases are described on the
 [GitHub releases page](https://github.com/gungunfebrianza/jalantol/releases).
 
-## Unreleased
+## 0.8.7
 
 ### CLI & background services
 
@@ -63,7 +63,8 @@ Release notes for each tagged version. Older releases are described on the
 - Added native `Range`-streamed **Preview** modal for audio, video (no browser
   RAM ceiling), PDFs, text (with copy button), and images (1:1 zoom + next-image
   prefetch), with `−10s`/`+10s`, `0.75×–2×` speed, `MediaSession` controls,
-  live Canvas audio visualizer, and persistent bottom **Mini-Player** bar.
+  live Canvas audio visualizer, and persistent bottom **Mini-Player** bar with
+  playlist controls (`‹` / `›`) and continuous auto-advance.
 - Added one-tap private **Voice note** recorder (`MediaRecorder` Opus/WebM or
   MP4 with live mic level meter), resumable browser uploads for files
   `>= 4 MB` (`GET /resume` + `PUT /file?size=&offset=`), **Upload folder**,
