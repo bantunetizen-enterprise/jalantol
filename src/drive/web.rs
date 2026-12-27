@@ -963,6 +963,7 @@ pub(super) async fn serve_routes(
                 .route("/api/v1/projects/{channel}/{op}", post(bridge));
         }
         router=router.route("/",get(async||([(header::CONTENT_SECURITY_POLICY,"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),(header::CACHE_CONTROL,"no-store")],Html(include_str!("../../web/drive/index.html")))))
+        .route("/sound.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/sound.js"))))
         .route("/drive.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/drive.js"))))
         .route("/workspace.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/workspace.js"))))
         .route("/storage.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/storage.js"))))

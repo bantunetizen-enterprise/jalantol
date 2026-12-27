@@ -116,7 +116,7 @@ function fmtCountdown(expiresAt) {
   const h = Math.floor(left / 3600), m = Math.ceil((left % 3600) / 60);
   return m ? `stops in ${h}h ${m}m` : `stops in ${h}h`;
 }
-let shareRateSamples = [], lastShareBytes = null, lastShareAt = 0, lastShareUploads = null;
+let shareRateSamples = [], lastShareBytes = null, lastShareAt = 0, lastShareUploads = null, pollingStats = false;
 function resetShareTelemetry() {
   shareRateSamples = [];
   lastShareBytes = null;
@@ -126,7 +126,8 @@ function resetShareTelemetry() {
 }
 async function pollStats() {
   const pill = el("shareStats");
-  if (!pill || el("running").hidden || !el("locked").hidden) return;
+  if (!pill || pollingStats || el("running").hidden || !el("locked").hidden) return;
+  pollingStats = true;
   try {
     const s = await invoke("share_stats");
     if (!s || el("running").hidden || !el("locked").hidden) { pill.hidden = true; resetShareTelemetry(); return; }
@@ -166,6 +167,8 @@ async function pollStats() {
     pill.hidden = false;
   } catch {
     pill.hidden = true;
+  } finally {
+    pollingStats = false;
   }
 }
 async function refresh() {
@@ -351,8 +354,10 @@ el("reveal").onclick = () => {
   el("reveal").textContent = hidden ? "Hide" : "Show";
   el("reveal").setAttribute("aria-pressed", String(hidden));
 };
-// Notice a share that stopped on its own (folder removed, Tailscale down).
+// Notice a share that stopped on its own (folder removed, Tailscale down),
+// and sample live transfer stats every 2 s while a share is actively visible.
 setInterval(() => { if (!busy && !document.hidden) refresh().catch(() => {}); }, 5000);
+setInterval(() => { if (!busy && !document.hidden && !el("running").hidden && el("locked").hidden) pollStats().catch(() => {}); }, 2000);
 // The window may come back from the tray after the desktop locked: hide the
 // key while away, and ask again the moment the page is seen, not 5 s later.
 function away() {

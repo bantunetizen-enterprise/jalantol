@@ -257,75 +257,12 @@ function readSettings() {
       .filter(Boolean),
   };
 }
-// Lazy singleton AudioContext unlocked on first user gesture, with smooth ADSR
-// envelopes (zero speaker pops, zero leaked contexts).
-let audioCtx = null, audioIdle = null;
-function ensureAudio() {
-  if (!window.AudioContext) return null;
-  if (!audioCtx || audioCtx.state === "closed") audioCtx = new AudioContext();
-  if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
-  clearTimeout(audioIdle);
-  audioIdle = setTimeout(() => {
-    if (audioCtx && audioCtx.state === "running") audioCtx.suspend().catch(() => {});
-  }, 15000);
-  return audioCtx;
-}
-function closeAudio() {
-  clearTimeout(audioIdle);
-  audioIdle = null;
-  if (audioCtx && audioCtx.state !== "closed") {
-    audioCtx.close().catch(() => {});
-  }
-  audioCtx = null;
-}
-addEventListener("pagehide", closeAudio);
-for (const ev of ["pointerdown", "keydown"]) {
-  addEventListener(ev, () => {
-    if (audioCtx?.state === "suspended") audioCtx.resume().catch(() => {});
-  }, { passive: true });
-}
+// Delegate chimes and spoken status announcements to shared sound.js.
 function playTone(kind = "complete", force = false) {
-  if (!force && localStorage.jtSound !== "1") return;
-  const ctx = ensureAudio();
-  if (!ctx) return;
-  const notes = kind === "alert"
-    ? [[330, 0, 0.14], [262, 0.16, 0.18]]
-    : kind === "attention"
-      ? [[440, 0, 0.11], [440, 0.14, 0.11]]
-      : [[523.25, 0, 0.12], [783.99, 0.11, 0.18]];
-  const schedule = (c) => {
-    const now = c.currentTime + 0.01;
-    for (const [freq, offset, dur] of notes) {
-      const osc = c.createOscillator();
-      const gain = c.createGain();
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(freq, now + offset);
-      gain.gain.setValueAtTime(0.0001, now + offset);
-      gain.gain.linearRampToValueAtTime(0.045, now + offset + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + dur);
-      osc.connect(gain).connect(c.destination);
-      osc.start(now + offset);
-      osc.stop(now + offset + dur + 0.01);
-    }
-  };
-  if (ctx.state === "suspended") {
-    ctx.resume().then(() => { if (ctx.state === "running") schedule(ctx); }).catch(() => {});
-  } else if (ctx.state === "running") {
-    schedule(ctx);
-  }
-}
-function speakStatus(text) {
-  if (localStorage.jtSpeech !== "1" || !window.speechSynthesis || !text) return;
-  try {
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.rate = 1.05;
-    window.speechSynthesis.speak(u);
-  } catch {}
+  window.jtSound?.play(kind, "", force);
 }
 function completionSound() {
-  playTone("complete");
-  speakStatus("Jalantol upload queue is complete.");
+  window.jtSound?.play("complete", "Jalantol upload queue is complete.");
 }
 function planDetails(r) {
   const p = prefs(),
