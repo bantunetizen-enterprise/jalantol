@@ -40,9 +40,13 @@
 .compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:var(--space-3);margin-bottom:var(--space-3)}
 .compare-grid[hidden]{display:none}
 .compare-grid pre{margin:6px 0 0;max-height:46vh;overflow:auto;padding:10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--paper);font:12px/1.45 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
-.diff-toggle{display:inline-flex;align-items:center;gap:6px;margin:0 0 var(--space-2);font-size:var(--text-sm);color:var(--hint)}
+.diff-toggle{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin:0 0 var(--space-2);font-size:var(--text-sm);color:var(--hint)}
 .diff-toggle[hidden]{display:none}
+.diff-toggle label{display:inline-flex;align-items:center;gap:6px;margin:0}
+.diff-nav{display:inline-flex;align-items:center;gap:6px}
+.diff-nav button{padding:3px 8px;font-size:12px;background:var(--card);border-color:var(--line)}
 .diff-line{display:block;padding:0 4px;border-radius:3px}
+.diff-line.diff-focus{outline:2px solid var(--accent);outline-offset:-1px}
 .diff-line .ln{display:inline-block;width:34px;color:var(--hint);user-select:none}
 .diff-del{background:color-mix(in srgb,var(--danger) 15%,transparent)}
 .diff-add{background:color-mix(in srgb,var(--accent) 16%,transparent)}

@@ -236,6 +236,7 @@ async function refresh() {
   el("setup").hidden = state.locked;
   el("result").hidden = state.locked || !hasResult;
   if (state.locked) {
+    unwatch();
     window.jtSound?.cancelSpeech?.();
     el("status").textContent = "Locked";
     el("key").value = "";
@@ -261,6 +262,10 @@ async function refresh() {
     if (el("compareRemote")) el("compareRemote").textContent = "";
     if (el("compareMeta")) el("compareMeta").replaceChildren();
     if (el("compareOnlyDiff")) el("compareOnlyDiff").onchange = null;
+    for (const id of ["compareKeepBoth", "compareKeepLocal", "compareKeepRemote", "comparePrevDiff", "compareNextDiff"]) {
+      if (el(id)) el(id).onclick = null;
+    }
+    if (el("compareDiffPos")) el("compareDiffPos").textContent = "";
     if (el("syncPresets")) { el("syncPresets").replaceChildren(); el("syncPresets").hidden = true; }
     if (el("tailscaleHosts")) el("tailscaleHosts").replaceChildren();
     hasResult = false;
@@ -455,15 +460,57 @@ async function openCompare(path) {
     const diffBar = el("compareDiffBar");
     if (info.text_preview) {
       const diff = computeLineDiff(info.local_text, info.remote_text);
+      let hunkLines = [], hunkIdx = -1;
+      const updateDiffPos = () => {
+        if (el("compareDiffPos")) {
+          el("compareDiffPos").textContent = hunkLines.length
+            ? (hunkIdx >= 0 ? `${hunkIdx + 1} / ${hunkLines.length}` : `${hunkLines.length} diff${hunkLines.length === 1 ? "" : "s"}`)
+            : "Identical preview";
+        }
+        if (el("comparePrevDiff")) el("comparePrevDiff").disabled = !hunkLines.length;
+        if (el("compareNextDiff")) el("compareNextDiff").disabled = !hunkLines.length;
+      };
+      const jumpHunk = (dir) => {
+        if (!hunkLines.length) return;
+        hunkIdx = hunkIdx < 0 ? (dir > 0 ? 0 : hunkLines.length - 1) : (hunkIdx + dir + hunkLines.length) % hunkLines.length;
+        const rowIdx = hunkLines[hunkIdx];
+        for (const pane of [el("compareLocal"), el("compareRemote")]) {
+          pane.querySelectorAll(".diff-focus").forEach(n => n.classList.remove("diff-focus"));
+          const node = pane.children[rowIdx];
+          if (node) {
+            node.classList.add("diff-focus");
+            node.scrollIntoView({ block: "center" });
+          }
+        }
+        updateDiffPos();
+      };
       const drawDiff = () => {
         const only = !!el("compareOnlyDiff")?.checked;
         renderDiffPane(el("compareLocal"), diff.left, only);
         renderDiffPane(el("compareRemote"), diff.right, only);
+        hunkLines = [];
+        hunkIdx = -1;
+        let inDiff = false, visIdx = 0;
+        for (let i = 0; i < diff.left.length; i++) {
+          const isSame = diff.left[i].kind === "same" && diff.right[i].kind === "same";
+          if (only && isSame) continue;
+          if (!isSame) {
+            if (!inDiff) { hunkLines.push(visIdx); inDiff = true; }
+          } else {
+            inDiff = false;
+          }
+          visIdx++;
+        }
+        el("compareLocal").scrollTop = 0;
+        el("compareRemote").scrollTop = 0;
+        updateDiffPos();
       };
       if (el("compareOnlyDiff")) {
         el("compareOnlyDiff").checked = false;
         el("compareOnlyDiff").onchange = drawDiff;
       }
+      if (el("comparePrevDiff")) el("comparePrevDiff").onclick = () => jumpHunk(-1);
+      if (el("compareNextDiff")) el("compareNextDiff").onclick = () => jumpHunk(1);
       if (diffBar) diffBar.hidden = false;
       drawDiff();
       grid.hidden = false;
@@ -575,11 +622,35 @@ function paintNavBadges(summary) {
     }
   });
 }
+const unlisteners = [];
+const trackUnlisten = p => {
+  if (p && typeof p.then === "function") p.then(fn => { if (typeof fn === "function") unlisteners.push(fn); }).catch(() => {});
+};
+{
+  const leftPane = el("compareLocal"), rightPane = el("compareRemote");
+  let scrollSync = false;
+  const bindScroll = (src, dst) => src?.addEventListener("scroll", () => {
+    if (scrollSync || !dst) return;
+    scrollSync = true;
+    dst.scrollTop = src.scrollTop;
+    dst.scrollLeft = src.scrollLeft;
+    requestAnimationFrame(() => { scrollSync = false; });
+  }, { passive: true });
+  bindScroll(leftPane, rightPane);
+  bindScroll(rightPane, leftPane);
+}
+addEventListener("pagehide", () => {
+  unwatch();
+  hideSyncKey();
+  while (unlisteners.length) {
+    try { unlisteners.pop()(); } catch {}
+  }
+});
 invoke("desktop_summary").then(paintNavBadges).catch(() => {});
-window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
+trackUnlisten(window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
   paintNavBadges(payload);
   if (payload?.locked && el("locked")?.hidden) refresh().catch(() => {});
-})?.catch?.(() => {});
+}));
 if (el("compareClose")) el("compareClose").onclick = () => el("compareModal")?.close();
 // The run reports its result through `watch`, also after leaving the page.
 async function sync(dry) {
@@ -747,7 +818,7 @@ if (el("host")) {
     if (el("tailscaleHosts") && !el("tailscaleHosts").children.length && !el("setup").hidden) loadTailscaleDevices();
   });
 }
-window.__TAURI__?.webview?.getCurrentWebview?.()?.onDragDropEvent?.(async ({ payload }) => {
+trackUnlisten(window.__TAURI__?.webview?.getCurrentWebview?.()?.onDragDropEvent?.(async ({ payload }) => {
   const canDrop = !el("setup").hidden && el("locked").hidden && !busy;
   el("folder").style.outline = canDrop && (payload?.type === "over" || payload?.type === "enter") ? "2px dashed var(--accent)" : "";
   if (payload?.type !== "drop" || !payload.paths?.length || !canDrop) return;
@@ -763,5 +834,5 @@ window.__TAURI__?.webview?.getCurrentWebview?.()?.onDragDropEvent?.(async ({ pay
   } catch (err) {
     el("message").textContent = String(err);
   }
-});
+}));
 task("", refresh);

@@ -104,8 +104,11 @@ enum Action {
         #[arg(long = "for", value_name = "DURATION", value_parser = runlog::duration)]
         auto_stop: Option<std::time::Duration>,
         /// Automatically stop the share after one completed download.
-        #[arg(long, conflicts_with = "drop_only")]
+        #[arg(long, conflicts_with_all = ["drop_only", "max_downloads"])]
         once: bool,
+        /// Automatically stop the share after N completed downloads.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..), conflicts_with_all = ["drop_only", "once"])]
+        max_downloads: Option<u64>,
         /// Print a QR code for the share URL in the terminal (great over SSH).
         #[arg(long)]
         qr: bool,
@@ -157,9 +160,29 @@ enum Action {
         host: String,
         file: PathBuf,
         remote: Option<String>,
+        /// Replace an existing remote file atomically (uses FastCDC delta for >= 8 MiB files).
+        #[arg(long)]
+        replace: bool,
         /// Cap transfer speed (e.g. 10M, 500K, or 25 for 25 MB/s).
         #[arg(long, value_name = "RATE", value_parser = server::parse_rate)]
         limit: Option<u64>,
+    },
+    /// Create, list, or revoke single-file expiring guest download links on a share.
+    #[command(subcommand)]
+    Guest(GuestAction),
+    /// Cryptographically verify a local folder against a remote share (read-only, bypasses hash cache).
+    Verify {
+        host: String,
+        folder: PathBuf,
+        /// Skip files or folders matching PATTERN (repeatable).
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
+        /// Skip common OS & build junk.
+        #[arg(long)]
+        exclude_junk: bool,
+        /// Print as JSON (for monitors and scripts).
+        #[arg(long)]
+        json: bool,
     },
     /// Copy new files from the share into a local folder, recursively.
     Sync {
@@ -237,6 +260,36 @@ enum Action {
         #[arg(long, conflicts_with_all = ["every", "dry_run", "schedule"])]
         schedule_status: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum GuestAction {
+    /// Mint an expiring single-file download link (folder key stays private).
+    Create {
+        host: String,
+        path: String,
+        /// Link lifetime (e.g. 15m, 1h, 24h).
+        #[arg(long, default_value = "1h", value_parser = runlog::duration)]
+        ttl: std::time::Duration,
+        /// Optional maximum download count (e.g. 1 for a one-time link).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        max_downloads: Option<u32>,
+        /// Print a terminal QR code for the guest link.
+        #[arg(long)]
+        qr: bool,
+        /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active guest links on a share.
+    List {
+        host: String,
+        /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a guest link immediately by ticket or URL.
+    Revoke { host: String, ticket: String },
 }
 
 #[derive(Subcommand)]
@@ -571,6 +624,7 @@ fn run(action: Action) -> Result<()> {
             drop_only,
             auto_stop,
             once,
+            max_downloads,
             qr,
             limit,
             key_file,
@@ -605,6 +659,7 @@ fn run(action: Action) -> Result<()> {
                 write,
                 drop_only,
                 once,
+                max_downloads,
                 qr,
                 expires_at,
                 rate_limit: limit,
@@ -745,12 +800,32 @@ fn run(action: Action) -> Result<()> {
             host,
             file,
             remote,
+            replace,
             limit,
         } => {
             let mut peer = Peer::new(host)?;
             peer.set_limit(limit);
-            peer.send(&file, remote)
+            peer.send(&file, remote, replace)
         }
+        Action::Guest(action) => match action {
+            GuestAction::Create {
+                host,
+                path,
+                ttl,
+                max_downloads,
+                qr,
+                json,
+            } => Peer::new(host)?.guest_create(&path, ttl, max_downloads, qr, json),
+            GuestAction::List { host, json } => Peer::new(host)?.guest_list(json),
+            GuestAction::Revoke { host, ticket } => Peer::new(host)?.guest_revoke(&ticket),
+        },
+        Action::Verify {
+            host,
+            folder,
+            exclude,
+            exclude_junk,
+            json,
+        } => Peer::new(host)?.verify(&folder, &exclude, exclude_junk, json),
         Action::Sync {
             host,
             folder,

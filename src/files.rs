@@ -366,6 +366,36 @@ impl HashCache {
         }
     }
 
+    /// Best-effort removal of stale `hashes-*.json` cache files untouched longer than `max_age`.
+    pub fn sweep_stale_caches(max_age: Duration) {
+        let Some(dir) = std::env::var_os("JALANTOL_CACHE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::cache_dir().map(|d| d.join("jalantol")))
+        else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !(name.starts_with("hashes-") && name.ends_with(".json")) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > max_age)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1756,7 +1786,7 @@ pub fn sweep_temps(source: &Source, root: &Path, max_age: Duration, budget: Dura
                 if portable(&name) {
                     folders.push(rel);
                 }
-            } else if is_temp_name(&name)
+            } else if (is_temp_name(&name) || name == ".jalantol-sync.lock")
                 && old
                 && !Live::held(&name)
                 && remove_unused(source, root, &rel)

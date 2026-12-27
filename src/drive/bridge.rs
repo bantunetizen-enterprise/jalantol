@@ -164,6 +164,16 @@ impl Hub {
         let secret = zeroize::Zeroizing::new(hex::encode(raw.as_slice()));
         drop(raw);
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        // Restrict file permissions BEFORE writing the secret so inherited ACLs
+        // never briefly expose the bridge secret on disk.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(windows)]
+        crate::service::restrict_windows_acl(tmp.path());
         serde_json::to_writer(
             &mut tmp,
             &Published {
@@ -180,15 +190,7 @@ impl Hub {
             .set(secret)
             .map_err(|_| anyhow::anyhow!("Bridge already running"))?;
         let dest = self.dir.join("baper-agent.json");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
         catalog::persist_durable(tmp, &dest)?;
-        #[cfg(windows)]
-        crate::service::restrict_windows_acl(&dest);
         Ok(())
     }
     fn drive_health(&self, force: bool) -> &'static str {
@@ -283,6 +285,8 @@ impl Hub {
                 "Finish pending cleanup first"
             );
             self.db().execute("DELETE FROM meta WHERE k=?", [&name])?;
+            self.db()
+                .execute("DELETE FROM baper_gate WHERE source=?", [channel])?;
             let _ = fs::remove_file(self.dir.join("baper").join(format!("{channel}.json")));
             self.runtime
                 .bridge

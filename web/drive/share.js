@@ -54,6 +54,7 @@ function show(state) {
     el("key").type = "password";
     el("reveal").textContent = "Show";
     el("reveal").setAttribute("aria-pressed", "false");
+    hideKeyQr();
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
     if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
     resetShareTelemetry();
@@ -70,6 +71,7 @@ function show(state) {
   firewall();
   if (el("shareStartup") && typeof state.startup === "boolean") el("shareStartup").checked = state.startup;
   if (!share) {
+    hideKeyQr();
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
     if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
     resetShareTelemetry();
@@ -266,6 +268,7 @@ if (el("copyInvite")) {
     catch {
       const ta = document.createElement("textarea");
       ta.value = invite;
+      ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
       document.body.appendChild(ta);
       ta.select();
       document.execCommand("copy");
@@ -287,6 +290,7 @@ if (el("copySync")) {
     catch {
       const ta = document.createElement("textarea");
       ta.value = cmd;
+      ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
       document.body.appendChild(ta);
       ta.select();
       document.execCommand("copy");
@@ -296,8 +300,12 @@ if (el("copySync")) {
     el("message").textContent = (isDrop ? "Send" : "Sync") + " command copied (access key is kept separate)." + localNote;
   };
 }
+const unlisteners = [];
+const trackUnlisten = p => {
+  if (p && typeof p.then === "function") p.then(fn => { if (typeof fn === "function") unlisteners.push(fn); }).catch(() => {});
+};
 if (window.__TAURI__?.webview?.getCurrentWebview) {
-  window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async e => {
+  trackUnlisten(window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async e => {
     const canDrop = !el("setup").hidden && el("locked").hidden && !busy;
     el("folder").style.outline = canDrop && (e.payload?.type === "over" || e.payload?.type === "enter") ? "2px dashed var(--accent)" : "";
     if (e.payload?.type !== "drop" || !e.payload.paths?.length || !canDrop) return;
@@ -309,7 +317,7 @@ if (window.__TAURI__?.webview?.getCurrentWebview) {
     } catch (err) {
       el("message").textContent = String(err);
     }
-  });
+  }));
 }
 if (el("toggleQr")) {
   el("toggleQr").onclick = () => {
@@ -320,6 +328,30 @@ if (el("toggleQr")) {
       const svg = window.qrSvg(el("url").value);
       el("qr").innerHTML = svg || "<small>Address is too long for a QR code. Use Copy instead.</small>";
     }
+  };
+}
+let keyQrTimer = null;
+function hideKeyQr() {
+  clearTimeout(keyQrTimer);
+  keyQrTimer = null;
+  if (el("keyQrBox")) el("keyQrBox").hidden = true;
+  if (el("keyQr")) el("keyQr").innerHTML = "";
+  el("toggleKeyQr")?.setAttribute("aria-expanded", "false");
+}
+if (el("toggleKeyQr")) {
+  el("toggleKeyQr").onclick = () => {
+    const showQr = el("keyQrBox").hidden;
+    if (!showQr) { hideKeyQr(); return; }
+    const val = el("key").value;
+    if (!val || !el("locked").hidden) return;
+    el("keyQrBox").hidden = false;
+    el("toggleKeyQr").setAttribute("aria-expanded", "true");
+    if (typeof window.qrSvg === "function") {
+      const svg = window.qrSvg(val);
+      el("keyQr").innerHTML = svg || "<small>Key is too long for a QR code. Use Copy instead.</small>";
+    }
+    clearTimeout(keyQrTimer);
+    keyQrTimer = setTimeout(hideKeyQr, 30000);
   };
 }
 if (el("shareStartup")) {
@@ -362,19 +394,34 @@ el("reveal").onclick = () => {
 };
 // Notice a share that stopped on its own (folder removed, Tailscale down),
 // and sample live transfer stats every 2 s while a share is actively visible.
-setInterval(() => { if (!busy && !document.hidden && el("locked").hidden) refresh().catch(() => {}); }, 5000);
-setInterval(() => { if (!busy && !document.hidden && !el("running").hidden && el("locked").hidden) pollStats().catch(() => {}); }, 2000);
+const refreshTimer = setInterval(() => {
+  if (!busy && !document.hidden && el("locked").hidden && (!el("running").hidden || el("status").textContent === "Starting…")) {
+    refresh().catch(() => {});
+  }
+}, 5000);
+const statsTimer = setInterval(() => {
+  if (!busy && !document.hidden && !el("running").hidden && el("locked").hidden) pollStats().catch(() => {});
+}, 2000);
 // The window may come back from the tray after the desktop locked: hide the
 // key while away, and ask again the moment the page is seen, not 5 s later.
 function away() {
   el("key").type = "password";
   el("reveal").textContent = "Show";
   el("reveal").setAttribute("aria-pressed", "false");
+  hideKeyQr();
 }
 function back() { if (!busy) refresh().catch(() => {}); }
 document.addEventListener("visibilitychange", () => document.hidden ? away() : back());
 addEventListener("blur", away);
 addEventListener("focus", back);
+addEventListener("pagehide", () => {
+  away();
+  clearInterval(refreshTimer);
+  clearInterval(statsTimer);
+  while (unlisteners.length) {
+    try { unlisteners.pop()(); } catch {}
+  }
+});
 async function loadSharePresets() {
   const bar = el("sharePresets");
   if (!bar || !el("locked").hidden) return;
@@ -440,8 +487,8 @@ function paintNavBadges(summary) {
   });
 }
 invoke("desktop_summary").then(paintNavBadges).catch(() => {});
-window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
+trackUnlisten(window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
   paintNavBadges(payload);
   if (!busy && !document.hidden) refresh().catch(() => {});
-})?.catch?.(() => {});
+}));
 task("", async () => { await refresh(); await checkCliServices(); await loadSharePresets(); });

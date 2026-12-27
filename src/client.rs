@@ -1487,7 +1487,24 @@ impl Peer {
         Ok(())
     }
 
-    pub fn send(&self, file: &Path, remote: Option<String>) -> Result<()> {
+    fn remote_sha256(&self, path: &str) -> Result<Option<String>> {
+        let resp = self
+            .client
+            .head(format!("{}/file", self.url))
+            .bearer_auth(&self.token)
+            .query(&[("path", path)])
+            .send()
+            .map_err(unreachable)?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(failed(resp));
+        }
+        Ok(header_str(&resp, "x-jalantol-sha256").map(str::to_owned))
+    }
+
+    pub fn send(&self, file: &Path, remote: Option<String>, replace: bool) -> Result<()> {
         use std::io::IsTerminal;
         if file == Path::new("-") {
             let path = remote.as_deref().context(
@@ -1510,8 +1527,17 @@ impl Peer {
                 tmp.flush()?;
             }
             let hash = hex::encode(digest.finalize());
+            let old = if replace {
+                self.remote_sha256(path)?
+            } else {
+                None
+            };
+            if old.as_deref() == Some(hash.as_str()) {
+                println!("Unchanged {path}");
+                return Ok(());
+            }
             let show = io::stderr().is_terminal();
-            self.upload_with_progress(tmp.path(), path, &hash, None, show)?;
+            self.upload_with_progress(tmp.path(), path, &hash, old.as_deref(), show)?;
             println!("Sent {path}");
             return Ok(());
         }
@@ -1537,8 +1563,231 @@ impl Peer {
             eprint!("\r{}\r", " ".repeat(checking.chars().count()));
             let _ = io::stderr().flush();
         }
-        self.upload_with_progress(file, path, &digest?, None, show)?;
+        let hash = digest?;
+        let old = if replace {
+            self.remote_sha256(path)?
+        } else {
+            None
+        };
+        if old.as_deref() == Some(hash.as_str()) {
+            println!("Unchanged {path}");
+            return Ok(());
+        }
+        self.upload_with_progress(file, path, &hash, old.as_deref(), show)?;
         println!("Sent {path}");
+        Ok(())
+    }
+
+    pub fn guest_create(
+        &self,
+        path: &str,
+        ttl: Duration,
+        max_downloads: Option<u32>,
+        qr: bool,
+        json_out: bool,
+    ) -> Result<()> {
+        files::validate(path)?;
+        let mut body = serde_json::json!({
+            "path": path,
+            "ttl_secs": ttl.as_secs(),
+        });
+        if let Some(max) = max_downloads {
+            body["max_downloads"] = serde_json::json!(max);
+        }
+        let info: serde_json::Value = checked(
+            self.client
+                .post(format!("{}/guest-link", self.url))
+                .bearer_auth(&self.token)
+                .json(&body),
+        )?
+        .json()?;
+        let rel_url = info["url"]
+            .as_str()
+            .context("missing url in guest-link response")?;
+        let full_url = format!("{}{rel_url}", self.url);
+        if json_out {
+            let mut out = info;
+            out["full_url"] = serde_json::json!(full_url);
+            println!("{}", serde_json::to_string(&out)?);
+            return Ok(());
+        }
+        println!("{full_url}");
+        let ttl_secs = info["ttl_secs"].as_u64().unwrap_or(ttl.as_secs());
+        let cap = match info["max_downloads"].as_u64() {
+            Some(1) => " · 1 download max".to_owned(),
+            Some(n) => format!(" · {n} downloads max"),
+            None => String::new(),
+        };
+        println!(
+            "File: {path} · expires in {}{cap} (folder key stays private)",
+            eta_text(ttl_secs)
+        );
+        if qr {
+            match crate::qr::terminal(&full_url) {
+                Some(code) => {
+                    println!("Scan to open on your phone:");
+                    print!("{code}");
+                }
+                None => {
+                    eprintln!("QR code skipped: address is too long for a compact terminal QR.")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn guest_list(&self, json_out: bool) -> Result<()> {
+        let info: serde_json::Value = checked(
+            self.client
+                .get(format!("{}/guest-links", self.url))
+                .bearer_auth(&self.token),
+        )?
+        .json()?;
+        if json_out {
+            println!("{}", serde_json::to_string(&info)?);
+            return Ok(());
+        }
+        let links = info["links"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if links.is_empty() {
+            println!("No active guest links on {}.", self.url);
+            return Ok(());
+        }
+        for l in links {
+            let ticket = l["ticket"].as_str().unwrap_or_default();
+            let path = l["path"].as_str().unwrap_or_default();
+            let exp = l["expires_in_secs"].as_u64().unwrap_or(0);
+            let dl = l["downloads"].as_u64().unwrap_or(0);
+            let max = l["max_downloads"]
+                .as_u64()
+                .map(|m| format!("/{m}"))
+                .unwrap_or_default();
+            println!(
+                "{ticket}  {path}  (expires in {}, downloads {dl}{max})",
+                eta_text(exp)
+            );
+        }
+        Ok(())
+    }
+
+    pub fn guest_revoke(&self, ticket: &str) -> Result<()> {
+        let clean = ticket
+            .trim()
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        ensure!(
+            clean.len() == 48 && clean.bytes().all(|b| b.is_ascii_hexdigit()),
+            "provide a 48-character guest link ticket (or full /g/<ticket> URL)"
+        );
+        let resp = self
+            .client
+            .delete(format!("{}/guest-link/{clean}", self.url))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(unreachable)?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            bail!("guest link not found or already expired");
+        }
+        if !resp.status().is_success() {
+            return Err(failed(resp));
+        }
+        println!("Revoked guest link {clean}.");
+        Ok(())
+    }
+
+    /// Read-only cryptographic verification of a local folder against a remote share.
+    /// Bypasses local hash cache to freshly re-hash files from disk.
+    pub fn verify(
+        &self,
+        folder: &Path,
+        exclude: &[String],
+        exclude_junk: bool,
+        json_out: bool,
+    ) -> Result<()> {
+        let root = folder.canonicalize().context("select an existing folder")?;
+        ensure!(root.is_dir(), "select a folder");
+        let rules = files::IgnoreRules::load(&root, exclude, exclude_junk);
+        let ignore = (!rules.is_empty()).then_some(&rules);
+        let remote_listing = self.list("", true)?;
+        ensure!(
+            !remote_listing.drop_only,
+            "cannot verify against a drop-only inbox"
+        );
+        let local_listing = files::list_cached_filtered(&root, "", true, false, None, ignore)?;
+        let remote_map: HashMap<String, String> = remote_listing
+            .entries
+            .into_iter()
+            .filter(|e| !e.dir && !ignore.is_some_and(|r| r.is_ignored(&e.path, false)))
+            .filter_map(|e| Some((e.path, e.hash?)))
+            .collect();
+        let local_map: HashMap<String, String> = local_listing
+            .entries
+            .into_iter()
+            .filter(|e| !e.dir)
+            .filter_map(|e| Some((e.path, e.hash?)))
+            .collect();
+        let mut matched = 0usize;
+        let mut mismatched = Vec::new();
+        let mut missing_local = Vec::new();
+        let mut extra_local = Vec::new();
+        for (path, rhash) in &remote_map {
+            match local_map.get(path) {
+                Some(lhash) if lhash == rhash => matched += 1,
+                Some(_) => mismatched.push(path.clone()),
+                None => missing_local.push(path.clone()),
+            }
+        }
+        for path in local_map.keys() {
+            if !remote_map.contains_key(path) {
+                extra_local.push(path.clone());
+            }
+        }
+        mismatched.sort();
+        missing_local.sort();
+        extra_local.sort();
+        let ok = mismatched.is_empty() && missing_local.is_empty() && extra_local.is_empty();
+        if json_out {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": ok,
+                    "folder": crate::server::shown(&root),
+                    "matched": matched,
+                    "mismatched": mismatched,
+                    "missing_local": missing_local,
+                    "extra_local": extra_local,
+                    "unreadable_local": local_listing.unreadable,
+                    "unreadable_remote": remote_listing.unreadable,
+                })
+            );
+        } else {
+            for p in &mismatched {
+                println!("MISMATCH  {p}");
+            }
+            for p in &missing_local {
+                println!("MISSING   {p}");
+            }
+            for p in &extra_local {
+                println!("EXTRA     {p}");
+            }
+            println!(
+                "Verified {}: {matched} identical, {} mismatched, {} missing locally, {} extra locally",
+                crate::server::shown(&root),
+                mismatched.len(),
+                missing_local.len(),
+                extra_local.len()
+            );
+        }
+        if !ok {
+            return Err(crate::runlog::NeedsAttention(format!(
+                "verification found {} difference(s)",
+                mismatched.len() + missing_local.len() + extra_local.len()
+            ))
+            .into());
+        }
         Ok(())
     }
 

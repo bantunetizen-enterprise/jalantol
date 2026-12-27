@@ -12,9 +12,11 @@ if (nativeDrive) {
 
 let inventory = null, analyzing = false, storageError = "", storageView = "Largest", groupBy = "Folder";
 let storagePage = 0, selectedGroup = "", lastScan = 0;
-let cachedAnalysis, cachedView, inventoryVersion = 0;
+let cachedAnalysis, cachedView, inventoryVersion = 0, storageAbort = null;
 // Analysis of 100k rows is cached per inventory and dropped with the tab.
 function dropStorageCache(){
+  storageAbort?.abort();
+  storageAbort=null;
   cachedAnalysis=cachedView=undefined;
   if(!analyzing)inventory=null;
 }
@@ -28,33 +30,44 @@ const storageButton = (op,text,attr="") => '<button type="button" class="outline
 async function analyzeStorage() {
   if(analyzing)return;
   analyzing=true;
+  storageAbort?.abort();
+  const ctl=new AbortController();
+  storageAbort=ctl;
   lastScan=Date.now();
   storageError="";
   const entries=[], issues=[];
   if(tab==="Storage")render();
   try{
     for(const d of devices){
+      if(ctl.signal.aborted)break;
       if(d.offline || d.info?.readonly){issues.push(d.device+" unavailable");continue;}
       let after=0;
       try {
-        while(entries.length<storageLimit){
-          const {items}=await api("inventory",{device:d.device,after});
+        while(entries.length<storageLimit && !ctl.signal.aborted){
+          const {items}=await api("inventory",{device:d.device,after},{signal:ctl.signal});
+          if(ctl.signal.aborted)break;
           for(const item of items)entries.push({...item,device:d.device,index:entries.length});
           if(items.length<400)break;
           const next=items[items.length-1].id;
           if(next<=after)throw Error("Inventory cursor stalled");
           after=next;
         }
-      }catch(e){issues.push(d.device+" · "+e.message);}
+      }catch(e){
+        if(ctl.signal.aborted)break;
+        issues.push(d.device+" · "+e.message);
+      }
     }
-    if(entries.length>=storageLimit)issues.push("Partial analysis · first 100,000 paths");
-    inventory=tab==="Storage"?entries:null;
-    inventoryVersion++;
-    storageError=issues.join(" · ");
-    storagePage=0;
+    if(!ctl.signal.aborted){
+      if(entries.length>=storageLimit)issues.push("Partial analysis · first 100,000 paths");
+      inventory=tab==="Storage"?entries:null;
+      inventoryVersion++;
+      storageError=issues.join(" · ");
+      storagePage=0;
+    }
   }finally{
+    if(storageAbort===ctl)storageAbort=null;
     analyzing=false;
-    if(tab==="Storage")render();
+    if(tab==="Storage" && !ctl.signal.aborted)render();
   }
 }
 
@@ -176,17 +189,17 @@ async function compareCopies(f){
   const items=inventory.filter(x=>x.hash===f.hash).slice(0,20);
   modal("Compare matching files",'<small>Same SHA-256 · '+esc(f.hash)+'</small><div class="st-compare">'+items.map((x,i)=>
     '<article><div id="sample'+i+'"></div><strong>'+esc(x.path)+'</strong><small>'+esc(x.device+" / "+x.dest)+' · '+bytes(x.size)+'</small><small>'+date(x.finished)+' · '+(x.remote===f.remote?"Same Drive object":"Separate Drive object")+'</small></article>').join("")+'</div><small>Up to 20 copies. Thumbnails require matching local images up to 512 KiB.</small>',"Done",async()=>{});
-  for(const [i,x] of items.entries()){
-    if(!$("dialog").open)break;
-    if(!/\.(png|jpe?g|webp)$/i.test(x.path) || x.size>524288)continue;
+  await pool(items, 4, async (x, i) => {
+    if(!$("dialog").open)return;
+    if(!/\.(png|jpe?g|webp)$/i.test(x.path) || x.size>524288)return;
     const target=$("sample"+i);
-    if(!target || !target.isConnected)break;
+    if(!target || !target.isConnected)return;
     try{
       const {src}=await api("thumb",{device:x.device,id:x.id});
-      if(!$("dialog").open || !target.isConnected)break;
-      const img=new Image();img.alt=x.path;img.src=src;target.replaceChildren(img);
+      if(!$("dialog").open || !target.isConnected)return;
+      const img=new Image();img.alt=x.path;img.decoding="async";img.src=src;target.replaceChildren(img);
     }catch{if(target.isConnected)target.textContent="Preview unavailable";}
-  }
+  });
 }
 $("rows").addEventListener("click",run(async e=>{
   const b=e.target.closest("[data-storage]");
@@ -258,4 +271,5 @@ function checkIdleLock() {
   }
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkIdleLock(); });
-setInterval(() => { if (!document.hidden) checkIdleLock(); }, 3000);
+const idleTimer = setInterval(() => { if (!document.hidden) checkIdleLock(); }, 3000);
+addEventListener("pagehide", () => { clearInterval(idleTimer); dropStorageCache(); });

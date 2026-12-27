@@ -453,15 +453,6 @@ impl Hub {
                         && (1..=1000).contains(&p.keep_models),
                     "invalid scan or network limits"
                 );
-                let previous = self.prefs()?;
-                if (p.heal && !previous.heal)
-                    || (p.dedup && !previous.dedup)
-                    // Turning it on authorizes every future kit export.
-                    || (p.autokit && !previous.autokit)
-                    || p.idle_minutes > previous.idle_minutes
-                {
-                    self.step_up("settings")?;
-                }
                 self.budgets(&p)?;
                 self.log("settings", "Coordinator policy updated");
                 self.set("prefs", &serde_json::to_string(&p)?)?;
@@ -472,7 +463,7 @@ impl Hub {
                 Ok(json!({"prefs_rev":self.prefs_rev()?}))
             }
             "overview" => {
-                let growth:f64=self.db().query_row("WITH samples AS (SELECT day,used FROM quota WHERE day>=date('now','-30 days')) SELECT COALESCE(((SELECT used FROM samples ORDER BY day DESC LIMIT 1)-(SELECT used FROM samples ORDER BY day LIMIT 1))/NULLIF(julianday(max(day))-julianday(min(day)),0),0.0) FROM samples",[],|r|r.get(0))?;
+                let growth:f64=self.reader()?.query_row("WITH samples AS (SELECT day,used FROM quota WHERE day>=date('now','-30 days')) SELECT COALESCE(((SELECT used FROM samples ORDER BY day DESC LIMIT 1)-(SELECT used FROM samples ORDER BY day LIMIT 1))/NULLIF(julianday(max(day))-julianday(min(day)),0),0.0) FROM samples",[],|r|r.get(0))?;
                 let mut names = vec![self.device.clone()];
                 names.extend(self.peers.keys().cloned());
                 let prefs = self.prefs()?;

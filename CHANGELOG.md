@@ -7,6 +7,20 @@ Release notes for each tagged version. Older releases are described on the
 
 ### Security, leaks & reliability
 
+- Hardened `POST /archive` with path deduplication, ancestor-folder folding, a
+  `10,000`-path / `200,000`-entry cap, and non-blocking error reporting so
+  stalled ZIP clients can never wedge server archive slots or blocking threads.
+- Hardened Windows `write_private()` and Drive `publish_bridge()` to restrict
+  temp-file ACLs (`0o600` / owner-only) **before** writing secret bytes,
+  swept stale `hashes-*.json` caches (>60 days) and unlocked `.jalantol-sync.lock`
+  files, and purged stale `baper_gate` rows on satellite unpair.
+- Hardened Desktop IPC (`share_stats`, `open_share`) with explicit lock-screen
+  guards, bounded `sync_log` reads to the final 64 KiB + secret redaction,
+  moved `child.kill()` / `wait()` off the global `Supervisor` mutex, and wired
+  full timer/Tauri-listener/SSE/storage-abort cleanup across `setup.js`,
+  `share.js`, `sync.js`, `drive.js`, `workspace.js`, `storage.js`, and Web
+  Share `app.js` (including wall-clock sleep-safe idle lock and `sessionStorage`
+  audio resume positions).
 - Hardened `drop_only` shares to reject conditional overwrites (`PUT /file?old=`)
   and delta patches (`POST /delta`) with `403 Forbidden`, enforced `--once` and
   `max_downloads` on inline guest downloads, and restricted `?inline=1` to safe
@@ -37,6 +51,18 @@ Release notes for each tagged version. Older releases are described on the
 
 ### Performance & system design
 
+- Eliminated intermediate 512 KiB `memcpy` allocations in `pump_limited()`,
+  parallelized TCP port probes in `service::installed()`, added Drive SQLite
+  schema v6 (`j_marker` partial index, dropped redundant `remote` index),
+  moved read-only Drive queries (`accounting`, `diff`, `alarms`, `monitor`,
+  `usage`, `unreferenced`, `next_due`, `snapshot_manifest`) off the writer
+  mutex onto `self.reader()`, batched `scan.rs` hash-cache flushes, and
+  eliminated O(N²) thumbnail lookups, synthetic checkbox storms, and full-object
+  `JSON.stringify` polling signatures in the Drive dashboard.
+- Added `jalantol serve --max-downloads N` (with shutdown transfer summary),
+  `jalantol send --replace` (atomic CAS + FastCDC delta),
+  `jalantol guest {create,list,revoke}`, `jalantol verify HOST FOLDER`, and
+  `jalantol drive snapshots --device NAME`.
 - Reused per-worker `256 KiB` hashing buffers in `files::hash_jobs()`, a
   reusable chunk buffer in `client::download_delta()`, and a single frame buffer
   in `drive::transfer::recover()`, eliminating repeated multi-MiB heap
@@ -61,6 +87,16 @@ Release notes for each tagged version. Older releases are described on the
 
 ### Web share UI, voice & audio
 
+- Added pure DOM **Markdown preview** (`Formatted / Raw` for `.md`), **Pretty
+  JSON** formatting for `.json`, **Find in file…** text search with match
+  highlighting, **Photo Slideshow** (`4s`) + `R` / `+` / `-` / `0` preview
+  shortcuts, **Mini-Player** position resume + **Sleep timer** (`15m / 30m /
+  End`), **Into subfolder…** write-share upload target, monotonic batch upload
+  speed/ETA, and Dark Mode active-button contrast fixes.
+- Added **2-step Key QR** handoff (30s auto-hide + blur/lock wipe) to Desktop
+  Share, **lockstep conflict diff scroll + `↑ Prev / ↓ Next diff` jump** to
+  Desktop Sync, and built-in **quick actions + keyboard arrow navigation** to
+  the Drive Dashboard `Ctrl+K` command palette.
 - Added inline **QR code**, **1-time link**, and **Revoke** controls to the
   Preview **Share link** popover (powered by offline `/qr.js`).
 - Made **Folder Composition Bar** segments clickable filters, added per-category

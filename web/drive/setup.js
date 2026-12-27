@@ -5,11 +5,11 @@ let busy = false, client = "", state;
 async function task(text, run) {
   if (busy) return;
   busy=true;
-  document.querySelectorAll("button,input").forEach(b=>b.disabled=true);
+  document.querySelectorAll("button,input,select").forEach(b=>b.disabled=true);
   el("message").textContent=text;
   try {await run();if(el("message").textContent===text)el("message").textContent="";}
   catch(e){el("message").textContent=String(e);}
-  finally {busy=false;document.querySelectorAll("button,input").forEach(b=>b.disabled=false);ready();}
+  finally {busy=false;document.querySelectorAll("button,input,select").forEach(b=>b.disabled=false);ready();}
 }
 // "Open dashboard" stays off until everything it needs is there.
 function ready() {
@@ -29,10 +29,18 @@ async function inspect(initial=false) {
   state=await invoke("diagnostics");
   el("status").textContent=state.port ? "Connected · 127.0.0.1:"+state.port : state.signedIn ? "Sign-in saved" : "Setup required";
   el("checks").textContent=["Agent executable · "+(state.available?"Found":"Missing"),"OS credential file · "+(state.signedIn?"Found":"Not connected"),"Automatic restarts · "+state.restarts,state.notice].join("\n");
-  el("setup").hidden=!!state.port;
-  el("running").hidden=!state.port;
+  el("setup").hidden=!!state.port || !!state.locked;
+  el("running").hidden=!state.port && !state.locked;
   if (el("fromKit")) el("fromKit").hidden = !!state.locked;
-  if (state.locked) hideSecrets(true);
+  if (state.locked) {
+    hideSecrets(true);
+    for (const id of ["device","source","restore","peers","tlsDir","kit","kitInto"]) {
+      if (el(id)) el(id).value = "";
+    }
+    if (el("kitSnapshot")) el("kitSnapshot").replaceChildren();
+    if (el("kitResult")) el("kitResult").textContent = "";
+    kitPath = "";
+  }
   el("agentStatus").textContent=state.locked?"Dashboard locked. Reopen with your operating system keyring.":"The agent is running on port "+state.port+".";
   el("verified").hidden=!state.signedIn;
   el("drop").hidden=state.signedIn;
@@ -81,8 +89,11 @@ if(el("copyCode")) el("copyCode").onclick=async()=>{
 };
 el("revealCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
 el("showCode").onclick=()=>task("Authenticate to show the recovery code…",showCode);
+let genMaskTimer = null;
 function hideSecrets(clearValues = false){
   clearCode();
+  clearTimeout(genMaskTimer);
+  genMaskTimer = null;
   for(const id of ["backupKey","recoveryKey","pairKey","kitRecovery","kitBackup"]){
     const f=el(id);
     if(!f) continue;
@@ -107,6 +118,8 @@ for(const [genBtn,inputId,label] of [["genBackup","backupKey","backup key"],["ge
     const field=el(inputId);
     field.value=key;
     field.type="text";
+    clearTimeout(genMaskTimer);
+    genMaskTimer=setTimeout(()=>hideSecrets(false),60000);
     let copied=false;
     try{await navigator.clipboard.writeText(key);copied=true;}catch{}
     el("message").textContent=copied
@@ -236,11 +249,21 @@ el("cancelKit").onclick=async()=>{
   await invoke("cancel_restore").catch(e=>{el("message").textContent=String(e);});
 };
 el("sign").onclick=el("change").onclick=()=>task("Select your Desktop OAuth client…",async()=>login(await invoke("pick",{client:true})));
-window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({payload})=>{
-  const acceptOAuth = !state?.port && !state?.signedIn;
+const unlisteners = [];
+const trackUnlisten = p => {
+  if (p && typeof p.then === "function") p.then(fn => { if (typeof fn === "function") unlisteners.push(fn); }).catch(() => {});
+};
+addEventListener("pagehide", () => {
+  hideSecrets(false);
+  while (unlisteners.length) {
+    try { unlisteners.pop()(); } catch {}
+  }
+});
+trackUnlisten(window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({payload})=>{
+  const acceptOAuth = !state?.port && !state?.signedIn && !state?.locked;
   el("drop").classList.toggle("active",acceptOAuth && (payload.type==="over"||payload.type==="enter"));
   if(acceptOAuth && payload.type==="drop") task("Checking file…",()=>login(payload.paths[0]));
-});
+}));
 for(const k of ["source","restore"]) el(k==="source"?"chooseSource":"chooseRestore").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:k});
   if(path)el(k).value=path;
@@ -291,7 +314,11 @@ function paintNavBadges(summary) {
   });
 }
 invoke("desktop_summary").then(paintNavBadges).catch(() => {});
-window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
+trackUnlisten(window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
   paintNavBadges(payload);
-})?.catch?.(() => {});
+  if (payload?.locked) {
+    hideSecrets(true);
+    if (!busy) inspect().catch(() => {});
+  }
+}));
 task("",async()=>{await inspect(true);await keyStatus();});

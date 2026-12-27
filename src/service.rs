@@ -259,9 +259,18 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
 }
 #[cfg(not(unix))]
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
-    fs::write(path, text)?;
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".jalantol-key-")
+        .tempfile_in(dir)?;
+    // Restrict ACLs on the empty temp file BEFORE writing secret bytes so
+    // inherited NTFS permissions never briefly expose plaintext keys on disk.
     #[cfg(windows)]
-    restrict_windows_acl(path);
+    restrict_windows_acl(tmp.path());
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -443,17 +452,14 @@ pub fn installed() -> Vec<ServiceEntry> {
     if supported().is_err() {
         return Vec::new();
     }
-    let mut entries = Vec::new();
-    // Resolve local Tailscale IPv4 at most once across all installed services.
-    let mut cached_ts: Option<Option<std::net::Ipv4Addr>> = None;
-    let mut is_listening = |bind: Option<std::net::Ipv4Addr>, port: u16| -> bool {
-        let ip = match bind {
-            Some(ip) => Some(ip),
-            None => *cached_ts.get_or_insert_with(tailscale_ipv4),
-        };
-        ip.and_then(|ip| probe_addr(ip, port))
-            .is_some_and(|(_, ok)| ok)
-    };
+    struct Raw {
+        name: String,
+        folder: String,
+        bind: Option<std::net::Ipv4Addr>,
+        port: u16,
+        write: bool,
+    }
+    let mut raw = Vec::new();
     if cfg!(target_os = "linux") {
         if let Some(dir) = dirs::config_dir().map(|d| d.join("systemd/user"))
             && let Ok(read) = fs::read_dir(dir)
@@ -474,13 +480,12 @@ pub fn installed() -> Vec<ServiceEntry> {
                 };
                 let (bind, port) = flags_endpoint(&words);
                 let write = words.contains(&"--write");
-                let listening = is_listening(bind, port);
-                entries.push(ServiceEntry {
+                raw.push(Raw {
                     name: name.to_owned(),
                     folder,
+                    bind,
                     port,
                     write,
-                    listening,
                 });
             }
         }
@@ -501,17 +506,46 @@ pub fn installed() -> Vec<ServiceEntry> {
             let Ok(about) = serde_json::from_slice::<About>(&bytes) else {
                 continue;
             };
-            let listening = is_listening(about.bind, about.port);
-            entries.push(ServiceEntry {
+            raw.push(Raw {
                 name: name.to_owned(),
                 folder: about.folder.display().to_string(),
+                bind: about.bind,
                 port: about.port,
                 write: about.write,
-                listening,
             });
         }
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    raw.sort_by(|a, b| a.name.cmp(&b.name));
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    // Resolve local Tailscale IPv4 at most once, then probe service ports in parallel.
+    let ts_ip = raw
+        .iter()
+        .any(|r| r.bind.is_none())
+        .then(tailscale_ipv4)
+        .flatten();
+    let mut entries = Vec::with_capacity(raw.len());
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(raw.len());
+        for r in &raw {
+            let ip = r.bind.or(ts_ip);
+            let port = r.port;
+            handles.push(s.spawn(move || {
+                ip.and_then(|ip| probe_addr(ip, port))
+                    .is_some_and(|(_, ok)| ok)
+            }));
+        }
+        for (r, h) in raw.into_iter().zip(handles) {
+            entries.push(ServiceEntry {
+                name: r.name,
+                folder: r.folder,
+                port: r.port,
+                write: r.write,
+                listening: h.join().unwrap_or(false),
+            });
+        }
+    });
     entries
 }
 

@@ -189,6 +189,8 @@ pub struct ServeOptions {
     pub drop_only: bool,
     /// Stop the share automatically after one completed download.
     pub once: bool,
+    /// Stop the share automatically after N completed downloads (`--max-downloads`).
+    pub max_downloads: Option<u64>,
     /// Print a terminal QR code for the share URL.
     pub qr: bool,
     /// Unix timestamp (seconds) when `--for` will automatically stop the share.
@@ -206,7 +208,7 @@ struct Share {
     token: String,
     write: bool,
     drop_only: bool,
-    once: Option<Arc<tokio::sync::Notify>>,
+    max_downloads: Option<(u64, Arc<tokio::sync::Notify>)>,
     expires_at: Option<u64>,
     downloads: std::sync::atomic::AtomicU64,
     uploads_done: std::sync::atomic::AtomicU64,
@@ -299,7 +301,8 @@ pub async fn serve(
     } else {
         "read only"
     };
-    let once_notify = opts.once.then(|| Arc::new(tokio::sync::Notify::new()));
+    let max_dl = opts.max_downloads.or_else(|| opts.once.then_some(1));
+    let max_dl_notify = max_dl.map(|n| (n, Arc::new(tokio::sync::Notify::new())));
     let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())
         .context("open the shared folder")?;
     let idle = std::env::var("JALANTOL_UPLOAD_IDLE_SECS")
@@ -315,7 +318,7 @@ pub async fn serve(
         token,
         write,
         drop_only: opts.drop_only,
-        once: once_notify.clone(),
+        max_downloads: max_dl_notify.clone(),
         expires_at: opts.expires_at,
         downloads: Default::default(),
         uploads_done: Default::default(),
@@ -394,6 +397,7 @@ pub async fn serve(
             let s = sweep.clone();
             let _ = spawn_blocking(move || {
                 let _ = files::empty_trash_confined(&s.dir, files::TRASH_DAYS);
+                files::HashCache::sweep_stale_caches(Duration::from_secs(60 * 86_400));
                 s.cache.prune_missing(&files::Source::Confined(&s.dir));
                 let _ = s.cache.save();
             })
@@ -474,11 +478,15 @@ pub async fn serve(
         .with_state(state.clone());
     let stop_events = state.shutdown.clone();
     let stop = async move {
-        if let Some(once) = once_notify {
+        if let Some((limit, notify)) = max_dl_notify {
             tokio::select! {
                 () = shutdown => {}
-                () = once.notified() => {
-                    eprintln!("One download completed (--once); stopping share.");
+                () = notify.notified() => {
+                    if limit == 1 {
+                        eprintln!("One download completed (--once); stopping share.");
+                    } else {
+                        eprintln!("Reached download limit ({limit}); stopping share.");
+                    }
                 }
             }
         } else {
@@ -488,6 +496,19 @@ pub async fn serve(
     };
     run(listener, app, stop).await;
     sweeper.abort();
+    let dl = state.downloads.load(Ordering::Relaxed);
+    let ul = state.uploads_done.load(Ordering::Relaxed);
+    let sent = state.bytes_sent.load(Ordering::Relaxed);
+    let recv = state.bytes_received.load(Ordering::Relaxed);
+    if dl > 0 || ul > 0 {
+        eprintln!(
+            "Session summary: {} ({} sent), {} ({} received).",
+            crate::client::count(dl as usize, "download", "downloads"),
+            crate::client::size(sent),
+            crate::client::count(ul as usize, "upload", "uploads"),
+            crate::client::size(recv),
+        );
+    }
     let _ = spawn_blocking(move || state.cache.save()).await;
     Ok(())
 }
@@ -644,13 +665,16 @@ async fn features() -> Json<Features> {
 }
 
 async fn stats(State(s): State<Shared>) -> Json<serde_json::Value> {
+    let dl = s.downloads.load(Ordering::Relaxed);
     Json(serde_json::json!({
-        "downloads": s.downloads.load(Ordering::Relaxed),
+        "downloads": dl,
         "uploads": s.uploads_done.load(Ordering::Relaxed),
         "bytes_sent": s.bytes_sent.load(Ordering::Relaxed),
         "bytes_received": s.bytes_received.load(Ordering::Relaxed),
         "expires_at": s.expires_at,
-        "once": s.once.is_some(),
+        "once": s.max_downloads.as_ref().is_some_and(|(n, _)| *n == 1),
+        "max_downloads": s.max_downloads.as_ref().map(|(n, _)| *n),
+        "downloads_remaining": s.max_downloads.as_ref().map(|(n, _)| n.saturating_sub(dl)),
     }))
 }
 
@@ -750,7 +774,7 @@ async fn list(
         return Ok(Json(web::Page::drop_only_inbox(
             folder,
             s.expires_at,
-            s.once.is_some(),
+            s.max_downloads.as_ref().is_some_and(|(n, _)| *n == 1),
         ))
         .into_response());
     }
@@ -1310,17 +1334,17 @@ fn pump_limited(
     let mut left = count;
     let mut sent = 0u64;
     let mut held: Option<Bytes> = None;
-    // Reuse one read buffer across the entire transfer instead of zero-filling
-    // a new 256 KiB Vec on every chunk; use 512 KiB chunks for large streams.
+    // Read directly into an owned Vec per chunk and transfer ownership into Bytes
+    // without zero-filling or an intermediate 512 KiB copy_from_slice memcpy.
     let chunk_cap = if count >= 4 * 1024 * 1024 {
         512 * 1024
     } else {
         256 * 1024
     };
-    let mut buf = vec![0u8; count.min(chunk_cap) as usize];
     while left > 0 {
-        let want = left.min(buf.len() as u64) as usize;
-        let n = match file.read(&mut buf[..want]) {
+        let want = left.min(chunk_cap) as usize;
+        let mut chunk = Vec::with_capacity(want);
+        match file.by_ref().take(want as u64).read_to_end(&mut chunk) {
             Ok(0) => {
                 send(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -1328,23 +1352,23 @@ fn pump_limited(
                 )));
                 return (false, sent);
             }
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(n) => {
+                left -= n as u64;
+                if let Some(previous) = held.replace(Bytes::from(chunk)) {
+                    let chunk_len = previous.len() as u64;
+                    if let Some(lim) = limiter {
+                        lim.throttle_blocking(chunk_len);
+                    }
+                    if !send(Ok(previous)) {
+                        return (false, sent);
+                    }
+                    sent += chunk_len;
+                }
+            }
             Err(e) => {
                 send(Err(e));
                 return (false, sent);
             }
-        };
-        left -= n as u64;
-        if let Some(previous) = held.replace(Bytes::copy_from_slice(&buf[..n])) {
-            let chunk_len = previous.len() as u64;
-            if let Some(lim) = limiter {
-                lim.throttle_blocking(chunk_len);
-            }
-            if !send(Ok(previous)) {
-                return (false, sent);
-            }
-            sent += chunk_len;
         }
     }
     if !file.metadata().is_ok_and(|m| Stamp::of(&m) == stamp) {
@@ -1485,8 +1509,10 @@ async fn stream_inner(
                     "bytes_sent": bytes_sent,
                 }),
             );
-            if let Some(once) = &stats_share.once {
-                once.notify_one();
+            if let Some((limit, notify)) = &stats_share.max_downloads
+                && downloads >= *limit
+            {
+                notify.notify_one();
             }
         }
     });

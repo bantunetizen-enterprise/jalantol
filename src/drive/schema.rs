@@ -6,7 +6,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 /// Highest schema step this release understands.
-pub const VERSION: i64 = 5;
+pub const VERSION: i64 = 6;
 
 // Base tables shared by every catalog created since 0.5. Safe to re-run.
 pub(super) const BASE: &str = "
@@ -82,6 +82,13 @@ CREATE INDEX IF NOT EXISTS member_items_job ON member_items(job,set_id);
 CREATE TABLE IF NOT EXISTS snapshot_parts(snap INTEGER NOT NULL, part TEXT NOT NULL, set_id INTEGER NOT NULL, PRIMARY KEY(snap,part)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS snapshot_parts_set ON snapshot_parts(set_id,snap);
 ALTER TABLE snapshots ADD COLUMN root TEXT;
+";
+
+// Step 6: index `.jtref` markers and remove the duplicate `remote` index.
+const STEP6: &str = "
+ALTER TABLE jobs ADD COLUMN j_marker TEXT GENERATED ALWAYS AS (coalesce(json_extract(data,'$.marker'),'')) VIRTUAL;
+CREATE INDEX IF NOT EXISTS jobs_marker ON jobs(j_marker) WHERE j_marker != '';
+DROP INDEX IF EXISTS remote;
 ";
 
 // Views and triggers. Recreated whenever this text (or the FTS flag) changes.
@@ -250,6 +257,9 @@ pub fn migrate(db: &Connection) -> Result<()> {
                  DELETE FROM history_fts;
                  INSERT INTO history_fts(rowid,path) SELECT id,json_extract(data,'$.path') FROM jobs WHERE state IN ('done','restoring');",
             )?;
+        }
+        if version < 6 {
+            run_step(db, STEP6)?;
         }
         if fts && !has(db, "table", "history_fts")? {
             db.execute_batch(

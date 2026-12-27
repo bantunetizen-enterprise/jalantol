@@ -406,3 +406,70 @@ pub fn holds_command_with(
         place(hold)
     ))
 }
+
+/// Lists completed snapshots recorded in a device's catalog (for headless servers).
+pub fn snapshots_cli(dir: &Path, vault: &[u8; 32], device: &str, json_out: bool) -> Result<String> {
+    let db = catalog(dir, vault)?;
+    let rows = db
+        .prepare(
+            "SELECT r.id, r.at, r.source, r.dest,
+                    coalesce(s.files, (SELECT count(*) FROM members WHERE snap=r.id)),
+                    coalesce(s.excluded, 0)
+             FROM ready_snapshots r
+             LEFT JOIN snap_summary s ON s.snap = r.id
+             ORDER BY r.id DESC
+             LIMIT 200",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if json_out {
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|(id, at, source, dest, files, excluded)| {
+                json!({
+                    "id": id,
+                    "at": at,
+                    "source": source,
+                    "dest": dest,
+                    "files": files,
+                    "excluded": excluded,
+                })
+            })
+            .collect();
+        return Ok(serde_json::to_string(&json!({
+            "device": device,
+            "count": items.len(),
+            "snapshots": items,
+        }))?);
+    }
+    if rows.is_empty() {
+        return Ok(format!("No completed snapshots recorded for {device} yet."));
+    }
+    let mut lines = vec![format!("{device} — {} snapshot(s):", rows.len())];
+    for (id, at, source, dest, files, excluded) in &rows {
+        let target = if source.is_empty() {
+            dest.clone()
+        } else {
+            format!("{dest} / {source}")
+        };
+        let excl = if *excluded > 0 {
+            format!(", {excluded} excluded")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "  #{id:<4} {}  {target}  ({files} files{excl})",
+            when(*at)
+        ));
+    }
+    Ok(lines.join("\n"))
+}

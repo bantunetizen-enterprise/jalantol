@@ -228,6 +228,14 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// List completed snapshots recorded in a device's catalog (no agent needed).
+    Snapshots {
+        #[arg(long)]
+        device: String,
+        /// Print as JSON (for monitors and scripts).
+        #[arg(long)]
+        json: bool,
+    },
     /// Preview or apply history pruning on a device catalog (for headless satellites).
     Retention {
         #[arg(long)]
@@ -869,7 +877,7 @@ impl Hub {
     }
     fn usage(&self) -> Result<u64> {
         Ok(self
-            .db()
+            .reader()?
             .query_row("SELECT sent FROM usage WHERE day=?", [day()], |r| r.get(0))
             .optional()?
             .unwrap_or(0))
@@ -1159,6 +1167,15 @@ pub fn run(action: Action) -> Result<()> {
                 ))
                 .into());
             }
+            return Ok(());
+        }
+        Action::Snapshots { device, json } => {
+            validate_device(&device)?;
+            let vault = auth::vault(false)?;
+            println!(
+                "{}",
+                status::snapshots_cli(&base.join(&device), &vault, &device, json)?
+            );
             return Ok(());
         }
         Action::Retention {

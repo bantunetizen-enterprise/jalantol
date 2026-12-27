@@ -61,7 +61,7 @@ impl Hub {
         )
     }
     pub fn accounting(&self) -> Result<Value> {
-        let db = self.db();
+        let db = self.reader()?;
         let (ack,retry,pending):(u64,u64,u64)=db.query_row("SELECT coalesce(sum(ack),0),coalesce(sum(retry),0),coalesce(sum(pending),0) FROM ledger WHERE day=?",[day()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let mut stmt = db.prepare("SELECT day,used FROM quota ORDER BY day DESC LIMIT 30")?;
         let samples = stmt

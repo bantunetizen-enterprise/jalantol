@@ -37,6 +37,10 @@ function tinyWav() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jalantol-share-ui-"));
   const key = crypto.randomBytes(24).toString("hex");
   fs.writeFileSync(path.join(dir, "readme.txt"), "hello from share ui");
+  fs.writeFileSync(
+    path.join(dir, "notes.md"),
+    "# Release Notes\n\n- **Fast** local transfer\n- Check `jalantol verify` works\n",
+  );
   fs.writeFileSync(path.join(dir, "metrics.csv"), "name,score\nalpha,98\nbeta,87\n");
   fs.writeFileSync(path.join(dir, "pixel.png"), PNG_1X1);
   fs.writeFileSync(
@@ -99,9 +103,9 @@ function tinyWav() {
     await page.click("#catBar button:has-text('Media')");
     assert.equal(await page.locator("#rows .item").count(), 2);
     await page.click("#compBar button.seg-doc");
-    assert.equal(await page.locator("#rows .item").count(), 2);
+    assert.equal(await page.locator("#rows .item").count(), 3);
     await page.click("#compBar button.seg-doc");
-    assert.equal(await page.locator("#rows .item").count(), 7);
+    assert.equal(await page.locator("#rows .item").count(), 8);
 
     // Keyboard J + Enter on focused folder opens the folder (never downloads ZIP).
     await page.keyboard.press("j");
@@ -139,6 +143,17 @@ function tinyWav() {
     await page.waitForSelector("#guestQrBox .qr-svg svg");
     await page.click('#guestQrBox button:has-text("Revoke")');
     await page.waitForSelector("#guestQrBox[hidden]", { state: "attached" });
+    await page.click("#previewClose");
+    await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
+
+    // Markdown preview renders Formatted view by default, toggles to Raw, and highlights Find-in-file matches.
+    await page.locator('#rows .item:has-text("notes.md") .row-action').click();
+    await page.waitForSelector("#previewModal[open]");
+    await page.locator("#previewBody .md-view h1").getByText("Release Notes").waitFor();
+    await page.click('#previewBody button:has-text("Raw")');
+    await page.locator("#previewBody pre").getByText("# Release Notes").waitFor();
+    await page.fill("#previewBody .find-bar input", "verify");
+    await page.waitForSelector("#previewBody mark.hit");
     await page.click("#previewClose");
     await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
 

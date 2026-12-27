@@ -11,6 +11,8 @@ use tower_http::compression::{
 /// Most matches a subfolder search returns, and most entries it visits.
 const SEARCH_MATCHES: usize = 500;
 const SEARCH_VISITS: usize = 200_000;
+const ARCHIVE_MAX_PATHS: usize = 10_000;
+const ARCHIVE_MAX_ENTRIES: usize = 200_000;
 
 /// An embedded asset the browser may keep, revalidating it by content hash.
 pub fn asset(headers: &HeaderMap, content_type: &'static str, body: &'static str) -> Response {
@@ -242,7 +244,7 @@ pub(super) fn page(s: &Share, q: &Params) -> Result<Page, Failure> {
         total: Some(total),
         truncated,
         expires_at: s.expires_at,
-        once: s.once.is_some(),
+        once: s.max_downloads.as_ref().is_some_and(|(n, _)| *n == 1),
     })
 }
 
@@ -336,27 +338,47 @@ pub(super) async fn archive(
     if s.drop_only {
         return Err(DROP_ONLY);
     }
-    if paths.is_empty() {
+    if paths.is_empty() || paths.len() > ARCHIVE_MAX_PATHS {
         return Err(INVALID);
     }
     let permit = s.archives.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let checked = s.clone();
     let items_info = blocking(move || {
         let source = files::Source::Confined(&checked.dir);
-        let mut items = vec![];
+        let mut raw = Vec::with_capacity(paths.len());
         for path in &paths {
-            files::resolve(&checked.root, path).map_err(|_| INVALID)?;
-            let meta = checked.dir.symlink_metadata(path).map_err(|_| MISSING)?;
+            let trimmed = path.trim_matches('/');
+            if trimmed.is_empty() {
+                return Err(INVALID);
+            }
+            files::resolve(&checked.root, trimmed).map_err(|_| INVALID)?;
+            let meta = checked.dir.symlink_metadata(trimmed).map_err(|_| MISSING)?;
             if !meta.is_file() && !meta.is_dir() {
                 return Err(INVALID);
             }
-            items.push((path.clone(), meta.is_dir()));
+            raw.push((trimmed.to_owned(), meta.is_dir()));
         }
+        // Sort, deduplicate, and fold children covered by an already-selected ancestor folder.
+        raw.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut items: Vec<(String, bool)> = Vec::with_capacity(raw.len());
+        for (path, is_dir) in raw {
+            if let Some((prev_path, prev_dir)) = items.last()
+                && (*prev_path == path
+                    || (*prev_dir
+                        && path.len() > prev_path.len()
+                        && path.starts_with(prev_path)
+                        && path.as_bytes()[prev_path.len()] == b'/'))
+            {
+                continue;
+            }
+            items.push((path, is_dir));
+        }
+        let clean_paths: Vec<String> = items.iter().map(|(p, _)| p.clone()).collect();
         // Names inside the archive are relative to the deepest folder shared by all items.
-        let common = common_dir_prefix(&paths);
+        let common = common_dir_prefix(&clean_paths);
         let base = common.trim_end_matches('/');
-        let name = match (paths.len(), base) {
-            (1, _) => leaf(&paths[0]).to_owned(),
+        let name = match (clean_paths.len(), base) {
+            (1, _) => leaf(&clean_paths[0]).to_owned(),
             (_, "") => source.folder_name(&checked.root),
             (_, dir) => leaf(dir).to_owned(),
         };
@@ -380,15 +402,21 @@ pub(super) async fn archive(
         );
         match write_zip(&s, items, strip, out) {
             Ok(()) => {
-                s.downloads
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Some(once) = &s.once {
-                    once.notify_one();
+                let n = s
+                    .downloads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if let Some((limit, notify)) = &s.max_downloads
+                    && n >= *limit
+                {
+                    notify.notify_one();
                 }
             }
             Err(e) => {
-                // Ends the body with an error, so a partial archive never looks whole.
-                let _ = tx.blocking_send(Err(e));
+                // Non-blocking send: if the channel is already full (stalled client),
+                // dropping `tx` still aborts the HTTP body immediately without wedging
+                // this blocking thread or holding the `s.archives` permit forever.
+                let _ = tx.try_send(Err(e));
             }
         }
     });
@@ -418,8 +446,13 @@ fn write_zip(
     let source = files::Source::Confined(&s.dir);
     let mut skipped = vec![];
     pending.reverse();
+    let mut visited = 0usize;
     let mut buf = vec![0u8; 256 * 1024];
     while let Some((path, dir)) = pending.pop() {
+        visited += 1;
+        if visited > ARCHIVE_MAX_ENTRIES {
+            return Err(io::Error::other("archive exceeds maximum entry limit"));
+        }
         let inside = path
             .get(strip..)
             .ok_or_else(|| io::Error::other("bad path"))?;

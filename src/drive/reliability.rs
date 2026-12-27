@@ -274,7 +274,7 @@ impl Hub {
              AND id NOT IN (SELECT job FROM members) AND id NOT IN(SELECT replacement FROM repairs)
              AND (j_remote='' OR j_remote NOT IN (SELECT remote FROM live_pins));
           DELETE FROM managed WHERE remote NOT IN (SELECT j_remote FROM jobs WHERE j_remote!='')
-            AND remote NOT IN (SELECT json_extract(data,'$.marker') FROM jobs WHERE json_extract(data,'$.marker')!='')
+            AND remote NOT IN (SELECT j_marker FROM jobs WHERE j_marker!='')
             AND remote NOT IN (SELECT remote FROM retired);
           DELETE FROM pinned WHERE expires IS NOT NULL AND expires<CAST(strftime('%s','now') AS INTEGER);
           DELETE FROM hash_cache WHERE checked<CAST(strftime('%s','now') AS INTEGER)-90*86400;
@@ -513,12 +513,18 @@ impl Hub {
             let tx = db.transaction()?;
             if good {
                 tx.execute("DELETE FROM damage WHERE remote=?", [&j.remote])?;
-                tx.execute("DELETE FROM invalid WHERE job IN(SELECT id FROM jobs WHERE json_extract(data,'$.remote')=? AND json_extract(data,'$.hash')=?)",params![j.remote,j.hash])?;
+                tx.execute(
+                    "DELETE FROM invalid WHERE job IN(SELECT id FROM jobs WHERE j_remote=? AND j_hash=?)",
+                    params![j.remote, j.hash],
+                )?;
                 bytes += j.total();
             } else {
                 bad += 1;
                 tx.execute("INSERT OR IGNORE INTO damage VALUES(?)", [&j.remote])?;
-                tx.execute("INSERT OR REPLACE INTO invalid SELECT id,'Full recovery check failed' FROM jobs WHERE state IN ('done','restoring') AND json_extract(data,'$.remote')=?",[&j.remote])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO invalid SELECT id,'Full recovery check failed' FROM jobs WHERE state IN ('done','restoring') AND j_remote=?",
+                    [&j.remote],
+                )?;
             }
             tx.execute(
                 "INSERT OR REPLACE INTO meta VALUES('scrub_cursor',?)",
@@ -579,7 +585,7 @@ impl Hub {
         )?;
         tx.execute("DELETE FROM invalid WHERE job=?", [old])?;
         tx.execute("DELETE FROM repairs WHERE old=?", [old])?;
-        tx.execute("DELETE FROM damage WHERE remote=?1 AND NOT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.remote')=?1)",[&previous])?;
+        tx.execute("DELETE FROM damage WHERE remote=?1 AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=?1)",[&previous])?;
         tx.commit()?;
         drop(db);
         // The path now shares the replacement's object: leave a marker so
@@ -825,11 +831,13 @@ impl Hub {
             db.execute("DELETE FROM jobs WHERE id=?", [id])?;
             db.execute("UPDATE totals SET n=max(0,n-1),bytes=max(0,bytes-?1),older=max(0,older-?1) WHERE dest=?2",params![job.done,job.dest])?;
         }
+        members::collect(db)?;
         Ok(())
     }
     fn unreferenced(&self, remote: &str) -> Result<bool> {
-        Ok(self.db().query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=?1 OR json_extract(data,'$.marker')=?1)
+        Ok(self.reader()?.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=?1)
+             AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_marker=?1)
              AND NOT EXISTS(SELECT 1 FROM live_pins WHERE remote=?1)
              AND EXISTS(SELECT 1 FROM retired WHERE remote=?1)",
             [remote],
@@ -1166,6 +1174,7 @@ pub(super) fn vacuum_cli(dir: &std::path::Path, vault: &[u8; 32], device: &str) 
     let before = fs::metadata(&cat).map(|m| m.len()).unwrap_or(0);
     let conn = catalog::open(dir, vault)?;
     catalog::integrity(&conn, true)?;
+    members::collect(&conn)?;
     conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     drop(conn);
     let after = fs::metadata(&cat).map(|m| m.len()).unwrap_or(0);

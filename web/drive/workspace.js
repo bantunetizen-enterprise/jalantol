@@ -103,32 +103,57 @@ $("bell").onclick = () => {
 };
 // Waits for ms, but never refreshes a hidden page: polling stops while the
 // window is hidden and resumes immediately when it becomes visible again.
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const visible = () =>
-  document.visibilityState !== "hidden"
+const sleep = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+const visible = (signal) =>
+  document.visibilityState !== "hidden" || signal?.aborted
     ? Promise.resolve()
     : new Promise((resolve) => {
-        const check = () => {
-          if (document.visibilityState === "hidden") return;
+        const done = () => {
           document.removeEventListener("visibilitychange", check);
+          signal?.removeEventListener("abort", done);
           resolve();
         };
+        const check = () => {
+          if (document.visibilityState !== "hidden") done();
+        };
         document.addEventListener("visibilitychange", check);
+        signal?.addEventListener("abort", done, { once: true });
       });
-let stream = null, leaving = false;
-addEventListener("pagehide", () => { leaving = true; stream?.abort(); });
+let stream = null, eventsAbort = null, leaving = false;
+addEventListener("pagehide", () => {
+  leaving = true;
+  stream?.abort();
+  eventsAbort?.abort();
+});
 addEventListener("pageshow", () => { leaving = false; });
 async function events() {
+  eventsAbort?.abort();
+  eventsAbort = new AbortController();
+  const sig = eventsAbort.signal;
   if (nativeDrive) {
-    while (owner) {
-      await sleep(4000);
-      await visible();
+    while (owner && !sig.aborted) {
+      await sleep(4000, sig);
+      if (!owner || sig.aborted) return;
+      await visible(sig);
+      if (!owner || sig.aborted) return;
       await refreshSoon();
     }
     return;
   }
   let backoff = 1000;
-  while (owner) {
+  while (owner && !sig.aborted) {
     const controller = new AbortController();
     stream = controller;
     let reader;
@@ -155,12 +180,14 @@ async function events() {
         carry = text.slice(-4);
       }
     } catch (e) {
-      if (controller.signal.aborted && (!owner || leaving)) return;
+      if ((controller.signal.aborted || sig.aborted) && (!owner || leaving)) return;
       report(Error("Dashboard disconnected · Reconnecting…"));
       $("road").classList.add("offline");
-      await sleep(backoff);
+      await sleep(backoff, sig);
+      if (!owner || sig.aborted) return;
       backoff = Math.min(backoff * 2, 30000);
-      await visible();
+      await visible(sig);
+      if (!owner || sig.aborted) return;
       await refreshSoon();
     } finally {
       reader?.cancel().catch(() => {});
@@ -327,6 +354,7 @@ function road() {
     certWarnings +
     (overview.peer_status ? 1 : 0);
   $("bell").textContent = "Alerts" + (warnings ? " · " + warnings : "");
+  $("bell").classList.toggle("warn", warnings > 0);
   $("budgetNote").textContent +=
     " " +
     bytes(overview.accounting.ack) +
@@ -663,11 +691,12 @@ async function awaitProof(device, since) {
   // Every 2 s for two minutes, then every 10 s for up to half an hour: a
   // large file over a slow link still gets its answer.
   for (let i = 0; i < 230; i++) {
-    await new Promise((r) => setTimeout(r, i < 60 ? 2000 : 10000));
-    await visible();
-    if (seq !== proofSeq || !owner) return;
+    await sleep(i < 60 ? 2000 : 10000, eventsAbort?.signal);
+    if (seq !== proofSeq || !owner || leaving) return;
+    await visible(eventsAbort?.signal);
+    if (seq !== proofSeq || !owner || leaving) return;
     await refreshSoon();
-    if (seq !== proofSeq || !owner) return;
+    if (seq !== proofSeq || !owner || leaving) return;
     const x = devices.find((x) => x.device === device),
       p = x?.proven ?? x?.info?.proven;
     if (p?.at >= since && p.test !== false)
@@ -782,8 +811,11 @@ const thumbObserver =
     },
     { rootMargin: "300px" },
   );
-const thumbJob = (el) =>
-  allJobs("history").find((j) => idFor(j) === el.dataset.device + ":" + el.dataset.id);
+function thumbJobMap() {
+  const m = new Map();
+  for (const j of allJobs("history")) m.set(idFor(j), j);
+  return m;
+}
 function thumbShow(el, src) {
   const badge = el.querySelector(".badge");
   if (!badge || !el.isConnected) return;
@@ -794,11 +826,14 @@ function thumbShow(el, src) {
   img.dataset.preserve = "1";
   badge.replaceWith(img);
 }
-function thumbPump() {
+function thumbPump(jobMap) {
+  let map = jobMap;
   while (thumbLoading.size < 3 && thumbWanted.length) {
     const el = thumbWanted.shift();
-    const j = el.isConnected && thumbJob(el);
-    if (!j || thumbLoading.has(el)) continue;
+    if (!el.isConnected || thumbLoading.has(el)) continue;
+    if (!map) map = thumbJobMap();
+    const j = map.get(el.dataset.device + ":" + el.dataset.id);
+    if (!j) continue;
     const cached = thumbGet(j.remote);
     if (cached) {
       thumbShow(el, cached);
@@ -824,6 +859,7 @@ function clearThumbnails() {
   for (const el of thumbObserved) thumbObserver?.unobserve(el);
   thumbObserved.clear();
   thumbWanted.length = 0;
+  thumbFailed.clear();
   cache.clear();
 }
 function thumbnails() {
@@ -835,9 +871,10 @@ function thumbnails() {
       thumbObserved.delete(el);
     }
   for (let i = thumbWanted.length - 1; i >= 0; i--) if (!thumbWanted[i].isConnected) thumbWanted.splice(i, 1);
+  const jobMap = thumbJobMap();
   for (const el of document.querySelectorAll(".tiles [data-id]")) {
     if (!el.querySelector(".badge") || thumbObserved.has(el) || thumbLoading.has(el)) continue;
-    const j = thumbJob(el);
+    const j = jobMap.get(el.dataset.device + ":" + el.dataset.id);
     if (!j || j.size > 524288 || !/\.(jpg|jpeg|webp|png)$/i.test(j.path) || thumbFailed.has(j.remote)) continue;
     const cached = thumbGet(j.remote);
     if (cached) thumbShow(el, cached);
@@ -846,7 +883,7 @@ function thumbnails() {
       thumbObserver.observe(el);
     } else if (!thumbWanted.includes(el)) thumbWanted.push(el);
   }
-  thumbPump();
+  thumbPump(jobMap);
 }
 function download(name, data) {
   const a = document.createElement("a");
@@ -855,7 +892,7 @@ function download(name, data) {
   document.body.append(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
 function csv(items) {
   const format = (x) =>
@@ -876,6 +913,7 @@ async function copy(text) {
   else {
     const a = document.createElement("textarea");
     a.value = text;
+    a.style.cssText = "position:fixed;opacity:0;pointer-events:none";
     ($("form") || document.body).append(a);
     a.select();
     const copied = document.execCommand("copy");
@@ -980,7 +1018,7 @@ $("rows").oncontextmenu = (e) => {
 function palette() {
   modal(
     "Search Jalantol",
-    '<input id="query" type="search" autocomplete="off" placeholder="Find pages, devices and files"><div id="results"></div>',
+    '<input id="query" type="search" autocomplete="off" placeholder="Find pages, actions, devices and files (↑/↓ Enter)"><div id="results"></div>',
     "Search all history",
     async () => {
       $("search").value = $("query").value;
@@ -989,9 +1027,32 @@ function palette() {
       go("History");
     },
   );
+  const actions = [
+    ["Action · New upload", () => $("new").click()],
+    ["Action · " + (prefs().paused || prefs().drain ? "Resume all uploads" : "Pause all uploads"), () => $("pause").click()],
+    [
+      "Action · Toggle Dark / Light theme",
+      () => {
+        const cur = localStorage.jtTheme || "system";
+        localStorage.jtTheme = cur === "dark" ? "light" : "dark";
+        appearance();
+        notify("Theme: " + localStorage.jtTheme);
+      },
+    ],
+    [
+      "Action · Dashboard speed test",
+      async () => {
+        const start = performance.now();
+        await api("speed_test");
+        notify((1048.576 / (performance.now() - start)).toFixed(1) + " MB/s · dashboard link only");
+      },
+    ],
+    ["Action · Lock dashboard", () => $("reset").click()],
+  ];
   const pages = [...document.querySelectorAll("[data-tab]")].map((b) => [b.textContent, () => b.click()]);
   const recent = remembered("Recent");
   const matches = [
+    ...actions,
     ...pages,
     ...devices.map((d) => [d.device, () => go("Devices")]),
     ...allJobs("history")
@@ -999,7 +1060,14 @@ function palette() {
       .map((j) => [(recent.includes(idFor(j)) ? "Recent · " : "") + j.path, () => inspect(j.device, j.id)]),
     ...allJobs("jobs").map((j) => [j.path, () => go("Transfers")]),
   ];
+  let activeIdx = -1;
+  const paintActive = () => {
+    const btns = [...$("results").querySelectorAll("button")];
+    btns.forEach((b, i) => b.classList.toggle("active", i === activeIdx));
+    if (activeIdx >= 0 && btns[activeIdx]) btns[activeIdx].scrollIntoView({ block: "nearest" });
+  };
   $("query").oninput = () => {
+    activeIdx = -1;
     $("results").replaceChildren(
       ...matches
         .filter(([s]) => s.toLowerCase().includes($("query").value.toLowerCase()))
@@ -1015,6 +1083,22 @@ function palette() {
           return b;
         }),
     );
+  };
+  $("query").onkeydown = (e) => {
+    const btns = [...$("results").querySelectorAll("button")];
+    if (!btns.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      activeIdx = (activeIdx + 1) % btns.length;
+      paintActive();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      activeIdx = activeIdx <= 0 ? btns.length - 1 : activeIdx - 1;
+      paintActive();
+    } else if (e.key === "Enter" && activeIdx >= 0 && btns[activeIdx]) {
+      e.preventDefault();
+      btns[activeIdx].click();
+    }
   };
   $("query").oninput();
   $("query").focus();
@@ -1094,6 +1178,7 @@ $("main").addEventListener(
     if (op === "layout") {
       view = view === "list" ? "grid" : "list";
       localStorage.jtView = view;
+      if (view === "list") clearThumbnails();
       // Tiles and list rows differ (thumbnails), so rebuild instead of morphing.
       $("rows").replaceChildren();
       $("rows")._jtHtml = $("rows")._jtSignature = undefined;
@@ -1105,8 +1190,14 @@ $("main").addEventListener(
     }
     if (op === "select") {
       const marks = [...document.querySelectorAll("[data-pick]")];
-      const all = marks.every((x) => x.checked);
-      for (const x of marks) if (x.checked === all) x.click();
+      const all = marks.length > 0 && marks.every((x) => x.checked);
+      for (const x of marks) {
+        const next = !all;
+        x.checked = next;
+        if (next) selected.add(x.dataset.pick);
+        else selected.delete(x.dataset.pick);
+      }
+      if ($("bulk")) $("bulk").textContent = "Selected (" + selected.size + ")";
     }
     if (op === "bulk") bulk();
     if (op === "backups") go("Backups");

@@ -508,7 +508,21 @@ function render() {
   // Skip building rows at all when nothing they show has changed.
   const truncated = queue && devices.some((d) => (projectQueue ? d.jobs?.length === 100 : d.count > 100));
   const held = scheduled ? devices.map((d) => d.info?.held) : null;
-  const signature = JSON.stringify([tab, filter, view, onlyFav, prefs().paused, [...selected], truncated, list, held]);
+  const listSig = list.map((j) => [
+    j.device,
+    j.id,
+    j.state,
+    j.done,
+    j.total,
+    j.hold,
+    j.error,
+    j.finished,
+    j.power,
+    j.next,
+    j.rule,
+    j.rate ? Math.round(j.rate / 1024) : 0,
+  ]);
+  const signature = JSON.stringify([tab, filter, view, onlyFav, prefs().paused, [...selected], truncated, listSig, held]);
   if ($("rows")._jtSignature !== signature) {
     const kind = queue ? "j:" : scheduled ? "s:" : "h:";
     const items = list.map((j) => [kind + idFor(j), row(j)]);
@@ -633,6 +647,9 @@ if ($("toggleOwner")) {
   };
 }
 addEventListener("blur", hideOwnerKey);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) hideOwnerKey();
+});
 if ($("quick")?.querySelector("kbd") && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)) {
   $("quick").querySelector("kbd").textContent = "⌘K";
 }
@@ -657,6 +674,7 @@ async function signIn(credential) {
     events();
     prefill();
   } catch (err) {
+    owner = "";
     $("gate").classList.remove("loading");
     $("failure").textContent = err.message;
   }
@@ -666,7 +684,7 @@ if (!nativeDrive) {
   const launch = params.get("launch");
   if (launch && /^[a-f0-9]{64}$/.test(launch)) {
     params.delete("launch");
-    history.replaceState(null, "", location.pathname + "#" + params);
+    history.replaceState(null, "", location.pathname + (params.toString() ? "#" + params : ""));
     window.addEventListener("DOMContentLoaded", () => signIn(launch), { once: true });
   }
 }
@@ -715,6 +733,13 @@ $("reset").onclick = async () => {
   locking = true;
   window.jtSound?.cancelSpeech?.();
   if (typeof stream !== "undefined") stream?.abort();
+  if (typeof eventsAbort !== "undefined") eventsAbort?.abort();
+  if ($("dialog")?.open) $("dialog").close();
+  $("menu").hidden = $("main").hidden = $("prefs").hidden = true;
+  $("rows").replaceChildren();
+  $("who").textContent = "";
+  if (typeof clearThumbnails === "function") clearThumbnails();
+  if (typeof dropStorageCache === "function") dropStorageCache();
   try {
     await api("lock", {}, { timeout: 10000 });
   } catch {
@@ -791,6 +816,8 @@ function modal(title, html, label, submit) {
     }
   };
   if (!$("dialog").open) $("dialog").showModal();
+  const firstField = $("form").querySelector("input:not([type=hidden]):not(:disabled), select:not(:disabled), textarea:not(:disabled)");
+  if (firstField) firstField.focus();
 }
 function settings() {
   const p = prefs();

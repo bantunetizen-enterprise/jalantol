@@ -2368,3 +2368,196 @@ fn drop_only_blocks_overwrite_and_delta_guest_management_and_cli_json_flags() {
     );
     let _ = sse_client.join();
 }
+
+#[test]
+fn archive_dedup_max_downloads_send_replace_guest_cli_and_verify() {
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    fs::create_dir_all(host.path().join("sub")).unwrap();
+    fs::write(host.path().join("sub/nested.txt"), "inside-sub").unwrap();
+    fs::write(host.path().join("alpha.txt"), "v1-alpha").unwrap();
+
+    // 1. Archive deduplicates & folds ancestor paths, and rejects > 10_000 paths.
+    let share = Server::start(host.path(), true);
+    let c = client();
+    let zip_bytes = c
+        .post(format!("{}/archive", share.1))
+        .form(&[
+            ("key", KEY),
+            ("paths", r#"["sub","sub","sub/nested.txt","alpha.txt"]"#),
+        ])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+    let mut names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index(i).unwrap().name().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["alpha.txt", "sub/", "sub/nested.txt"]);
+
+    let many_paths: Vec<&str> = vec!["alpha.txt"; 10_001];
+    let too_many = c
+        .post(format!("{}/archive", share.1))
+        .form(&[
+            ("key", KEY),
+            ("paths", &serde_json::to_string(&many_paths).unwrap()),
+        ])
+        .send()
+        .unwrap();
+    assert_eq!(too_many.status(), 400);
+
+    // 2. `jalantol send --replace` atomically updates existing file and skips when unchanged.
+    fs::write(local.path().join("up.txt"), "v2-updated").unwrap();
+    let rep_out = share.run(
+        local.path(),
+        "send",
+        &["up.txt", "alpha.txt", "--replace"],
+        true,
+    );
+    assert!(rep_out.contains("alpha.txt"), "{rep_out}");
+    assert_eq!(
+        fs::read_to_string(host.path().join("alpha.txt")).unwrap(),
+        "v2-updated"
+    );
+    let same_out = share.run(
+        local.path(),
+        "send",
+        &["up.txt", "alpha.txt", "--replace"],
+        true,
+    );
+    assert!(same_out.contains("Unchanged"), "{same_out}");
+
+    // 3. `jalantol guest create / list / revoke` CLI workflow.
+    let guest_host = share.1.trim_start_matches("http://");
+    let run_guest = |args: &[&str]| -> String {
+        let out = Command::new(BIN)
+            .current_dir(local.path())
+            .env("JALANTOL_TOKEN", KEY)
+            .env("JALANTOL_STATE_DIR", state())
+            .arg("guest")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let created_raw = run_guest(&[
+        "create",
+        guest_host,
+        "alpha.txt",
+        "--ttl",
+        "10m",
+        "--max-downloads",
+        "1",
+        "--json",
+    ]);
+    let created: serde_json::Value = serde_json::from_str(created_raw.trim()).unwrap();
+    let ticket = created["ticket"].as_str().unwrap().to_owned();
+    assert_eq!(created["max_downloads"].as_u64(), Some(1));
+    let listed_raw = run_guest(&["list", guest_host, "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(listed_raw.trim()).unwrap();
+    assert!(
+        listed["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["ticket"] == ticket)
+    );
+    run_guest(&["revoke", guest_host, &ticket]);
+    assert_eq!(
+        c.get(format!("{}/g/{ticket}", share.1))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 4. `jalantol verify HOST FOLDER --json` detects identical vs modified/missing/extra.
+    let mirror = local.path().join("mirror");
+    share.run(local.path(), "sync", &["mirror"], true);
+    let ok_raw = share.run(local.path(), "verify", &["mirror", "--json"], true);
+    let ok_json: serde_json::Value = serde_json::from_str(ok_raw.trim()).unwrap();
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["matched"].as_u64(), Some(2));
+    // Tamper local file + add extra file -> exit code 6 (NeedsAttention).
+    fs::write(mirror.join("alpha.txt"), "corrupted!").unwrap();
+    fs::write(mirror.join("extra.txt"), "local-only").unwrap();
+    let bad = share
+        .command(local.path(), "verify", &["mirror", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(6));
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["mismatched"][0], "alpha.txt");
+    assert_eq!(bad_json["extra_local"][0], "extra.txt");
+    drop(share);
+
+    // 5. `jalantol serve --max-downloads 2` serves 2 full downloads then exits cleanly.
+    let mut cap = Command::new(BIN)
+        .env("JALANTOL_TOKEN", KEY)
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["serve", "--port", "0", "--max-downloads", "2"])
+        .arg(host.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out_reader = BufReader::new(cap.stdout.take().unwrap());
+    let mut cap_url = String::new();
+    let mut line = String::new();
+    while out_reader.read_line(&mut line).unwrap() > 0 {
+        if let Some(u) = line.strip_prefix("Open: ") {
+            cap_url = u.trim().trim_end_matches('/').to_owned();
+        }
+        if line.starts_with("Press Ctrl") {
+            break;
+        }
+        line.clear();
+    }
+    assert!(!cap_url.is_empty());
+    assert_eq!(
+        c.get(format!("{cap_url}/file?path=alpha.txt"))
+            .bearer_auth(KEY)
+            .send()
+            .unwrap()
+            .text()
+            .unwrap(),
+        "v2-updated"
+    );
+    let st1: serde_json::Value = c
+        .get(format!("{cap_url}/stats"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st1["max_downloads"].as_u64(), Some(2));
+    assert_eq!(st1["downloads_remaining"].as_u64(), Some(1));
+    assert!(cap.try_wait().unwrap().is_none());
+    assert_eq!(
+        c.get(format!("{cap_url}/file?path=alpha.txt"))
+            .bearer_auth(KEY)
+            .send()
+            .unwrap()
+            .text()
+            .unwrap(),
+        "v2-updated"
+    );
+    let waited = Instant::now();
+    let status = loop {
+        if let Some(st) = cap.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            waited.elapsed() < Duration::from_secs(10),
+            "serve --max-downloads 2 did not exit after 2 downloads"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+}

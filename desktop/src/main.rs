@@ -1304,7 +1304,9 @@ fn wait_helper(state: &Shared, child: Child, limit: Duration) -> Result<ExitStat
                 return Ok(status);
             }
             if Instant::now() >= deadline {
-                if let Some(mut child) = s.helper.take() {
+                let expired = s.helper.take();
+                drop(s);
+                if let Some(mut child) = expired {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
@@ -2174,7 +2176,7 @@ fn reap(child: Child) {
 async fn share_stats(state: tauri::State<'_, Shared>) -> Result<Value> {
     let target = {
         let mut s = state.lock().unwrap();
-        if s.lock_now() {
+        if s.lock_now() || s.key_hidden {
             None
         } else {
             s.share.as_ref().map(|r| (r.url.clone(), r.key.clone()))
@@ -3051,17 +3053,23 @@ async fn keep_both_conflict(
 }
 /// Stops the running sync. Finished files stay; the next sync continues.
 #[tauri::command]
-fn cancel_sync(app: tauri::AppHandle, state: tauri::State<Shared>) {
-    let mut s = state.lock().unwrap();
-    if s.lock_now() {
-        return;
+async fn cancel_sync(app: tauri::AppHandle, state: tauri::State<'_, Shared>) -> Result<()> {
+    let child = {
+        let mut s = state.lock().unwrap();
+        if s.lock_now() {
+            return Ok(());
+        }
+        s.sync.take()
+    };
+    if let Some(mut child) = child {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .await;
     }
-    if let Some(mut child) = s.sync.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    drop(s);
     emit_status(&app, state.inner());
+    Ok(())
 }
 /// Tests latency and throughput to a Jalantol share (`jalantol ping HOST --json`).
 #[tauri::command]
@@ -3347,15 +3355,18 @@ async fn sync_log(state: tauri::State<'_, Shared>, options: SyncOptions) -> Resu
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .ok_or("No scheduled sync log found for this share and folder.")?;
-        let raw = std::fs::read(log_path)
+        let mut f = std::fs::File::open(log_path)
             .map_err(|_| "No sync log entries yet. Wait for the first scheduled run.")?;
-        let tail = if raw.len() > 65_536 {
-            &raw[raw.len() - 65_536..]
-        } else {
-            &raw[..]
-        };
-        let content = String::from_utf8_lossy(tail);
-        let lines: Vec<&str> = content.lines().collect();
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let skip = len.saturating_sub(65_536);
+        if skip > 0 {
+            use std::io::{Seek, SeekFrom};
+            let _ = f.seek(SeekFrom::Start(skip));
+        }
+        let mut raw = Vec::with_capacity((len - skip).min(65_536) as usize);
+        let _ = f.take(65_536).read_to_end(&mut raw);
+        let content = String::from_utf8_lossy(&raw);
+        let lines: Vec<String> = content.lines().map(redact).collect();
         let start = lines.len().saturating_sub(100);
         Ok(lines[start..].join("\n"))
     })
@@ -3475,7 +3486,7 @@ fn open_external(url: String) -> Result<()> {
 fn open_share(state: tauri::State<Shared>) -> Result<()> {
     let url = {
         let mut s = state.lock().unwrap();
-        if s.lock_now() {
+        if s.lock_now() || s.key_hidden {
             return Err("Jalantol is locked. Unlock it first.".into());
         }
         s.share

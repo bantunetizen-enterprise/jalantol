@@ -50,7 +50,7 @@ function fmtClock(sec) {
   return h ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
 }
 function loadAudioPositions() {
-  try { return JSON.parse(localStorage.getItem(POS_KEY) || '{}'); } catch { return {}; }
+  try { return JSON.parse(sessionStorage.getItem(POS_KEY) || '{}'); } catch { return {}; }
 }
 function saveAudioPosition(path, time, dur) {
   if (!path || !Number.isFinite(dur) || dur < 120) return;
@@ -63,7 +63,7 @@ function saveAudioPosition(path, time, dur) {
       keys.sort((a, b) => (map[a].at || 0) - (map[b].at || 0));
       for (const k of keys.slice(0, keys.length - 50)) delete map[k];
     }
-    localStorage.setItem(POS_KEY, JSON.stringify(map));
+    sessionStorage.setItem(POS_KEY, JSON.stringify(map));
   } catch {}
 }
 async function copyText(text) {
@@ -103,6 +103,7 @@ function startShareEvents() {
         });
         if (ctrl.signal.aborted || !key) break;
       }
+      let reader;
       try {
         const res = await fetch('/events', {
           headers: { Authorization: 'Bearer ' + key },
@@ -112,7 +113,7 @@ function startShareEvents() {
         if (res.status === 401) { forget(); return; }
         if (!res.ok || !res.body) throw new Error('events unavailable');
         backoff = 1500;
-        const reader = res.body.getReader();
+        reader = res.body.getReader();
         const dec = new TextDecoder();
         let buf = '';
         for (;;) {
@@ -147,13 +148,20 @@ function startShareEvents() {
         }
       } catch {
         if (ctrl.signal.aborted || !key) break;
-        await pause(backoff);
+        await pause(backoff, ctrl.signal);
         backoff = Math.min(backoff * 2, 30000);
+      } finally {
+        reader?.cancel().catch(() => {});
       }
     }
   })();
 }
-addEventListener('pagehide', stopShareEvents);
+addEventListener('pagehide', () => {
+  stopShareEvents();
+  stopVoiceRecording(true);
+  clearPreviewMedia();
+  if (hashWorker) { hashWorker.terminate(); hashWorker = null; }
+});
 const isTouchDevice = () =>
   !!(window.matchMedia?.('(pointer: coarse)')?.matches || navigator.maxTouchPoints > 0);
 function fmtCountdown(expiresAt) {
@@ -220,6 +228,8 @@ function hideKey() {
     toggle.setAttribute('aria-label', 'Show access key');
   }
 }
+addEventListener('blur', hideKey);
+document.addEventListener('visibilitychange', () => { if (document.hidden) hideKey(); });
 
 function sanitizeKey(raw) {
   return raw.trim().replace(/^access key:\s*/i, '').trim().replace(/^["']|["']$/g, '').trim();
@@ -253,7 +263,7 @@ function forget() {
   lastListEtag = { query: '', etag: '' };
   lastRenderedQuery = '';
   waveCache.clear();
-  try { localStorage.removeItem(POS_KEY); } catch {}
+  try { sessionStorage.removeItem(POS_KEY); localStorage.removeItem(POS_KEY); } catch {}
   for (const x of activeXhrs) { try { x.abort(); } catch {} }
   activeXhrs.clear();
   active?.abort();
@@ -270,9 +280,11 @@ function forget() {
     if (el(id)) el(id).value = '';
   }
   if (el('deep')) el('deep').checked = false;
-  for (const id of ['title', 'mode', 'count', 'status', 'progressLabel', 'rate', 'miniTitle', 'previewTitle', 'dropTarget']) {
+  for (const id of ['title', 'mode', 'count', 'status', 'progressLabel', 'rate', 'miniTitle', 'previewTitle', 'dropTarget', 'selected', 'error']) {
     if (el(id)) el(id).textContent = '';
   }
+  if (el('subTarget')) el('subTarget').setAttribute('aria-expanded', 'false');
+  if (el('dropInbox')) el('dropInbox').hidden = true;
   if (el('crumbs')) el('crumbs').replaceChildren();
   if (el('catBar')) { el('catBar').replaceChildren(); el('catBar').hidden = true; }
   if (el('compBar')) { el('compBar').replaceChildren(); el('compBar').hidden = true; }
@@ -317,7 +329,13 @@ function render(data) {
   catFilter = 'all';
   const dropOnly = !!data.drop_only;
   el('drop').hidden = !data.write;
-  if (el('dropInbox')) el('dropInbox').hidden = !dropOnly;
+  if (el('subTarget')) {
+    el('subTarget').hidden = !(data.write && !dropOnly);
+    if (!data.write || dropOnly) el('subTarget').setAttribute('aria-expanded', 'false');
+  }
+  if (el('dropInbox')) {
+    el('dropInbox').hidden = dropOnly ? false : !(data.write && el('subTarget')?.getAttribute('aria-expanded') === 'true');
+  }
   el('title').textContent = data.folder || 'Shared files';
   updateModeText();
   clearInterval(countdownTimer);
@@ -412,7 +430,13 @@ async function issueMediaUrl(path, signal) {
 }
 
 let previewUrl = null, previewSeq = 0, previewAbort = null, previewCurrentPath = null;
-let previewVizStop = null;
+let previewVizStop = null, slideshowTimer = null;
+function stopSlideshow() {
+  clearInterval(slideshowTimer);
+  slideshowTimer = null;
+  const btn = el('previewBody')?.querySelector('[data-slideshow]');
+  if (btn) { btn.classList.remove('active'); btn.textContent = 'Slideshow'; btn.setAttribute('aria-pressed', 'false'); }
+}
 let currentGuestTicket = null;
 function clearGuestQr() {
   currentGuestTicket = null;
@@ -420,6 +444,7 @@ function clearGuestQr() {
   if (box) { box.replaceChildren(); box.hidden = true; }
 }
 function clearPreviewMedia() {
+  stopSlideshow();
   previewVizStop?.();
   previewVizStop = null;
   previewAbort?.abort();
@@ -460,11 +485,24 @@ function clearMediaSession() {
     }
   } catch {}
 }
+let miniSleepTimer = null, miniSleepMode = 0; // 0=Off, 1=15m, 2=30m, 3=End of track
+const SLEEP_LABELS = ['Sleep', 'Sleep 15m', 'Sleep 30m', 'Sleep: end'];
+function clearMiniSleep() {
+  clearTimeout(miniSleepTimer);
+  miniSleepTimer = null;
+  miniSleepMode = 0;
+  if (el('miniSleep')) {
+    el('miniSleep').textContent = SLEEP_LABELS[0];
+    el('miniSleep').classList.remove('active');
+  }
+}
 function closeMiniPlayer() {
   miniSeq++;
+  clearMiniSleep();
+  const bar = el('miniPlayer'), audio = el('miniAudio');
+  if (audio && miniCurrentPath) saveAudioPosition(miniCurrentPath, audio.currentTime, audio.duration);
   miniCurrentPath = null;
   miniQueue = [];
-  const bar = el('miniPlayer'), audio = el('miniAudio');
   if (audio) {
     audio.onloadedmetadata = null;
     try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch {}
@@ -486,9 +524,12 @@ function startMiniTrack(filePath, fileName, streamUrl, pos = 0, rate = 1, playin
   const multi = miniQueue.length > 1;
   if (el('miniPrev')) el('miniPrev').hidden = !multi;
   if (el('miniNext')) el('miniNext').hidden = !multi;
+  const resumePos = pos > 0 ? pos : (loadAudioPositions()[filePath]?.t || 0);
   mini.onloadedmetadata = () => {
     mini.onloadedmetadata = null;
-    try { mini.currentTime = pos; } catch {}
+    if (resumePos > 0 && (!Number.isFinite(mini.duration) || resumePos < mini.duration - 8)) {
+      try { mini.currentTime = resumePos; } catch {}
+    }
     if (playing) mini.play().catch(() => {});
   };
   mini.src = streamUrl;
@@ -512,12 +553,51 @@ async function stepMini(delta, wrap = true) {
   startMiniTrack(nextPath, nextPath.split('/').pop(), url, 0, rate, true);
 }
 if (el('miniAudio')) {
+  let lastMiniSave = 0;
   el('miniAudio').addEventListener('play', () => {
     el('previewBody')?.querySelectorAll('audio,video').forEach(m => { try { m.pause(); } catch {} });
   });
+  el('miniAudio').addEventListener('timeupdate', () => {
+    const a = el('miniAudio');
+    const now = Date.now();
+    if (!miniCurrentPath || now - lastMiniSave < 3000) return;
+    lastMiniSave = now;
+    saveAudioPosition(miniCurrentPath, a.currentTime, a.duration);
+  });
+  el('miniAudio').addEventListener('pause', () => {
+    const a = el('miniAudio');
+    if (miniCurrentPath) saveAudioPosition(miniCurrentPath, a.currentTime, a.duration);
+  });
   el('miniAudio').addEventListener('ended', () => {
+    const a = el('miniAudio');
+    if (miniCurrentPath) saveAudioPosition(miniCurrentPath, 0, a.duration);
+    if (miniSleepMode === 3) {
+      clearMiniSleep();
+      flashStatus('Sleep timer: stopped at end of track.', 3500);
+      return;
+    }
     if (miniQueue.length > 1) stepMini(1, false);
   });
+}
+if (el('miniSleep')) {
+  el('miniSleep').onclick = () => {
+    clearTimeout(miniSleepTimer);
+    miniSleepTimer = null;
+    miniSleepMode = (miniSleepMode + 1) % SLEEP_LABELS.length;
+    el('miniSleep').textContent = SLEEP_LABELS[miniSleepMode];
+    el('miniSleep').classList.toggle('active', miniSleepMode > 0);
+    if (miniSleepMode === 1 || miniSleepMode === 2) {
+      const mins = miniSleepMode === 1 ? 15 : 30;
+      miniSleepTimer = setTimeout(() => {
+        try { el('miniAudio')?.pause(); } catch {}
+        clearMiniSleep();
+        flashStatus(`Sleep timer: paused after ${mins} minutes.`, 4000);
+      }, mins * 60 * 1000);
+      flashStatus(`Sleep timer set for ${mins} minutes.`);
+    } else if (miniSleepMode === 3) {
+      flashStatus('Sleep timer: will stop at end of current track.');
+    }
+  };
 }
 if (el('miniPrev')) el('miniPrev').onclick = () => stepMini(-1);
 if (el('miniNext')) el('miniNext').onclick = () => stepMini(1);
@@ -624,6 +704,7 @@ function wirePlaybackResume(audioEl, filePath) {
 }
 function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, signal) {
   if (!window.AudioContext || !streamUrl || !fileSize || fileSize > WAVE_MAX_BYTES) return null;
+  if (navigator.connection?.saveData || (navigator.deviceMemory && navigator.deviceMemory <= 2)) return null;
   const cacheKey = `${filePath}:${fileSize}`;
   const canvas = document.createElement('canvas');
   canvas.className = 'audio-wave';
@@ -639,14 +720,21 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
   canvas.hidden = true;
   container.append(canvas);
   const g = canvas.getContext('2d');
-  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
-  const track = getComputedStyle(document.documentElement).getPropertyValue('--line').trim() || '#cdd7d2';
   let peaks = waveCache.get(cacheKey) || null;
-  const renderWave = () => {
+  let lastDrawPx = -1, lastTheme = '';
+  const renderWave = (force = false) => {
     if (!peaks || !canvas.isConnected) return;
+    const pct = audioEl.duration ? Math.min(1, Math.max(0, audioEl.currentTime / audioEl.duration)) : 0;
+    const px = Math.round(pct * canvas.width);
+    const theme = document.documentElement.dataset.theme || '';
+    if (!force && px === lastDrawPx && theme === lastTheme) return;
+    lastDrawPx = px;
+    lastTheme = theme;
+    const cs = getComputedStyle(document.documentElement);
+    const accent = cs.getPropertyValue('--accent').trim() || '#096848';
+    const track = cs.getPropertyValue('--line').trim() || '#cdd7d2';
     canvas.hidden = false;
     g.clearRect(0, 0, canvas.width, canvas.height);
-    const pct = audioEl.duration ? Math.min(1, Math.max(0, audioEl.currentTime / audioEl.duration)) : 0;
     canvas.setAttribute('aria-valuenow', String(Math.round(pct * 100)));
     const w = canvas.width / peaks.length;
     for (let i = 0; i < peaks.length; i++) {
@@ -660,19 +748,19 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
     const rect = canvas.getBoundingClientRect();
     const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     audioEl.currentTime = frac * audioEl.duration;
-    renderWave();
+    renderWave(true);
   });
   canvas.addEventListener('keydown', e => {
     if (!audioEl.duration) return;
-    if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); audioEl.currentTime = Math.max(0, audioEl.currentTime - 5); renderWave(); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 5); renderWave(); }
-    else if (e.key === 'Home') { e.preventDefault(); audioEl.currentTime = 0; renderWave(); }
-    else if (e.key === 'End') { e.preventDefault(); audioEl.currentTime = audioEl.duration; renderWave(); }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); audioEl.currentTime = Math.max(0, audioEl.currentTime - 5); renderWave(true); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); audioEl.currentTime = Math.min(audioEl.duration, audioEl.currentTime + 5); renderWave(true); }
+    else if (e.key === 'Home') { e.preventDefault(); audioEl.currentTime = 0; renderWave(true); }
+    else if (e.key === 'End') { e.preventDefault(); audioEl.currentTime = audioEl.duration; renderWave(true); }
   });
-  audioEl.addEventListener('timeupdate', renderWave);
-  audioEl.addEventListener('loadedmetadata', renderWave);
+  audioEl.addEventListener('timeupdate', () => renderWave(false));
+  audioEl.addEventListener('loadedmetadata', () => renderWave(true));
   if (peaks) {
-    renderWave();
+    renderWave(true);
     return canvas;
   }
   (async () => {
@@ -794,13 +882,16 @@ function attachAudioVisualizer(audioEl, container) {
   };
 }
 if (el('previewClose')) el('previewClose').onclick = closePreview;
-if (el('previewModal')) el('previewModal').addEventListener('close', () => {
-  if (el('previewModal').open) return;
-  previewSeq++;
-  previewCurrentPath = null;
-  clearPreviewMedia();
-  syncMediaSessionAfterPreview();
-});
+if (el('previewModal')) {
+  el('previewModal').addEventListener('click', e => { if (e.target === el('previewModal')) closePreview(); });
+  el('previewModal').addEventListener('close', () => {
+    if (el('previewModal').open) return;
+    previewSeq++;
+    previewCurrentPath = null;
+    clearPreviewMedia();
+    syncMediaSessionAfterPreview();
+  });
+}
 function visibleEntries() {
   const entries = listing?.entries || [];
   return catFilter === 'all'
@@ -891,13 +982,46 @@ function renderImagePreview(container, src, file) {
   };
   const rotBtn = document.createElement('button');
   rotBtn.type = 'button';
+  rotBtn.dataset.rotateBtn = '1';
   rotBtn.textContent = 'Rotate 90°';
+  rotBtn.title = 'Rotate 90° (R)';
   rotBtn.onclick = () => {
     rot = (rot + 90) % 360;
     img.style.transform = rot ? `rotate(${rot}deg)` : '';
     img.classList.toggle('rot-sideways', rot % 180 !== 0);
   };
   actions.append(rotBtn);
+  const galleryImgs = previewableList().filter(x => x.kind === 'image');
+  if (galleryImgs.length > 1) {
+    const slideBtn = document.createElement('button');
+    slideBtn.type = 'button';
+    slideBtn.dataset.slideshow = '1';
+    slideBtn.textContent = 'Slideshow';
+    slideBtn.setAttribute('aria-pressed', 'false');
+    slideBtn.onclick = () => {
+      if (slideshowTimer) {
+        stopSlideshow();
+      } else {
+        slideBtn.classList.add('active');
+        slideBtn.textContent = 'Stop show';
+        slideBtn.setAttribute('aria-pressed', 'true');
+        slideshowTimer = setInterval(() => {
+          if (document.hidden || !el('previewModal')?.open) return;
+          const imgs = previewableList().filter(x => x.kind === 'image');
+          const i = imgs.findIndex(x => x.file.path === previewCurrentPath);
+          if (i < 0 || imgs.length < 2) { stopSlideshow(); return; }
+          const next = imgs[(i + 1) % imgs.length];
+          const wasRunning = !!slideshowTimer;
+          openPreview(next.file, 'image').then(() => {
+            if (wasRunning && el('previewModal')?.open) {
+              el('previewBody')?.querySelector('[data-slideshow]')?.click();
+            }
+          });
+        }, 4000);
+      }
+    };
+    actions.append(slideBtn);
+  }
   if (navigator.clipboard?.write && window.ClipboardItem && !/\.svg$/i.test(file.path)) {
     const cpBtn = document.createElement('button');
     cpBtn.type = 'button';
@@ -1117,6 +1241,151 @@ async function openPreview(file, kind) {
     if (res.status === 401) { forget(); return; }
     if (!res.ok) throw new Error(await res.text() || 'Preview failed');
     if (seq !== previewSeq || !dlg.open) return;
+// Pure DOM-node Markdown renderer (zero innerHTML, safe links only).
+function appendInlineMd(parent, text) {
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.append(text.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith('`')) {
+      const c = document.createElement('code'); c.textContent = tok.slice(1, -1); parent.append(c);
+    } else if (tok.startsWith('**')) {
+      const s = document.createElement('strong'); s.textContent = tok.slice(2, -2); parent.append(s);
+    } else if (tok.startsWith('*')) {
+      const em = document.createElement('em'); em.textContent = tok.slice(1, -1); parent.append(em);
+    } else if (m[2] && m[3]) {
+      const a = document.createElement('a');
+      a.textContent = m[2]; a.href = m[3]; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      parent.append(a);
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.append(text.slice(last));
+}
+function renderMarkdownDom(text) {
+  const wrap = document.createElement('div');
+  wrap.className = 'md-view';
+  const lines = text.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) { codeLines.push(lines[i]); i++; }
+      i++;
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = codeLines.join('\n');
+      pre.append(code);
+      wrap.append(pre);
+      continue;
+    }
+    const hm = line.match(/^(#{1,3})\s+(.+)$/);
+    if (hm) {
+      const h = document.createElement('h' + hm[1].length);
+      appendInlineMd(h, hm[2]);
+      wrap.append(h);
+      i++; continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      const bq = document.createElement('blockquote');
+      const parts = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) { parts.push(lines[i].replace(/^\s*>\s?/, '')); i++; }
+      appendInlineMd(bq, parts.join(' '));
+      wrap.append(bq);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = document.createElement('ul');
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const li = document.createElement('li');
+        appendInlineMd(li, lines[i].replace(/^\s*[-*]\s+/, ''));
+        ul.append(li); i++;
+      }
+      wrap.append(ul); continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement('ol');
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = document.createElement('li');
+        appendInlineMd(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
+        ol.append(li); i++;
+      }
+      wrap.append(ol); continue;
+    }
+    if (!line.trim()) { i++; continue; }
+    const p = document.createElement('p');
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^\s*(```|#{1,3}\s|>\s?|[-*]\s|\d+\.\s)/.test(lines[i])) {
+      para.push(lines[i]); i++;
+    }
+    appendInlineMd(p, para.join(' '));
+    wrap.append(p);
+  }
+  return wrap;
+}
+function attachFindInPre(pre, rawText, actions) {
+  const bar = document.createElement('span');
+  bar.className = 'find-bar';
+  const input = document.createElement('input');
+  input.type = 'search';
+  input.placeholder = 'Find in file…';
+  input.setAttribute('aria-label', 'Find in file');
+  const count = document.createElement('small');
+  const prevBtn = document.createElement('button');
+  prevBtn.type = 'button'; prevBtn.textContent = '‹'; prevBtn.title = 'Previous match'; prevBtn.hidden = true;
+  const nextBtn = document.createElement('button');
+  nextBtn.type = 'button'; nextBtn.textContent = '›'; nextBtn.title = 'Next match'; nextBtn.hidden = true;
+  let marks = [], curIdx = -1;
+  const jump = (delta) => {
+    if (!marks.length) return;
+    if (curIdx >= 0 && marks[curIdx]) marks[curIdx].classList.remove('cur');
+    curIdx = (curIdx + delta + marks.length) % marks.length;
+    marks[curIdx].classList.add('cur');
+    marks[curIdx].scrollIntoView({ block: 'center', behavior: 'smooth' });
+    count.textContent = `${curIdx + 1}/${marks.length}`;
+  };
+  const apply = () => {
+    const q = input.value;
+    marks = []; curIdx = -1;
+    if (!q || q.length < 1) {
+      pre.textContent = rawText;
+      count.textContent = '';
+      prevBtn.hidden = nextBtn.hidden = true;
+      return;
+    }
+    const lower = rawText.toLowerCase(), ql = q.toLowerCase();
+    const frag = document.createDocumentFragment();
+    let pos = 0, idx, found = 0;
+    while ((idx = lower.indexOf(ql, pos)) !== -1 && found < 500) {
+      if (idx > pos) frag.append(rawText.slice(pos, idx));
+      const m = document.createElement('mark');
+      m.className = 'hit';
+      m.textContent = rawText.slice(idx, idx + q.length);
+      frag.append(m);
+      marks.push(m);
+      found++;
+      pos = idx + q.length;
+    }
+    if (pos < rawText.length) frag.append(rawText.slice(pos));
+    pre.replaceChildren(frag);
+    prevBtn.hidden = nextBtn.hidden = !marks.length;
+    if (marks.length) jump(1);
+    else count.textContent = '0/0';
+  };
+  let findTimer;
+  input.oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(apply, 120); };
+  input.onkeydown = e => {
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); jump(e.shiftKey ? -1 : 1); }
+  };
+  prevBtn.onclick = () => jump(-1);
+  nextBtn.onclick = () => jump(1);
+  bar.append(input, count, prevBtn, nextBtn);
+  actions.prepend(bar);
+  return { bar, reset: () => { input.value = ''; apply(); } };
+}
     if (kind === 'text') {
       const text = await res.text();
       if (seq !== previewSeq || !dlg.open) return;
@@ -1131,6 +1400,9 @@ async function openPreview(file, kind) {
       const pre = document.createElement('pre');
       pre.textContent = text;
       const isCsv = /\.(csv|tsv)$/i.test(file.path);
+      const isMd = /\.md$/i.test(file.path);
+      const isJson = /\.json$/i.test(file.path);
+      let finder = null;
       if (isCsv) {
         const { rows: csvRows, truncated: csvTruncated } = parseCsvRows(text, 500);
         if (csvRows.length > 0) {
@@ -1170,14 +1442,63 @@ async function openPreview(file, kind) {
             toggle.classList.toggle('active', tableMode);
             toggle.textContent = tableMode ? 'Table view' : 'Raw text';
             toggle.setAttribute('aria-pressed', String(tableMode));
+            if (finder) finder.bar.hidden = tableMode;
             el('previewBody').replaceChildren(meta, tableMode ? wrap : pre);
           };
           actions.append(toggle);
+          finder = attachFindInPre(pre, text, actions);
+          finder.bar.hidden = true;
           el('previewBody').replaceChildren(meta, wrap);
         } else {
+          attachFindInPre(pre, text, actions);
           el('previewBody').replaceChildren(meta, pre);
         }
+      } else if (isMd) {
+        const mdDom = renderMarkdownDom(text);
+        let fmt = true;
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'active';
+        toggle.textContent = 'Formatted';
+        toggle.setAttribute('aria-pressed', 'true');
+        toggle.onclick = () => {
+          fmt = !fmt;
+          toggle.classList.toggle('active', fmt);
+          toggle.textContent = fmt ? 'Formatted' : 'Raw text';
+          toggle.setAttribute('aria-pressed', String(fmt));
+          if (finder) finder.bar.hidden = fmt;
+          el('previewBody').replaceChildren(meta, fmt ? mdDom : pre);
+        };
+        actions.append(toggle);
+        finder = attachFindInPre(pre, text, actions);
+        finder.bar.hidden = true;
+        el('previewBody').replaceChildren(meta, mdDom);
+      } else if (isJson) {
+        let prettyText = null;
+        try { prettyText = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+        if (prettyText && prettyText !== text) {
+          let pretty = true;
+          pre.textContent = prettyText;
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.className = 'active';
+          toggle.textContent = 'Pretty JSON';
+          toggle.setAttribute('aria-pressed', 'true');
+          toggle.onclick = () => {
+            pretty = !pretty;
+            toggle.classList.toggle('active', pretty);
+            toggle.textContent = pretty ? 'Pretty JSON' : 'Raw text';
+            toggle.setAttribute('aria-pressed', String(pretty));
+            pre.textContent = pretty ? prettyText : text;
+          };
+          actions.append(toggle);
+          attachFindInPre(pre, prettyText, actions);
+        } else {
+          attachFindInPre(pre, text, actions);
+        }
+        el('previewBody').replaceChildren(meta, pre);
       } else {
+        attachFindInPre(pre, text, actions);
         el('previewBody').replaceChildren(meta, pre);
       }
       previewUrl = URL.createObjectURL(new Blob([text], {type: 'text/plain;charset=utf-8'}));
@@ -1282,29 +1603,37 @@ function renderCategories() {
   }));
   bar.hidden = false;
 }
-let thumbObserver = null;
+let thumbObserver = null, thumbAbort = null;
 const thumbQueue = [];
+const activeThumbImgs = new Set();
 let thumbActive = 0;
 const THUMB_MAX = 4;
+const THUMB_MAX_BYTES = 8 * 1024 * 1024;
 function pumpThumbs() {
   while (thumbActive < THUMB_MAX && thumbQueue.length) {
     const job = thumbQueue.shift();
     if (!key || !job.img.isConnected) continue;
+    const ctrl = thumbAbort;
     thumbActive++;
-    issueMediaUrl(job.path)
+    issueMediaUrl(job.path, ctrl?.signal)
       .then(url => {
-        if (!url || !job.img.isConnected) return;
+        if (!url || !job.img.isConnected || ctrl?.signal.aborted) return;
         return new Promise(done => {
           let settled = false;
           const finish = () => {
             if (settled) return;
             settled = true;
             clearTimeout(guard);
+            activeThumbImgs.delete(job.img);
+            ctrl?.signal.removeEventListener('abort', onAbort);
             job.img.removeEventListener('load', finish);
             job.img.removeEventListener('error', finish);
             done();
           };
+          const onAbort = () => { job.img.removeAttribute('src'); finish(); };
           const guard = setTimeout(finish, 8000);
+          activeThumbImgs.add(job.img);
+          ctrl?.signal.addEventListener('abort', onAbort, { once: true });
           job.img.addEventListener('load', finish, { once: true });
           job.img.addEventListener('error', finish, { once: true });
           job.img.src = url;
@@ -1315,6 +1644,10 @@ function pumpThumbs() {
   }
 }
 function resetThumbQueue() {
+  thumbAbort?.abort();
+  thumbAbort = new AbortController();
+  for (const img of activeThumbImgs) img.removeAttribute('src');
+  activeThumbImgs.clear();
   thumbObserver?.disconnect();
   thumbObserver = null;
   thumbQueue.length = 0;
@@ -1421,6 +1754,7 @@ function draw() {
     if (file.dir && listing.write) bindDropTarget(item, file.path);
     const pick = document.createElement('input');
     pick.type = 'checkbox';
+    pick.dataset.path = file.path;
     pick.checked = picked.has(file.path);
     pick.setAttribute('aria-label', 'Select ' + name);
     pick.addEventListener('click', ev => {
@@ -1433,7 +1767,7 @@ function draw() {
           else picked.delete(f.path);
         }
         lastPickIdx = idx;
-        draw();
+        syncCheckboxes();
         return;
       }
       lastPickIdx = idx;
@@ -1467,10 +1801,11 @@ function draw() {
       thumb.type = 'button';
       thumb.className = 'tile-thumb';
       const kind = previewKind(file);
-      if (!file.dir && kind === 'image' && !/\.svg$/i.test(file.path)) {
+      if (!file.dir && kind === 'image' && !/\.svg$/i.test(file.path) && file.size <= THUMB_MAX_BYTES) {
         const img = document.createElement('img');
         img.alt = name;
         img.loading = 'lazy';
+        img.decoding = 'async';
         observeThumb(img, file.path);
         thumb.append(img);
         thumb.onclick = () => openPreview(file, 'image');
@@ -1586,9 +1921,15 @@ function selection() {
   }
 }
 
+function syncCheckboxes() {
+  el('rows')?.querySelectorAll('input[type="checkbox"][data-path]').forEach(cb => {
+    cb.checked = picked.has(cb.dataset.path);
+  });
+  selection();
+}
 function clearSelection() {
   picked.clear();
-  if (listing) draw();
+  if (listing) syncCheckboxes();
 }
 
 el('clear').onclick = clearSelection;
@@ -1596,7 +1937,7 @@ el('all').onclick = () => {
   const visible = visibleEntries();
   const every = visible.every(f => picked.has(f.path));
   for (const f of visible) every ? picked.delete(f.path) : picked.set(f.path, {dir: !!f.dir, size: f.size || 0});
-  draw();
+  syncCheckboxes();
 };
 el('zip').onclick = () => downloadZipPaths([...picked.keys()]);
 
@@ -1691,10 +2032,26 @@ if (el('toggleKey')) {
 }
 el('connect').onsubmit = async event => {
   event.preventDefault();
-  key = sanitizeKey(el('key').value);
-  el('error').textContent = '';
-  await load(folderFromAddress());
+  const btn = el('connect').querySelector('button.primary');
+  if (btn?.disabled) return;
+  const origHtml = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Connecting…'; }
+  try {
+    key = sanitizeKey(el('key').value);
+    el('error').textContent = '';
+    await load(folderFromAddress());
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = origHtml; }
+  }
 };
+if (el('subTarget')) {
+  el('subTarget').onclick = () => {
+    const show = el('dropInbox').hidden;
+    el('dropInbox').hidden = !show;
+    el('subTarget').setAttribute('aria-expanded', String(show));
+    if (show) el('dropPrefix')?.focus();
+  };
+}
 el('leave').onclick = () => { forget(); location.href = location.pathname; };
 el('reload').onclick = () => load(current);
 if (el('viewMode')) {
@@ -1797,6 +2154,8 @@ function stopVoiceRecording(discard = false) {
 async function beginVoiceCapture() {
   if (el('upload').disabled || !canRecordVoice() || voiceStarting || voiceRec) return;
   voiceStarting = true;
+  const vBtn = el('recordVoice');
+  if (vBtn) { vBtn.disabled = true; vBtn.textContent = 'Starting mic…'; }
   clearVoiceReview();
   stopVoiceHardware();
   let stream;
@@ -1804,9 +2163,11 @@ async function beginVoiceCapture() {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch {
     voiceStarting = false;
+    if (vBtn) { vBtn.disabled = false; vBtn.textContent = 'Voice note'; }
     flashStatus('Microphone permission denied or unavailable.', 4000);
     return;
   }
+  if (vBtn) { vBtn.disabled = false; vBtn.textContent = 'Voice note'; }
   if (!key || !voiceStarting) {
     stream.getTracks().forEach(t => t.stop());
     voiceStarting = false;
@@ -1844,19 +2205,24 @@ async function beginVoiceCapture() {
         const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
         const drawMeter = () => {
           if (!voiceCtx) return;
-          analyser.getByteFrequencyData(data);
-          g.clearRect(0, 0, canvas.width, canvas.height);
-          g.fillStyle = accent;
-          const bars = 24, w = canvas.width / bars;
-          for (let i = 0; i < bars; i++) {
-            const h = Math.max(4, (data[i % data.length] / 255) * (canvas.height - 6));
-            g.fillRect(i * w + 3, (canvas.height - h) / 2, Math.max(3, w - 6), h);
+          if (!document.hidden && voiceRec?.state !== 'paused') {
+            analyser.getByteFrequencyData(data);
+            g.clearRect(0, 0, canvas.width, canvas.height);
+            g.fillStyle = accent;
+            const bars = 24, w = canvas.width / bars;
+            for (let i = 0; i < bars; i++) {
+              const h = Math.max(4, (data[i % data.length] / 255) * (canvas.height - 6));
+              g.fillRect(i * w + 3, (canvas.height - h) / 2, Math.max(3, w - 6), h);
+            }
           }
           voiceRaf = requestAnimationFrame(drawMeter);
         };
         voiceRaf = requestAnimationFrame(drawMeter);
       }
-    } catch { voiceCtx = null; recordStream = voiceStream; }
+    } catch {
+      if (voiceCtx) { voiceCtx.close().catch(() => {}); voiceCtx = null; }
+      recordStream = voiceStream;
+    }
   }
   try {
     voiceRec = new MediaRecorder(recordStream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined);
@@ -2015,7 +2381,12 @@ function duration(s) {
 
 let active = null, cancelled = false;
 const activeXhrs = new Set();
-const pause = ms => new Promise(done => setTimeout(done, ms));
+const pause = (ms, signal) => new Promise(done => {
+  const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); done(); }, ms);
+  const onAbort = () => { clearTimeout(t); done(); };
+  if (signal?.aborted) { clearTimeout(t); done(); return; }
+  signal?.addEventListener('abort', onAbort, { once: true });
+});
 const RESUME_MIN = 4 * 1024 * 1024;
 function sendChunk(blob, query, offset, totalSize, sending, updateBar = true) {
   return new Promise((resolve, reject) => {
@@ -2087,7 +2458,7 @@ function numberedName(rel) {
 
 const RESERVED_WIN = /^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9]|LPT[0-9])$/i;
 function dropPrefix() {
-  if (!listing?.drop_only || !el('dropPrefix')) return '';
+  if (!listing?.write || !el('dropPrefix') || el('dropInbox')?.hidden) return '';
   const clean = el('dropPrefix').value.trim().replace(/[\\/:*?"<>|]/g, '-').replace(/^\.+|\.+$/g, '').trim();
   if (!clean) return '';
   const stem = clean.split('.')[0].trim();
@@ -2150,8 +2521,20 @@ async function upload(files, dir) {
   const failed = [], errors = [], conflicts = [];
   let sent = 0;
   const targetDir = prefix ? (dir ? dir + '/' + prefix : prefix) : dir;
-  // Bytes still to send, for the time estimate of the whole queue.
-  let waiting = files.reduce((n, f) => n + f.size, 0);
+  const totalBytes = files.reduce((n, f) => n + f.size, 0);
+  let waiting = totalBytes, doneBytes = 0;
+  const batchStart = performance.now();
+  const updateBatchBar = (extraBytes = 0) => {
+    const moved = doneBytes + extraBytes;
+    el('progress').value = totalBytes > 0
+      ? Math.min(1, moved / totalBytes)
+      : Math.min(1, (sent + failed.length + conflicts.length) / files.length);
+    const secs = (performance.now() - batchStart) / 1000;
+    if (secs >= 0.5 && moved > 0) {
+      const rate = moved / secs;
+      el('rate').textContent = size(rate) + '/s · ' + duration(Math.max(0, totalBytes - moved) / rate) + ' left';
+    }
+  };
   cancelled = false;
   el('upload').disabled = true;
   if (el('takePhoto')) el('takePhoto').disabled = true;
@@ -2200,8 +2583,9 @@ async function upload(files, dir) {
           if (cancelled) { failed.push(file); break; }
           await sendFile(file, path, hash, () => {}, null, false);
           sent++;
+          doneBytes += file.size;
           recordSent(path, file.size);
-          el('progress').value = Math.min(1, (sent + failed.length + conflicts.length) / files.length);
+          updateBatchBar(0);
         } catch (error) {
           if (error.status === 401) { authFailed = true; forget(); return; }
           if (error.status === 409) conflicts.push({ file, relName, message: error.message });
@@ -2224,10 +2608,9 @@ async function upload(files, dir) {
     const label = (sent + failed.length + conflicts.length + 1) + ' of ' + files.length + ' · ' + path;
     waiting -= file.size;
     el('progressLabel').textContent = label + ' · checking';
-    el('progress').value = 0;
     const hash = prefetched && prefetched.file === file
       ? await prefetched.promise
-      : await digest(file, done => { el('progress').value = done; });
+      : await digest(file, () => {});
     prefetched = null;
     if (cancelled) { failed.push(file); continue; }
     if (i + 1 < largeQueue.length && !cancelled) {
@@ -2235,17 +2618,12 @@ async function upload(files, dir) {
       prefetched = { file: nextFile, promise: digest(nextFile, () => {}) };
     }
     el('progressLabel').textContent = label;
-    el('progress').value = 0;
-    let started = performance.now();
-    const sending = (attemptLoaded, totalDone) => {
-      const seconds = (performance.now() - started) / 1000;
-      if (seconds < 0.5 || attemptLoaded <= 0) return;
-      const rate = attemptLoaded / seconds;
-      el('rate').textContent = size(rate) + '/s · ' + duration((file.size - totalDone + waiting) / rate) + ' left';
-    };
+    const sending = (_attemptLoaded, totalDone) => updateBatchBar(totalDone);
     try {
-      await sendFile(file, path, hash, sending, () => { started = performance.now(); });
+      await sendFile(file, path, hash, sending, null, false);
       sent++;
+      doneBytes += file.size;
+      updateBatchBar(0);
       recordSent(path, file.size);
     }
     catch (error) {
@@ -2253,8 +2631,9 @@ async function upload(files, dir) {
       if (error.status === 409) conflicts.push({file, relName, message: error.message});
       else { failed.push(file); errors.push(relName + ' — ' + error.message); }
     }
-    finally { active = null; el('rate').textContent = ''; }
+    finally { active = null; }
   }
+  el('rate').textContent = '';
   if (!key) return;
   el('cancel').hidden = el('progress').hidden = true;
   el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to /' + targetDir;
@@ -2356,11 +2735,24 @@ document.ondrop = async event => {
 addEventListener('keydown', event => {
   if (el('browser').hidden) return;
   if (el('previewModal')?.open) {
-    if (event.key === 'ArrowLeft') { event.preventDefault(); stepPreview(-1); return; }
-    if (event.key === 'ArrowRight') { event.preventDefault(); stepPreview(1); return; }
+    const focused = document.activeElement?.tagName;
+    const inField = focused === 'INPUT' || focused === 'TEXTAREA' || focused === 'SELECT';
+    if (!inField && event.key === 'ArrowLeft') { event.preventDefault(); stepPreview(-1); return; }
+    if (!inField && event.key === 'ArrowRight') { event.preventDefault(); stepPreview(1); return; }
+    if (!inField && (event.key === 'r' || event.key === 'R')) {
+      const rb = el('previewBody')?.querySelector('[data-rotate-btn]');
+      if (rb) { event.preventDefault(); rb.click(); return; }
+    }
+    if (!inField && (event.key === '+' || event.key === '=' || event.key === '-' || event.key === '0')) {
+      const im = el('previewBody')?.querySelector('img');
+      if (im) {
+        event.preventDefault();
+        im.classList.toggle('zoomed', event.key === '+' || event.key === '=');
+        return;
+      }
+    }
     if (event.key === ' ') {
-      const focused = document.activeElement?.tagName;
-      if (focused === 'BUTTON' || focused === 'A' || focused === 'INPUT' || focused === 'TEXTAREA' || focused === 'SELECT') return;
+      if (focused === 'BUTTON' || focused === 'A' || inField) return;
       const m = el('previewBody')?.querySelector('audio,video');
       if (m) { event.preventDefault(); m.paused ? m.play().catch(() => {}) : m.pause(); return; }
     }
@@ -2380,16 +2772,18 @@ addEventListener('keydown', event => {
       ? Math.min(items.length - 1, kbIdx + 1)
       : Math.max(0, kbIdx <= 0 ? 0 : kbIdx - 1);
     items[kbIdx].classList.add('kb-focus');
+    items[kbIdx].querySelector('.row')?.focus();
     items[kbIdx].scrollIntoView({ block: 'nearest' });
   } else if (event.key === 'Enter' && !typing && kbIdx >= 0 && !listing?.drop_only) {
     const items = Array.from(el('rows')?.querySelectorAll('.item') || []);
     const node = items[kbIdx];
-    if (node) {
+    const activeEl = document.activeElement;
+    if (node && (activeEl === document.body || node.contains(activeEl))) {
       event.preventDefault();
       if (node.dataset.dir === '1') node.querySelector('.row')?.click();
       else (node.querySelector('.row-action') || node.querySelector('.row'))?.click();
     }
-  } else if (event.key === 'Backspace' && !typing && current) {
+  } else if (event.key === 'Backspace' && !typing && tag !== 'BUTTON' && tag !== 'A' && current) {
     event.preventDefault();
     const parts = current.split('/');
     parts.pop();
@@ -2400,12 +2794,25 @@ addEventListener('keydown', event => {
   }
 });
 
-// Lock the share tab automatically after 30 minutes of inactivity.
-let idleTimer = null;
+// Lock the share tab automatically after 30 minutes of wall-clock inactivity
+// (enforced even across OS sleep or background tab timer throttling).
+const IDLE_MS = 30 * 60 * 1000;
+let idleTimer = null, lastActivity = Date.now();
+function lockIfIdle() {
+  if (key && Date.now() - lastActivity >= IDLE_MS) {
+    forget();
+    el('error').textContent = 'Session locked after 30 minutes of inactivity.';
+    return true;
+  }
+  return false;
+}
 function bumpIdle() {
+  if (lockIfIdle()) return;
+  lastActivity = Date.now();
   clearTimeout(idleTimer);
-  if (key) idleTimer = setTimeout(() => { forget(); el('error').textContent = 'Session locked after 30 minutes of inactivity.'; }, 30 * 60 * 1000);
+  if (key) idleTimer = setTimeout(lockIfIdle, IDLE_MS);
 }
 for (const ev of ['pointerdown', 'keydown']) addEventListener(ev, bumpIdle, {passive: true});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) lockIfIdle(); });
 
 if (key) { bumpIdle(); load(folderFromAddress()); }

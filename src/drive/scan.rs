@@ -444,11 +444,37 @@ impl Hub {
                                         }
                                         let hash = hex::encode(hash.finalize());
                                         if st.change != 0 && !st.file_id.is_empty() {
-                                            learned.lock().unwrap().push((
-                                                path.clone(),
-                                                scan_stamp(&f)?,
-                                                hash.clone(),
-                                            ));
+                                            let flush_batch = {
+                                                let mut l = learned.lock().unwrap();
+                                                l.push((
+                                                    path.clone(),
+                                                    scan_stamp(&f)?,
+                                                    hash.clone(),
+                                                ));
+                                                (l.len() >= 1000).then(|| std::mem::take(&mut *l))
+                                            };
+                                            if let Some(chunk) = flush_batch {
+                                                let mut db = self.db();
+                                                if let Ok(tx) = db.transaction() {
+                                                    let t = now();
+                                                    for (p, st, h) in chunk {
+                                                        let _ = tx
+                                                            .prepare_cached("INSERT OR REPLACE INTO hash_cache VALUES(?,?,?,?,?,?,?)")
+                                                            .and_then(|mut q| {
+                                                                q.execute(params![
+                                                                    p,
+                                                                    st.size as i64,
+                                                                    st.modified as i64,
+                                                                    st.change as i64,
+                                                                    st.file_id,
+                                                                    h,
+                                                                    t
+                                                                ])
+                                                            });
+                                                    }
+                                                    let _ = tx.commit();
+                                                }
+                                            }
                                         }
                                         hash
                                     }
@@ -601,14 +627,22 @@ impl Hub {
         b.plan.execute_batch("COMMIT")?;
         let mut signals = std::mem::take(&mut b.signals);
         signals.identical += b.identical;
-        for path in &b.skipped_paths {
-            signals.skipped += u64::from(self.backed_up(path, dest)?);
-        }
-        if let Some((_, paths)) = &delta {
-            signals.partial = true;
-            for path in paths {
-                if !self.root.join(path).exists() {
-                    signals.gone += u64::from(self.backed_up(path, dest)?);
+        if !b.skipped_paths.is_empty() || delta.is_some() {
+            let rdb = self.reader()?;
+            let mut q = rdb.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE j_path=? AND j_dest=? AND state IN ('done','restoring'))",
+            )?;
+            for path in &b.skipped_paths {
+                let backed: bool = q.query_row(params![path, dest], |r| r.get(0))?;
+                signals.skipped += u64::from(backed);
+            }
+            if let Some((_, paths)) = &delta {
+                signals.partial = true;
+                for path in paths {
+                    if !self.root.join(path).exists() {
+                        let backed: bool = q.query_row(params![path, dest], |r| r.get(0))?;
+                        signals.gone += u64::from(backed);
+                    }
                 }
             }
         }

@@ -70,7 +70,14 @@
     <button type="button" id="compareClose">Close</button>
   </div>
   <div id="compareMeta" class="compare-meta"></div>
-  <label id="compareDiffBar" class="diff-toggle" hidden><input type="checkbox" id="compareOnlyDiff"> Show only differences</label>
+  <div id="compareDiffBar" class="diff-toggle" hidden>
+    <label><input type="checkbox" id="compareOnlyDiff"> Show only differences</label>
+    <span class="diff-nav">
+      <button type="button" id="comparePrevDiff" title="Jump to previous difference">↑ Prev diff</button>
+      <button type="button" id="compareNextDiff" title="Jump to next difference">↓ Next diff</button>
+      <small id="compareDiffPos"></small>
+    </span>
+  </div>
   <div id="compareGrid" class="compare-grid" hidden>
     <div><strong>This computer</strong><pre id="compareLocal"></pre></div>
     <div><strong>Share</strong><pre id="compareRemote"></pre></div>

@@ -405,13 +405,13 @@ impl Hub {
         Ok(())
     }
     pub fn version(&self, id: i64) -> Result<Job> {
-        let data:String=self.db().query_row("SELECT data FROM jobs WHERE id=? AND state='done' AND id NOT IN (SELECT job FROM invalid)",[id],|r|r.get(0)).context("version unavailable or already being restored")?;
+        let data:String=self.reader()?.query_row("SELECT data FROM jobs WHERE id=? AND state='done' AND id NOT IN (SELECT job FROM invalid)",[id],|r|r.get(0)).context("version unavailable or already being restored")?;
         let mut j: Job = serde_json::from_str(&data)?;
         j.session.clear();
         Ok(j)
     }
     pub fn snapshot_manifest(&self, snap: i64, after: i64) -> Result<Value> {
-        let db = self.db();
+        let db = self.reader()?;
         ensure!(
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM ready_snapshots WHERE id=?)",
@@ -451,8 +451,8 @@ impl Hub {
         Ok(json!({"count":n,"total":total,"root":root,"jobs":jobs}))
     }
     pub fn diff(&self, a: i64, b: i64) -> Result<Value> {
-        let db = self.db();
-        let mut stmt=db.prepare("WITH versions AS (SELECT snap,json_extract(data,'$.path') path,json_extract(data,'$.hash') hash FROM members JOIN jobs ON jobs.id=job WHERE snap IN (?1,?2)) SELECT path,CASE WHEN min(snap)=max(snap) THEN CASE WHEN min(snap)=?1 THEN 'Removed' ELSE 'Added' END ELSE 'Changed' END FROM versions GROUP BY path HAVING count(*)=1 OR min(hash)<>max(hash) ORDER BY path LIMIT 501")?;
+        let db = self.reader()?;
+        let mut stmt=db.prepare("WITH versions AS (SELECT snap,j_path path,j_hash hash FROM members JOIN jobs ON jobs.id=job WHERE snap IN (?1,?2)) SELECT path,CASE WHEN min(snap)=max(snap) THEN CASE WHEN min(snap)=?1 THEN 'Removed' ELSE 'Added' END ELSE 'Changed' END FROM versions GROUP BY path HAVING count(*)=1 OR min(hash)<>max(hash) ORDER BY path LIMIT 501")?;
         ensure!(
             db.query_row(
                 "SELECT count(*) FROM ready_snapshots WHERE id IN (?,?)",

@@ -119,12 +119,16 @@ fn alarms(h: &Hub) -> (BTreeSet<String>, u64) {
         })
         .collect();
     let gone = h
-        .db()
-        .query_row(
-            "SELECT count(*) FROM invalid WHERE reason IN (?,?)",
-            [catalog::TRASHED, catalog::DELETED],
-            |r| r.get(0),
-        )
+        .reader()
+        .ok()
+        .and_then(|db| {
+            db.query_row(
+                "SELECT count(*) FROM invalid WHERE reason IN (?,?)",
+                [catalog::TRASHED, catalog::DELETED],
+                |r| r.get(0),
+            )
+            .ok()
+        })
         .unwrap_or(0);
     (held, gone)
 }
@@ -138,8 +142,19 @@ pub fn monitor(h: Arc<Hub>) {
         let mut inhibitor: Option<std::process::Child> = None;
         loop {
             std::thread::sleep(Duration::from_secs(5));
+            if h.runtime
+                .stopping
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                #[cfg(not(windows))]
+                if let Some(mut c) = inhibitor.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                return;
+            }
             let Ok(p) = h.prefs() else { continue };
-            let db = h.db();
+            let Ok(db) = h.reader() else { continue };
             let active = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('uploading','restoring'))",

@@ -296,6 +296,10 @@ kbd {
   white-space: normal;
   word-break: break-word;
 }
+#results button.active {
+  background: var(--soft);
+  color: var(--accent);
+}
 #results {
   max-height: 50vh;
   overflow: auto;

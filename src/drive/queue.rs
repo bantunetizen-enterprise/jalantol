@@ -745,7 +745,7 @@ impl Hub {
     }
     /// Time until the earliest queued job becomes due.
     fn next_due(&self) -> Result<Duration> {
-        let next: Option<i64> = self.db().query_row(
+        let next: Option<i64> = self.reader()?.query_row(
             "SELECT min(next) FROM jobs WHERE state='queued' AND hold=0",
             [],
             |r| r.get(0),
@@ -774,6 +774,12 @@ impl Hub {
             .stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.wake_workers();
+        if let Some(t) = self.runtime.bridge.scheduler.get() {
+            t.unpark();
+        }
+        if let Some(t) = self.runtime.bridge.receipts.get() {
+            t.unpark();
+        }
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
             let busy: i64 = self
@@ -951,14 +957,24 @@ impl Hub {
         let h = self.clone();
         thread::spawn(move || {
             while !h
-                .db()
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM schedules WHERE rule='watch')",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )
+                .reader()
+                .ok()
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM schedules WHERE rule='watch')",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .ok()
+                })
                 .unwrap_or(false)
             {
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 thread::sleep(Duration::from_secs(5));
             }
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -991,7 +1007,19 @@ impl Hub {
                 return;
             }
             while rx.recv().is_ok() {
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 thread::sleep(Duration::from_secs(3));
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 let _ = rx.try_recv();
                 let changes = std::mem::take(&mut *events.lock().unwrap());
                 if let Err(e) = h.wake_changes(changes) {
@@ -1017,6 +1045,12 @@ impl Hub {
         let h = self.clone();
         thread::spawn(move || {
             loop {
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 if let Err(e) = h.refresh_policy() {
                     let _ = h.set("power", "Waiting for coordinator");
                     eprintln!("Agent policy: {e}");
@@ -1028,10 +1062,22 @@ impl Hub {
         thread::spawn(move || {
             let _ = h.runtime.bridge.receipts.set(thread::current());
             loop {
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 if let Err(e) = h.baper_receipts() {
                     h.log("Baper receipt", &e.to_string());
                 }
                 thread::park_timeout(Duration::from_secs(60));
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 thread::sleep(Duration::from_millis(350));
             }
         });
@@ -1044,6 +1090,12 @@ impl Hub {
             let mut next_review = 0;
             let mut maintenance = 0;
             loop {
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 let result = (|| -> Result<()> {
                     if refresh < now() {
                         refresh = now() + 300;
