@@ -1411,8 +1411,8 @@ function attachFindInPre(pre, rawText, actions) {
   actions.prepend(bar);
   return {
     bar,
-    reset: () => { input.value = ''; apply(); },
-    setText: (nextText) => { currentText = nextText; apply(); },
+    reset: () => { clearTimeout(findTimer); input.value = ''; apply(); },
+    setText: (nextText) => { clearTimeout(findTimer); currentText = nextText; apply(); },
   };
 }
     if (kind === 'text') {
@@ -1574,6 +1574,7 @@ function attachFindInPre(pre, rawText, actions) {
     };
   } catch (e) {
     if (e?.name === 'AbortError' || seq !== previewSeq) return;
+    stopSlideshow();
     el('previewBody').textContent = 'Preview unavailable: ' + e.message;
   }
 }
@@ -2791,7 +2792,9 @@ addEventListener('keydown', event => {
       if (m) { event.preventDefault(); m.paused ? m.play().catch(() => {}) : m.pause(); return; }
     }
     if (event.key === 'Escape') { closePreview(); return; }
+    return;
   }
+  if (el('noteModal')?.open || el('voiceModal')?.open) return;
   const tag = document.activeElement?.tagName;
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   if (event.key === '/' && !typing && !listing?.drop_only) {
@@ -2817,7 +2820,7 @@ addEventListener('keydown', event => {
       if (node.dataset.dir === '1') node.querySelector('.row')?.click();
       else (node.querySelector('.row-action') || node.querySelector('.row'))?.click();
     }
-  } else if (event.key === 'Backspace' && !typing && current && !el('noteModal')?.open && !el('voiceModal')?.open) {
+  } else if (event.key === 'Backspace' && !typing && current) {
     event.preventDefault();
     const parts = current.split('/');
     parts.pop();

@@ -1504,11 +1504,16 @@ impl Peer {
         if let Some(hash) = header_str(&resp, "x-jalantol-sha256") {
             return Ok(Some(hash.to_owned()));
         }
+        let features = self.learn(&resp);
         // Files larger than HASH_ON_DEMAND (64 MiB) that are not yet cached omit
-        // `x-jalantol-sha256` on HEAD; ask `/chunks` to hash just this file, or
-        // fall back to listing its parent folder on older hosts.
-        if let Ok(chunks) = self.chunks(path) {
-            return Ok(Some(chunks.hash));
+        // `x-jalantol-sha256` on HEAD; ask `/chunks` to hash just this file when
+        // supported, or fall back to listing its parent folder on legacy hosts.
+        if features.delta {
+            return match self.chunks(path) {
+                Ok(chunks) => Ok(Some(chunks.hash)),
+                Err(e) if status(&e) == Some(StatusCode::NOT_FOUND) => Ok(None),
+                Err(e) => Err(e),
+            };
         }
         let parent = path.rsplit_once('/').map_or("", |(d, _)| d);
         let listing = self.list(parent, false)?;

@@ -480,7 +480,11 @@ fn write_zip(
         if dir {
             match files::list_from(&source, &s.root, &path, false, false, None) {
                 Ok(listing) => {
-                    if visited + pending.len() + listing.entries.len() > ARCHIVE_MAX_ENTRIES {
+                    if visited
+                        .saturating_add(pending.len())
+                        .saturating_add(listing.entries.len())
+                        > ARCHIVE_MAX_ENTRIES
+                    {
                         return Err(io::Error::other("archive exceeds maximum entry limit"));
                     }
                     zip.add_directory(inside, options)?;

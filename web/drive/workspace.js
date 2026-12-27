@@ -1028,7 +1028,8 @@ function palette() {
     },
   );
   const actions = [
-    ["Action · New upload", () => $("new").click()],
+    ["Action · New upload", () => { if (tab === "Schedules") go("Transfers"); $("new").click(); }],
+    ["Action · New schedule", () => { if (tab !== "Schedules") go("Schedules"); $("new").click(); }],
     ["Action · " + (prefs().paused || prefs().drain ? "Resume all uploads" : "Pause all uploads"), () => $("pause").click()],
     [
       "Action · Toggle Dark / Light theme",
