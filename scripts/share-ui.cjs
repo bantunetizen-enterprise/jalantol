@@ -152,7 +152,7 @@ function tinyWav() {
     await page.locator('#rows .item:has-text("notes.md") .row-action').click();
     await page.waitForSelector("#previewModal[open]");
     await page.locator("#previewBody .md-view h1").getByText("Release Notes").waitFor();
-    await page.click('#previewBody button:has-text("Raw")');
+    await page.click('#previewBody button:has-text("Formatted")');
     await page.locator("#previewBody pre").getByText("# Release Notes").waitFor();
     await page.fill("#previewBody .find-bar input", "verify");
     await page.waitForSelector("#previewBody mark.hit");
