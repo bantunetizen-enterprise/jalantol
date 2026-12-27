@@ -2175,6 +2175,33 @@ fn drop_only_blocks_overwrite_and_delta_guest_management_and_cli_json_flags() {
     let second_dl = c.get(format!("{}{once_url}", share.1)).send().unwrap();
     assert_eq!(second_dl.status(), 401);
 
+    // Range: bytes=1- before any initial download MUST count toward max_downloads (no Range bypass).
+    let range_link: serde_json::Value = c
+        .post(format!("{}/guest-link", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "secret.txt", "ttl_secs": 300, "max_downloads": 1}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let range_url = range_link["url"].as_str().unwrap();
+    let bypass_attempt = c
+        .get(format!("{}{range_url}", share.1))
+        .header("Range", "bytes=1-")
+        .send()
+        .unwrap();
+    assert_eq!(bypass_attempt.status(), 206);
+    assert_eq!(bypass_attempt.text().unwrap(), "xisting-secret");
+    assert_eq!(
+        c.get(format!("{}{range_url}", share.1))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+
     // HTML guest link with ?inline=1 must still force attachment (no XSS).
     let html_link: serde_json::Value = c
         .post(format!("{}/guest-link", share.1))

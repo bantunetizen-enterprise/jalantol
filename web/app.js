@@ -351,7 +351,7 @@ function render(data) {
 }
 
 const PREVIEW_IMG = /\.(png|jpe?g|webp|gif|svg)$/i;
-const PREVIEW_TXT = /\.(txt|md|json|csv|log|ya?ml|toml|ini|conf|sh|ps1|py|rs|js|ts|css|html?)$/i;
+const PREVIEW_TXT = /\.(txt|md|json|csv|tsv|log|ya?ml|toml|ini|conf|sh|ps1|py|rs|js|ts|css|html?)$/i;
 const PREVIEW_PDF = /\.pdf$/i;
 const PREVIEW_AUD = /\.(mp3|wav|m4a|ogg|opus|flac|aac)$/i;
 const PREVIEW_VID = /\.(mp4|webm|mov)$/i;
@@ -934,10 +934,14 @@ async function revokeGuestTicket(ticket) {
     redirect: 'error',
   }).catch(() => {});
 }
+let guestBusy = false;
 async function createGuestLink(file, fileName, maxDownloads = null, replacePrev = false) {
+  if (guestBusy) return;
+  guestBusy = true;
   const seq = previewSeq;
   const guestBtn = el('previewGuest');
   if (guestBtn) guestBtn.disabled = true;
+  el('guestQrBox')?.querySelectorAll('button').forEach(b => { b.disabled = true; });
   const prevTicket = replacePrev ? currentGuestTicket : null;
   try {
     const body = maxDownloads ? { path: file.path, ttl_secs: 3600, max_downloads: maxDownloads } : { path: file.path, ttl_secs: 3600 };
@@ -1023,7 +1027,9 @@ async function createGuestLink(file, fileName, maxDownloads = null, replacePrev 
     box.append(col);
     box.hidden = false;
   } finally {
+    guestBusy = false;
     if (guestBtn) guestBtn.disabled = false;
+    el('guestQrBox')?.querySelectorAll('button').forEach(b => { b.disabled = false; });
   }
 }
 async function openPreview(file, kind) {
@@ -1122,7 +1128,7 @@ async function openPreview(file, kind) {
       meta.append(info, actions);
       const pre = document.createElement('pre');
       pre.textContent = text;
-      const isCsv = /\.csv$/i.test(file.path);
+      const isCsv = /\.(csv|tsv)$/i.test(file.path);
       if (isCsv) {
         const { rows: csvRows, truncated: csvTruncated } = parseCsvRows(text, 500);
         if (csvRows.length > 0) {
@@ -1176,8 +1182,8 @@ async function openPreview(file, kind) {
       if (el('previewCopy')) {
         el('previewCopy').hidden = false;
         el('previewCopy').onclick = async () => {
-          try { await navigator.clipboard.writeText(text); flashStatus('Text copied to clipboard.'); }
-          catch { flashStatus('Could not access clipboard.'); }
+          if (await copyText(text)) flashStatus('Text copied to clipboard.');
+          else flashStatus('Could not access clipboard.');
         };
       }
     } else {
@@ -1229,7 +1235,7 @@ function downloadZipPaths(paths) {
 }
 
 const CAT_IMG = /\.(png|jpe?g|webp|gif|svg|heic|heif|bmp|tiff?)$/i;
-const CAT_DOC = /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|txt|md|csv|json|ya?ml|toml|rtf|epub)$/i;
+const CAT_DOC = /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|txt|md|csv|tsv|json|ya?ml|toml|rtf|epub)$/i;
 const CAT_MEDIA = /\.(mp3|wav|m4a|ogg|opus|flac|aac|mp4|webm|mov|mkv|avi)$/i;
 function fileCategory(file) {
   if (file.dir) return 'dir';

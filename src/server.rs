@@ -1103,8 +1103,7 @@ async fn guest_download(
     }
     let is_head = method == axum::http::Method::HEAD;
     let (is_tiny_probe, is_continuation) = classify_guest_range(&headers);
-    let should_count = !is_head && !is_tiny_probe && !is_continuation;
-    let path = {
+    let (path, counted) = {
         let now = Instant::now();
         let mut map = s
             .guest_tickets
@@ -1112,15 +1111,19 @@ async fn guest_download(
             .unwrap_or_else(PoisonError::into_inner);
         match map.get_mut(&ticket) {
             Some(entry) if entry.expires_at > now => {
+                let within_grace = entry.downloads > 0
+                    && entry
+                        .last_download
+                        .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE);
+                // Only treat `Range: bytes=N-` (N > 0) as a non-counting continuation
+                // after an initial download has already been counted within the grace window.
+                let continuation = is_continuation && within_grace;
+                let counts = !is_head && !is_tiny_probe && !continuation;
                 let exhausted = entry
                     .max_downloads
                     .is_some_and(|max| entry.downloads >= max);
                 if exhausted {
-                    let within_grace = is_continuation
-                        && entry
-                            .last_download
-                            .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE);
-                    if !within_grace {
+                    if !continuation {
                         if entry
                             .last_download
                             .is_none_or(|t| now.saturating_duration_since(t) >= GUEST_CONT_GRACE)
@@ -1129,11 +1132,11 @@ async fn guest_download(
                         }
                         return Err(DENIED);
                     }
-                } else if should_count {
+                } else if counts {
                     entry.downloads = entry.downloads.saturating_add(1);
                     entry.last_download = Some(now);
                 }
-                entry.path.clone()
+                (entry.path.clone(), counts)
             }
             Some(_) => {
                 map.remove(&ticket);
@@ -1150,24 +1153,18 @@ async fn guest_download(
         .then(|| media_mime(&path))
         .filter(|&m| m != "application/octet-stream");
     // Guest link access always counts as a real download (never bypasses --once),
-    // except HEAD / tiny probe / continuation chunks which continue the same transfer.
-    let result = stream_inner(
-        s.clone(),
-        path,
-        headers,
-        is_head,
-        inline,
-        false,
-        should_count,
-    )
-    .await;
-    if result.is_err() && should_count {
+    // except HEAD / tiny probe / active continuation chunks of the same transfer.
+    let result = stream_inner(s.clone(), path, headers, is_head, inline, false, counted).await;
+    if result.is_err() && counted {
         let mut map = s
             .guest_tickets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&ticket) {
             entry.downloads = entry.downloads.saturating_sub(1);
+            if entry.downloads == 0 {
+                entry.last_download = None;
+            }
         }
     }
     result
