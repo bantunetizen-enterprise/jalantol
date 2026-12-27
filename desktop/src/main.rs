@@ -668,6 +668,9 @@ struct ShareOptions {
     /// with "Launch at sign-in", the desktop's way to keep a share running.
     #[serde(default)]
     resume: bool,
+    /// Optional transfer speed limit in MB/s (None/0 = unlimited).
+    #[serde(default)]
+    limit_mb_s: Option<u32>,
 }
 /// The credential-store entry for a folder's kept share key.
 fn kept_entry(folder: &Path) -> Result<keyring::Entry> {
@@ -815,7 +818,7 @@ impl Sharing {
     fn info(&self, locked: bool) -> Value {
         let mut info = json!({"folder":self.options.folder,"write":self.options.write,
             "drop_only":self.options.drop_only,"once":self.options.once,
-            "auto_stop":self.options.auto_stop,
+            "auto_stop":self.options.auto_stop,"limit_mb_s":self.options.limit_mb_s,
             "tailscale":self.options.tailscale,"keep":self.options.keep});
         if !locked {
             info["url"] = json!(self.url);
@@ -968,6 +971,9 @@ fn serve(
     }
     if options.tailscale {
         cmd.arg("--tailscale");
+    }
+    if let Some(mb) = options.limit_mb_s.filter(|&n| (1..=10000).contains(&n)) {
+        cmd.args(["--limit", &format!("{mb}M")]);
     }
     let mut child = cmd.spawn().map_err(error)?;
     job::assign(&child);
@@ -2622,6 +2628,9 @@ struct SyncOptions {
     /// Skip common OS & build junk (Thumbs.db, node_modules/, target/, etc.).
     #[serde(default)]
     exclude_junk: bool,
+    /// Optional transfer speed limit in MB/s (None/0 = unlimited).
+    #[serde(default)]
+    limit_mb_s: Option<u32>,
 }
 impl SyncOptions {
     fn schedule_interval(&self) -> Result<&'static str> {
@@ -2697,6 +2706,9 @@ impl SyncOptions {
         }
         if self.exclude_junk {
             args.push("--exclude-junk".into());
+        }
+        if let Some(mb) = self.limit_mb_s.filter(|&n| (1..=10000).contains(&n)) {
+            args.push(format!("--limit={mb}M").into());
         }
         Ok(args)
     }
@@ -3014,6 +3026,7 @@ async fn test_sync_link(state: tauri::State<'_, Shared>, host: String) -> Result
             max_change: default_max_change(),
             interval: default_interval(),
             exclude_junk: false,
+            limit_mb_s: None,
         };
         let host = options.host()?;
         let mut cmd = executable()?;
@@ -3175,6 +3188,7 @@ async fn sync_key_status(state: tauri::State<'_, Shared>, host: String) -> Resul
             max_change: default_max_change(),
             interval: default_interval(),
             exclude_junk: false,
+            limit_mb_s: None,
         };
         let host = options.host()?;
         let mut cmd = executable()?;
@@ -3211,6 +3225,7 @@ async fn save_sync_key(
             max_change: default_max_change(),
             interval: default_interval(),
             exclude_junk: false,
+            limit_mb_s: None,
         };
         let host = options.host()?;
         let key = key.trim().to_owned();
@@ -3985,6 +4000,7 @@ mod tests {
             max_change: default_max_change(),
             interval: default_interval(),
             exclude_junk: false,
+            limit_mb_s: None,
         };
         let words = |o: SyncOptions| -> Vec<String> {
             o.args()

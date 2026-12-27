@@ -1935,3 +1935,126 @@ fn sync_json_plan_and_execution() {
     assert_eq!(delta_json["copied"], 1);
     assert_eq!(delta_json["failures"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn guest_link_list_etag_304_sse_events_and_rate_limit() {
+    use std::io::{BufRead, BufReader};
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    fs::write(host.path().join("report.pdf"), b"%PDF-1.4\nhello").unwrap();
+    let share = Server::start(host.path(), true);
+    let c = client();
+
+    // 1. Paged /list returns weak ETag and honors If-None-Match -> 304 Not Modified.
+    let first = c
+        .get(format!("{}/list?limit=50&offset=0", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let etag = first
+        .headers()
+        .get("etag")
+        .expect("paged /list must include ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let second = c
+        .get(format!("{}/list?limit=50&offset=0", share.1))
+        .bearer_auth(KEY)
+        .header("If-None-Match", &etag)
+        .send()
+        .unwrap();
+    assert_eq!(second.status(), 304);
+
+    // 2. Single-file expiring guest link works without Bearer key & isolates other files.
+    let issued: serde_json::Value = c
+        .post(format!("{}/guest-link", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "report.pdf", "ttl_secs": 600}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let guest_url = issued["url"].as_str().unwrap();
+    assert!(guest_url.starts_with("/g/"));
+    let dl = c.get(format!("{}{guest_url}", share.1)).send().unwrap();
+    assert_eq!(dl.status(), 200);
+    assert!(
+        dl.headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    assert_eq!(dl.bytes().unwrap().as_ref(), b"%PDF-1.4\nhello");
+    let inline = c
+        .get(format!("{}{guest_url}?inline=1", share.1))
+        .send()
+        .unwrap();
+    assert_eq!(inline.status(), 200);
+    assert_eq!(
+        inline
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/pdf"
+    );
+    assert_eq!(
+        c.get(format!("{}/g/{}", share.1, "0".repeat(48)))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 3. Authenticated SSE /events receives live upload notification.
+    let url = share.1.clone();
+    let sse_handle = std::thread::spawn(move || {
+        let resp = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+            .get(format!("{url}/events"))
+            .bearer_auth(KEY)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut reader = BufReader::new(resp);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.strip_prefix("data:") {
+                let v: serde_json::Value = serde_json::from_str(rest.trim()).unwrap();
+                if v["kind"] == "upload" {
+                    return v;
+                }
+            }
+            line.clear();
+        }
+        panic!("SSE stream closed without upload event");
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let up = c
+        .put(format!("{}/file?path=fresh.txt", share.1))
+        .bearer_auth(KEY)
+        .body("live-event-body")
+        .send()
+        .unwrap();
+    assert_eq!(up.status(), 201);
+    let ev = sse_handle.join().unwrap();
+    assert_eq!(ev["path"], "fresh.txt");
+
+    // 4. Rate-limited sync (`--limit 5M`) succeeds cleanly.
+    share.run(local.path(), "sync", &["limited", "--limit", "5M"], true);
+    assert_eq!(
+        fs::read_to_string(local.path().join("limited/fresh.txt")).unwrap(),
+        "live-event-body"
+    );
+}

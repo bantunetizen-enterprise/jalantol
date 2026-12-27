@@ -57,8 +57,12 @@ pub fn recover(
     );
     let size = n - frames * OVERHEAD;
     let mut tmp = files::stage(output)?;
+    // Reuse a single frame buffer across the entire recovery instead of
+    // zero-allocating 8 MiB per frame on multi-GB restores.
+    let mut data = Vec::with_capacity(n.min(CHUNK) as usize);
     for i in 0..frames {
-        let mut data = vec![0; (n - i * CHUNK).min(CHUNK) as usize];
+        let want = (n - i * CHUNK).min(CHUNK) as usize;
+        data.resize(want, 0);
         file.read_exact(&mut data)?;
         tmp.write_all(&auth::unseal(
             key,

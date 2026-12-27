@@ -80,8 +80,19 @@ function tinyWav() {
     await page.waitForSelector("#browser:not([hidden])");
     await page.getByText("readme.txt").waitFor();
 
-    // Category filter pills narrow rows and reset cleanly.
+    // Theme & Compact toggles update DOM attributes cleanly.
+    await page.click("#themeBtn");
+    assert.equal(
+      await page.evaluate(() => document.documentElement.dataset.theme),
+      "dark",
+    );
+    await page.click("#compactBtn");
+    assert(await page.evaluate(() => document.body.classList.contains("compact")));
+    await page.click("#compactBtn");
+
+    // Category filter pills & Folder Composition bar render and filter cleanly.
     await page.waitForSelector("#catBar:not([hidden])");
+    await page.waitForSelector("#compBar:not([hidden])");
     await page.click("#catBar button:has-text('Media')");
     assert.equal(await page.locator("#rows .item").count(), 2);
     await page.click("#catBar button:has-text('All')");
@@ -95,11 +106,12 @@ function tinyWav() {
     await page.click("#viewMode");
     await page.waitForSelector("#rows:not(.grid-view)");
 
-    // Text preview shows file contents and Copy button.
+    // Text preview shows file contents, Guest share link button, and Copy button.
     await page.locator('#rows .item:has-text("readme.txt") .row-action').click();
     await page.waitForSelector("#previewModal[open]");
     await page.locator("#previewBody pre").getByText("hello from share ui").waitFor();
     assert(await page.locator("#previewCopy").isVisible());
+    assert(await page.locator("#previewGuest").isVisible());
     await page.click("#previewClose");
     await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
 
@@ -109,11 +121,15 @@ function tinyWav() {
     await page.waitForSelector('#previewBody img[src^="blob:"]');
     await page.click("#previewClose");
 
-    // Audio streaming via /stream/{ticket}, visualizer, and Mini-Player playlist skipping.
+    // Audio streaming via /stream/{ticket}, visualizer, Voice Boost, Timestamp, and Mini-Player playlist skipping.
     await page.locator('#rows .item:has-text("a-tone.wav") .row-action').click();
     await page.waitForSelector("#previewModal[open]");
     await page.waitForSelector('#previewBody audio[src^="/stream/"]');
     await page.waitForSelector("#previewBody canvas.audio-viz");
+    await page.waitForSelector('#previewBody button:has-text("Voice boost")');
+    await page.click('#previewBody button:has-text("Voice boost")');
+    assert(await page.locator('#previewBody button:has-text("Voice boost").active').isVisible());
+    await page.waitForSelector('#previewBody button:has-text("@ 00:00")');
     await page.click('#previewBody button:has-text("Play in bar")');
     await page.waitForSelector("#miniPlayer:not([hidden])");
     assert.equal(await page.textContent("#miniTitle"), "a-tone.wav");

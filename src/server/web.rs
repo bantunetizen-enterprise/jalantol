@@ -84,6 +84,33 @@ pub(super) struct Page {
 }
 
 impl Page {
+    /// Lightweight weak ETag for `/list` revalidation (304 Not Modified on unchanged folders).
+    pub(super) fn etag(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(self.listing.folder.as_bytes());
+        h.update([
+            self.listing.write as u8,
+            self.listing.drop_only as u8,
+            self.truncated as u8,
+            self.once as u8,
+        ]);
+        if let Some(t) = self.total {
+            h.update(t.to_le_bytes());
+        }
+        if let Some(e) = self.expires_at {
+            h.update(e.to_le_bytes());
+        }
+        for e in &self.listing.entries {
+            h.update(e.path.as_bytes());
+            h.update([0, e.dir as u8]);
+            h.update(e.size.to_le_bytes());
+            if let Some(m) = e.modified {
+                h.update(m.to_le_bytes());
+            }
+        }
+        format!("W/\"{}\"", &hex::encode(h.finalize())[..24])
+    }
+
     pub(super) fn all(listing: files::Listing) -> Self {
         Self {
             listing,
@@ -112,19 +139,30 @@ impl Page {
 /// Case-insensitive, with digit runs compared as numbers: `a2` before `a10`.
 fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     fn digits(s: &str) -> (&str, &str) {
-        s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()))
+        s.split_at(
+            s.as_bytes()
+                .iter()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(s.len()),
+        )
     }
     let (mut x, mut y) = (a, b);
     loop {
-        let (Some(c), Some(d)) = (x.chars().next(), y.chars().next()) else {
+        let (Some(&bx), Some(&by)) = (x.as_bytes().first(), y.as_bytes().first()) else {
             return x.len().cmp(&y.len()).then_with(|| a.cmp(b));
         };
-        let order = if c.is_ascii_digit() && d.is_ascii_digit() {
+        let order = if bx.is_ascii_digit() && by.is_ascii_digit() {
             let ((m, rest_x), (n, rest_y)) = (digits(x), digits(y));
             (x, y) = (rest_x, rest_y);
             let (m, n) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
             m.len().cmp(&n.len()).then_with(|| m.cmp(n))
+        } else if bx.is_ascii() && by.is_ascii() {
+            (x, y) = (&x[1..], &y[1..]);
+            bx.to_ascii_lowercase().cmp(&by.to_ascii_lowercase())
         } else {
+            let (Some(c), Some(d)) = (x.chars().next(), y.chars().next()) else {
+                return x.len().cmp(&y.len()).then_with(|| a.cmp(b));
+            };
             (x, y) = (&x[c.len_utf8()..], &y[d.len_utf8()..]);
             c.to_lowercase().cmp(d.to_lowercase())
         };
@@ -218,6 +256,9 @@ struct Channel {
 
 impl Write for Channel {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(lim) = &self.share.limiter {
+            lim.throttle_blocking(buf.len() as u64);
+        }
         let ok = self
             .handle
             .block_on(tokio::time::timeout(

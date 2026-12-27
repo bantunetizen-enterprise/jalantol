@@ -3,6 +3,54 @@
 Release notes for each tagged version. Older releases are described on the
 [GitHub releases page](https://github.com/gungunfebrianza/jalantol/releases).
 
+## Unreleased
+
+### Performance & system design
+
+- Reused per-worker `256 KiB` hashing buffers in `files::hash_jobs()` and a
+  single frame buffer in `drive::transfer::recover()`, eliminating per-file and
+  per-8 MiB-frame heap zero-fills on large scans and restores.
+- Added an ASCII fast path to natural filename sorting and weak `ETag` /
+  `304 Not Modified` revalidation on paged `GET /list` responses.
+- Added authenticated real-time Server-Sent Events (`GET /events`) on
+  `jalantol serve` to notify connected browser tabs when new files arrive or
+  change (while keeping `drop_only` filenames private).
+- Added token-bucket bandwidth throttling (`--limit 10M` / `500K` / `25`) to
+  `jalantol serve` (downloads, uploads, and ZIP streams) and `jalantol sync`
+  (including scheduled syncs and Desktop Share/Sync speed limit selectors).
+- Added single-file expiring guest links (`POST /guest-link` → `GET /g/{ticket}`)
+  so users can share one file for 1 hour without giving out the folder's master
+  access key.
+- Enhanced multi-file `sync` stderr progress lines with total bytes and live
+  ETA telemetry (`... X of Y files done, Z / T transferred (R/s, ~ETA left)`).
+
+### Web share UI, voice & audio
+
+- Added **Auto / Dark / Light** theme switcher and **Compact** layout toggle in
+  the Web Share header, `Shift+Click` range checkbox selection, drag-and-drop
+  directly onto subfolder rows and breadcrumbs, a proportional **Folder
+  Composition Bar**, and `J`/`K`/`Enter` keyboard row navigation.
+- Added parallel small-file browser uploads (up to 4 concurrent for `< 256 KB`)
+  and pipelined Web Worker SHA-256 hashing (`N+1` hashed while `N` uploads).
+- Upgraded the **Voice note** recorder with a real-time Web Audio conditioning
+  chain (`80 Hz` high-pass rumble filter + `DynamicsCompressorNode`), **Pause /
+  Resume**, editable filename, and **Listen back / Re-record** review before
+  sending.
+- Upgraded the Web Share audio player with a **Voice boost** speech-clarity EQ
+  toggle (`110 Hz` cut + `+4.5 dB` @ `2.8 kHz` + compressor), clickable
+  **Waveform Scrubber** (`<= 15 MB`), automatic **Playback Resume** memory for
+  long tracks (`> 2 min`), and one-click **Copy timestamp** / **Note @ time**.
+- Added one-click **Share link** (1-hour single-file guest link) in the Preview
+  modal and live SSE arrival notifications.
+
+### Desktop app
+
+- Added **Speed limit** selectors (`Unlimited`, `5`, `15`, `50 MB/s`) on both
+  Share and Sync pages (persisted in saved settings and presets).
+- Added lightweight inline SVG **throughput sparklines** on Share and Sync, a
+  determinate **Sync progress bar**, and shared click-free singleton audio
+  chimes (`sound.js`) on incoming Share uploads and Sync completion/conflicts.
+
 ## 0.8.7
 
 ### CLI & background services

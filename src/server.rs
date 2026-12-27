@@ -2,6 +2,7 @@ pub(crate) mod web;
 
 use crate::files::{self, CommitError, DeltaOp, Stamp};
 use anyhow::{Context, Result};
+use axum::response::IntoResponse;
 use axum::{
     Form, Json, Router,
     body::{Body, Bytes},
@@ -29,7 +30,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt},
-    sync::{OwnedMutexGuard, Semaphore},
+    sync::{OwnedMutexGuard, Semaphore, broadcast},
     task::spawn_blocking,
 };
 
@@ -47,15 +48,105 @@ pub fn shown(path: &Path) -> String {
 
 /// Advertised on every response so newer clients can use optional protocol
 /// features while older peers keep working.
-pub const FEATURES: &str = "tree,range,resume,delta,small,trash,ping,media";
+pub const FEATURES: &str = "tree,range,resume,delta,small,trash,ping,media,events,guest";
 /// Scoped single-file media stream ticket limits.
 const MEDIA_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
 const MEDIA_TICKET_CAP: usize = 256;
+/// Scoped single-file guest link limits (read-only download/preview without master key).
+const GUEST_TICKET_DEFAULT_SECS: u64 = 3600;
+const GUEST_TICKET_MIN_SECS: u64 = 300;
+const GUEST_TICKET_MAX_SECS: u64 = 24 * 3600;
+const GUEST_TICKET_CAP: usize = 128;
 
 struct MediaTicket {
     path: String,
     expires_at: Instant,
     last_used: Instant,
+}
+
+struct GuestTicket {
+    path: String,
+    expires_at: Instant,
+}
+
+/// Simple token-bucket rate limiter shared across active transfers (bytes/sec).
+pub struct RateLimiter {
+    bytes_per_sec: f64,
+    burst: f64,
+    state: std::sync::Mutex<(f64, Instant)>,
+}
+
+impl RateLimiter {
+    pub fn new(bytes_per_sec: u64) -> Self {
+        let rate = bytes_per_sec.max(16 * 1024) as f64;
+        let burst = rate.clamp(64.0 * 1024.0, 2.0 * 1024.0 * 1024.0);
+        Self {
+            bytes_per_sec: rate,
+            burst,
+            state: std::sync::Mutex::new((burst, Instant::now())),
+        }
+    }
+
+    fn reserve(&self, bytes: u64) -> Duration {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let elapsed = now.duration_since(guard.1).as_secs_f64();
+        guard.0 = (guard.0 + elapsed * self.bytes_per_sec).min(self.burst);
+        guard.1 = now;
+        guard.0 -= bytes as f64;
+        if guard.0 < 0.0 {
+            Duration::from_secs_f64((-guard.0 / self.bytes_per_sec).min(5.0))
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    pub fn throttle_blocking(&self, bytes: u64) {
+        let wait = self.reserve(bytes);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    }
+
+    pub async fn throttle(&self, bytes: u64) {
+        let wait = self.reserve(bytes);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// Parses human bandwidth strings like `10M`, `500K`, `2.5MB`, `10` (MB/s) into bytes/sec.
+pub fn parse_rate(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_uppercase();
+    let s = s.strip_suffix("/S").unwrap_or(&s).trim();
+    if s.is_empty() {
+        return Err("Enter a rate like 10M, 500K, or 25 (MB/s).".into());
+    }
+    let (num, mult) = if let Some(n) = s.strip_suffix("GB").or_else(|| s.strip_suffix('G')) {
+        (n, 1_000_000_000.0)
+    } else if let Some(n) = s.strip_suffix("MB").or_else(|| s.strip_suffix('M')) {
+        (n, 1_000_000.0)
+    } else if let Some(n) = s.strip_suffix("KB").or_else(|| s.strip_suffix('K')) {
+        (n, 1_000.0)
+    } else if let Some(n) = s.strip_suffix('B') {
+        (n, 1.0)
+    } else {
+        // Plain number defaults to MB/s for convenience (`--limit 10` = 10 MB/s).
+        (s, 1_000_000.0)
+    };
+    let val: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid speed limit {raw:?}. Use e.g. 10M, 500K, or 25."))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err("Speed limit must be greater than zero.".into());
+    }
+    let bytes = (val * mult).round();
+    if bytes < 16_384.0 {
+        return Err("Speed limit must be at least 16K/s.".into());
+    }
+    Ok(bytes.min(u64::MAX as f64) as u64)
 }
 /// Upload slots. A small file takes one; anything else takes `LARGE_SLOTS`, so
 /// four large uploads or 32 small ones can run at once.
@@ -79,6 +170,8 @@ pub struct ServeOptions {
     pub qr: bool,
     /// Unix timestamp (seconds) when `--for` will automatically stop the share.
     pub expires_at: Option<u64>,
+    /// Optional transfer speed cap in bytes per second (`--limit`).
+    pub rate_limit: Option<u64>,
 }
 
 struct Share {
@@ -106,7 +199,14 @@ struct Share {
     uid: Option<String>,
     chunks: std::sync::Mutex<VecDeque<(String, Stamp, files::Chunks)>>,
     media_tickets: std::sync::Mutex<HashMap<String, MediaTicket>>,
+    guest_tickets: std::sync::Mutex<HashMap<String, GuestTicket>>,
+    events: broadcast::Sender<String>,
+    limiter: Option<Arc<RateLimiter>>,
     idle: Duration,
+}
+
+fn notify_event(s: &Share, payload: serde_json::Value) {
+    let _ = s.events.send(payload.to_string());
 }
 type Shared = Arc<Share>;
 type Failure = (StatusCode, &'static str);
@@ -204,6 +304,9 @@ pub async fn serve(
         locks: LockMap::default(),
         chunks: Default::default(),
         media_tickets: Default::default(),
+        guest_tickets: Default::default(),
+        events: broadcast::channel(64).0,
+        limiter: opts.rate_limit.map(|bps| Arc::new(RateLimiter::new(bps))),
         idle: Duration::from_secs(idle),
     });
     let key = match fixed {
@@ -320,6 +423,7 @@ pub async fn serve(
         )
         .route("/features", get(features))
         .route("/stats", get(stats))
+        .route("/events", get(share_events))
         .route("/ping", get(ping))
         .route("/list", get(list))
         .route("/file", get(download).put(upload).delete(trash))
@@ -330,6 +434,8 @@ pub async fn serve(
         .route("/archive", post(web::archive))
         .route("/media-ticket", post(issue_media_ticket))
         .route("/stream/{ticket}", get(stream_ticket))
+        .route("/guest-link", post(issue_guest_link))
+        .route("/g/{ticket}", get(guest_download))
         .layer(web::compression())
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state.clone());
@@ -419,6 +525,7 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Result<Resp
         ));
     }
     if !req.uri().path().starts_with("/stream/")
+        && !req.uri().path().starts_with("/g/")
         && !matches!(
             req.uri().path(),
             "/" | "/app.js"
@@ -479,6 +586,8 @@ struct Params {
     deep: bool,
     /// Throughput probe payload size for `GET /ping?bytes=N` (capped at 4 MiB).
     bytes: Option<usize>,
+    /// Inline preview flag for `GET /g/{ticket}?inline=1` (or `true`).
+    inline: Option<String>,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -539,17 +648,71 @@ async fn ping(Query(q): Query<Params>) -> Response {
         .unwrap()
 }
 
+/// Authenticated Server-Sent Events stream for live folder & stats updates.
+async fn share_events(State(s): State<Shared>) -> Response {
+    let mut rx = s.events.subscribe();
+    let (tx, stream_rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(16);
+    tokio::spawn(async move {
+        if tx
+            .send(Ok(Bytes::from_static(b": connected\n\n")))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            match tokio::time::timeout(Duration::from_secs(25), rx.recv()).await {
+                Ok(Ok(payload)) => {
+                    let frame = format!("data: {payload}\n\n");
+                    if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    if tx
+                        .send(Ok(Bytes::from_static(b"data: {\"kind\":\"refresh\"}\n\n")))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => {
+                    if tx
+                        .send(Ok(Bytes::from_static(b": ping\n\n")))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache, no-store")
+        .body(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(stream_rx),
+        ))
+        .unwrap()
+}
+
 async fn list(
     State(s): State<Shared>,
     Query(q): Query<Params>,
-) -> Result<Json<web::Page>, Failure> {
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
     if s.drop_only {
         let folder = files::Source::Confined(&s.dir).folder_name(&s.root);
         return Ok(Json(web::Page::drop_only_inbox(
             folder,
             s.expires_at,
             s.once.is_some(),
-        )));
+        ))
+        .into_response());
     }
     let paged = q.limit.is_some() && !q.recursive && !q.tree;
     let heavy = q.recursive || q.tree || (paged && q.deep);
@@ -564,7 +727,7 @@ async fn list(
     } else {
         None
     };
-    blocking(move || {
+    let page = blocking(move || {
         let _permit = permit;
         if paged {
             return web::page(&s, &q);
@@ -592,8 +755,30 @@ async fn list(
             })
             .map_err(|_| INVALID)
     })
-    .await
-    .map(Json)
+    .await?;
+    if paged {
+        let tag = page.etag();
+        let fresh = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|c| c.trim() == tag));
+        if fresh {
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, tag)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::empty())
+                .unwrap());
+        }
+        let mut resp = Json(page).into_response();
+        if let Ok(hv) = HeaderValue::from_str(&tag) {
+            resp.headers_mut().insert(header::ETAG, hv);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Ok(resp);
+    }
+    Ok(Json(page).into_response())
 }
 
 // A form lets the browser stream directly to disk without putting credentials in URLs.
@@ -739,6 +924,111 @@ async fn stream_ticket(
     .await
 }
 
+#[derive(Deserialize)]
+struct GuestLinkRequest {
+    path: String,
+    ttl_secs: Option<u64>,
+}
+
+/// Issues a short-lived, single-file, read-only guest link (`/g/{ticket}`) so a
+/// recipient can download one file without receiving the folder's access key.
+async fn issue_guest_link(
+    State(s): State<Shared>,
+    Json(body): Json<GuestLinkRequest>,
+) -> Result<Json<serde_json::Value>, Failure> {
+    if s.drop_only {
+        return Err(DROP_ONLY);
+    }
+    let ttl_secs = body
+        .ttl_secs
+        .unwrap_or(GUEST_TICKET_DEFAULT_SECS)
+        .clamp(GUEST_TICKET_MIN_SECS, GUEST_TICKET_MAX_SECS);
+    let share = s.clone();
+    let path = body.path;
+    let verified_path = blocking(move || {
+        open(&share, &path)?;
+        Ok(path)
+    })
+    .await?;
+    let mut raw = [0u8; 24];
+    getrandom::fill(&mut raw).map_err(|_| IO_ERROR)?;
+    let ticket = hex::encode(raw);
+    let now = Instant::now();
+    {
+        let mut map = s
+            .guest_tickets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= GUEST_TICKET_CAP
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(
+            ticket.clone(),
+            GuestTicket {
+                path: verified_path.clone(),
+                expires_at: now + Duration::from_secs(ttl_secs),
+            },
+        );
+    }
+    Ok(Json(serde_json::json!({
+        "ticket": ticket,
+        "path": verified_path,
+        "ttl_secs": ttl_secs,
+        "url": format!("/g/{ticket}"),
+    })))
+}
+
+async fn guest_download(
+    State(s): State<Shared>,
+    AxumPath(ticket): AxumPath<String>,
+    Query(q): Query<Params>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    if s.drop_only {
+        return Err(DROP_ONLY);
+    }
+    if ticket.len() != 48 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DENIED);
+    }
+    let path = {
+        let now = Instant::now();
+        let mut map = s
+            .guest_tickets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match map.get(&ticket) {
+            Some(entry) if entry.expires_at > now => entry.path.clone(),
+            Some(_) => {
+                map.remove(&ticket);
+                return Err(DENIED);
+            }
+            None => return Err(DENIED),
+        }
+    };
+    crate::awake::touch();
+    let inline = q
+        .inline
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "true" | "yes"))
+        .then(|| media_mime(&path));
+    stream_inner(
+        s,
+        path,
+        headers,
+        method == axum::http::Method::HEAD,
+        inline,
+        false,
+    )
+    .await
+}
+
 async fn download(
     State(s): State<Shared>,
     method: axum::http::Method,
@@ -842,11 +1132,23 @@ fn matches(headers: &HeaderMap, etag: Option<&str>) -> bool {
 /// Feed `count` bytes from `start` to `send`. The final buffer is only released
 /// after re-checking that the file did not change while it was read, so a torn
 /// read ends in an error instead of a complete-looking body. Returns `(completed, sent_bytes)`.
+#[cfg(test)]
 fn pump(
+    file: std::fs::File,
+    start: u64,
+    count: u64,
+    stamp: Stamp,
+    send: impl FnMut(io::Result<Bytes>) -> bool,
+) -> (bool, u64) {
+    pump_limited(file, start, count, stamp, None, send)
+}
+
+fn pump_limited(
     mut file: std::fs::File,
     start: u64,
     count: u64,
     stamp: Stamp,
+    limiter: Option<&RateLimiter>,
     mut send: impl FnMut(io::Result<Bytes>) -> bool,
 ) -> (bool, u64) {
     if let Err(e) = file.seek(SeekFrom::Start(start)) {
@@ -884,6 +1186,9 @@ fn pump(
         left -= n as u64;
         if let Some(previous) = held.replace(Bytes::copy_from_slice(&buf[..n])) {
             let chunk_len = previous.len() as u64;
+            if let Some(lim) = limiter {
+                lim.throttle_blocking(chunk_len);
+            }
             if !send(Ok(previous)) {
                 return (false, sent);
             }
@@ -896,6 +1201,9 @@ fn pump(
     }
     if let Some(last) = held {
         let chunk_len = last.len() as u64;
+        if let Some(lim) = limiter {
+            lim.throttle_blocking(chunk_len);
+        }
         if !send(Ok(last)) {
             return (false, sent);
         }
@@ -998,16 +1306,32 @@ async fn stream_inner(
     let handle = tokio::runtime::Handle::current();
     let is_download = inline_mime.is_none();
     spawn_blocking(move || {
-        let (completed, delivered) = pump(file, start, count, stamp, |item| {
-            handle
-                .block_on(tokio::time::timeout(idle, tx.send(item)))
-                .is_ok_and(|r| r.is_ok())
-        });
-        stats_share
+        let (completed, delivered) = pump_limited(
+            file,
+            start,
+            count,
+            stamp,
+            stats_share.limiter.as_deref(),
+            |item| {
+                handle
+                    .block_on(tokio::time::timeout(idle, tx.send(item)))
+                    .is_ok_and(|r| r.is_ok())
+            },
+        );
+        let bytes_sent = stats_share
             .bytes_sent
-            .fetch_add(delivered, Ordering::Relaxed);
+            .fetch_add(delivered, Ordering::Relaxed)
+            + delivered;
         if completed && reached_eof && is_download {
-            stats_share.downloads.fetch_add(1, Ordering::Relaxed);
+            let downloads = stats_share.downloads.fetch_add(1, Ordering::Relaxed) + 1;
+            notify_event(
+                &stats_share,
+                serde_json::json!({
+                    "kind": "download",
+                    "downloads": downloads,
+                    "bytes_sent": bytes_sent,
+                }),
+            );
             if let Some(once) = &stats_share.once {
                 once.notify_one();
             }
@@ -1020,18 +1344,20 @@ async fn stream_inner(
         .unwrap())
 }
 
-/// Request body reader with an idle timeout per frame.
+/// Request body reader with an idle timeout per frame and optional speed cap.
 struct Incoming {
     body: Body,
     idle: Duration,
+    limiter: Option<Arc<RateLimiter>>,
     rest: Bytes,
 }
 
 impl Incoming {
-    fn new(body: Body, idle: Duration) -> Self {
+    fn new(body: Body, idle: Duration, limiter: Option<Arc<RateLimiter>>) -> Self {
         Self {
             body,
             idle,
+            limiter,
             rest: Bytes::new(),
         }
     }
@@ -1049,6 +1375,9 @@ impl Incoming {
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()
                     {
+                        if let Some(lim) = &self.limiter {
+                            lim.throttle(data.len() as u64).await;
+                        }
                         return Ok(Some(data));
                     }
                 }
@@ -1280,7 +1609,7 @@ async fn upload(
         .clone()
         .try_acquire_many_owned(slots)
         .map_err(|_| BUSY)?;
-    let mut incoming = Incoming::new(body, s.idle);
+    let mut incoming = Incoming::new(body, s.idle, s.limiter.clone());
     if let Some(offset) = q.offset {
         let hash = q.hash.clone().ok_or(INVALID)?;
         if q.size != Some(offset.saturating_add(size)) {
@@ -1339,9 +1668,20 @@ async fn upload(
         })
         .await?;
         let precondition = q.old.map_or(Precondition::New, Precondition::Hash);
+        let ev_path = q.path.clone();
         publish(&s, q.path, tmp, precondition).await?;
-        s.uploads_done.fetch_add(1, Ordering::Relaxed);
-        s.bytes_received.fetch_add(size, Ordering::Relaxed);
+        let uploads = s.uploads_done.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes_received = s.bytes_received.fetch_add(size, Ordering::Relaxed) + size;
+        notify_event(
+            &s,
+            serde_json::json!({
+                "kind": "upload",
+                "path": if s.drop_only { "" } else { &ev_path },
+                "size": size,
+                "uploads": uploads,
+                "bytes_received": bytes_received,
+            }),
+        );
         return Ok(StatusCode::CREATED);
     }
     let at = prepare(&s, &q, size).await?;
@@ -1371,9 +1711,20 @@ async fn upload(
     writer.flush().await.map_err(|_| IO_ERROR)?;
     drop(writer);
     let precondition = q.old.map_or(Precondition::New, Precondition::Hash);
+    let ev_path = q.path.clone();
     publish(&s, q.path, tmp, precondition).await?;
-    s.uploads_done.fetch_add(1, Ordering::Relaxed);
-    s.bytes_received.fetch_add(size, Ordering::Relaxed);
+    let uploads = s.uploads_done.fetch_add(1, Ordering::Relaxed) + 1;
+    let bytes_received = s.bytes_received.fetch_add(size, Ordering::Relaxed) + size;
+    notify_event(
+        &s,
+        serde_json::json!({
+            "kind": "upload",
+            "path": if s.drop_only { "" } else { &ev_path },
+            "size": size,
+            "uploads": uploads,
+            "bytes_received": bytes_received,
+        }),
+    );
     Ok(StatusCode::CREATED)
 }
 
@@ -1404,6 +1755,7 @@ async fn trash(State(s): State<Shared>, Query(q): Query<Params>) -> Result<Statu
                 Some(_) => CONFLICT,
                 None => IO_ERROR,
             })?;
+        notify_event(&s, serde_json::json!({"kind": "trash", "path": rel}));
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -1475,7 +1827,7 @@ async fn delta(
         return Err(bad);
     };
     let length = declared(&headers)?;
-    let mut incoming = Incoming::new(body, s.idle);
+    let mut incoming = Incoming::new(body, s.idle, s.limiter.clone());
     let head = incoming.take(4).await?;
     let n = u32::from_be_bytes(head.try_into().unwrap()) as usize;
     if n > 16 << 20 {
@@ -1561,9 +1913,20 @@ async fn delta(
         Ok(tmp)
     })
     .await?;
+    let ev_path = q.path.clone();
     publish(&s, q.path, tmp, Precondition::Verified(stamp)).await?;
-    s.uploads_done.fetch_add(1, Ordering::Relaxed);
-    s.bytes_received.fetch_add(size, Ordering::Relaxed);
+    let uploads = s.uploads_done.fetch_add(1, Ordering::Relaxed) + 1;
+    let bytes_received = s.bytes_received.fetch_add(size, Ordering::Relaxed) + size;
+    notify_event(
+        &s,
+        serde_json::json!({
+            "kind": "upload",
+            "path": if s.drop_only { "" } else { &ev_path },
+            "size": size,
+            "uploads": uploads,
+            "bytes_received": bytes_received,
+        }),
+    );
     Ok(StatusCode::CREATED)
 }
 
@@ -1658,11 +2021,24 @@ mod tests {
         assert!(failed && got < 600_000, "{got}");
     }
 
+    #[test]
+    fn rate_limit_parser_handles_units() {
+        assert_eq!(parse_rate("10M").unwrap(), 10_000_000);
+        assert_eq!(parse_rate("10MB/s").unwrap(), 10_000_000);
+        assert_eq!(parse_rate("2.5m").unwrap(), 2_500_000);
+        assert_eq!(parse_rate("500K").unwrap(), 500_000);
+        assert_eq!(parse_rate("15").unwrap(), 15_000_000);
+        assert!(parse_rate("0").is_err());
+        assert!(parse_rate("-5M").is_err());
+        assert!(parse_rate("1K").is_err());
+        assert!(parse_rate("fast").is_err());
+    }
+
     /// HTTP framing keeps a body to its Content-Length, so this guard is only
     /// reachable through a body that yields more than was declared.
     #[tokio::test]
     async fn bodies_longer_than_declared_are_refused() {
-        let mut incoming = Incoming::new(Body::from("abcdef"), Duration::from_secs(1));
+        let mut incoming = Incoming::new(Body::from("abcdef"), Duration::from_secs(1), None);
         let mut out = Vec::new();
         incoming.copy(3, &mut out, None).await.unwrap();
         assert_eq!(out, b"abc");

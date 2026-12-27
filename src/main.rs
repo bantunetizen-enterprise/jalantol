@@ -101,6 +101,9 @@ enum Action {
         /// Print a QR code for the share URL in the terminal (great over SSH).
         #[arg(long)]
         qr: bool,
+        /// Cap transfer speed (e.g. 10M, 500K, or 25 for 25 MB/s) so video calls stay smooth.
+        #[arg(long, value_name = "RATE", value_parser = server::parse_rate)]
+        limit: Option<u64>,
         /// Read a fixed access key from FILE instead of making a new one; the
         /// banner shows only its fingerprint. `service install` uses this.
         #[arg(long, value_name = "FILE")]
@@ -182,6 +185,9 @@ enum Action {
         /// Skip common OS & build junk (Thumbs.db, desktop.ini, node_modules/, target/, __pycache__/, *.tmp).
         #[arg(long)]
         exclude_junk: bool,
+        /// Cap transfer speed (e.g. 10M, 500K, or 25 for 25 MB/s).
+        #[arg(long, value_name = "RATE", value_parser = server::parse_rate)]
+        limit: Option<u64>,
         /// Stop before writing anything if a run would overwrite more than
         /// this percent of the files on one side, e.g. 30: what ransomware on
         /// the source would cause. With --replace, --push or --two-way.
@@ -541,6 +547,7 @@ fn run(action: Action) -> Result<()> {
             auto_stop,
             once,
             qr,
+            limit,
             key_file,
             log,
             #[cfg(feature = "tray")]
@@ -575,6 +582,7 @@ fn run(action: Action) -> Result<()> {
                 once,
                 qr,
                 expires_at,
+                rate_limit: limit,
             };
             // A sleeping computer drops the share. The desktop app holds its own.
             let _awake = (!desktop_child).then(awake::start);
@@ -707,6 +715,7 @@ fn run(action: Action) -> Result<()> {
             json,
             exclude,
             exclude_junk,
+            limit,
             max_change,
             every,
             quiet,
@@ -757,6 +766,9 @@ fn run(action: Action) -> Result<()> {
                 for pat in &exclude {
                     flags.push(format!("--exclude={pat}"));
                 }
+                if let Some(bps) = limit {
+                    flags.push(format!("--limit={bps}B"));
+                }
                 if let Some(limit) = max_change {
                     flags.push(format!("--max-change={limit}"));
                 }
@@ -777,7 +789,8 @@ fn run(action: Action) -> Result<()> {
             } else {
                 Some(client::SyncLock::acquire(&folder, push)?)
             };
-            let peer = Peer::new(host)?;
+            let mut peer = Peer::new(host)?;
+            peer.set_limit(limit);
             let options = client::TwoWay {
                 delete,
                 keep_local: keep_paths(&folder, keep_local)?,

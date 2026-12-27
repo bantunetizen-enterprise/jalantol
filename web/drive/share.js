@@ -50,6 +50,7 @@ function show(state) {
     el("reveal").textContent = "Show";
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
     if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
+    resetShareTelemetry();
     if (el("serviceNotice")) { el("serviceNotice").hidden = true; if (el("serviceNoticeText")) el("serviceNoticeText").textContent = ""; cliServiceName = null; }
     if (el("sharePresets")) { el("sharePresets").replaceChildren(); el("sharePresets").hidden = true; }
     el("lockedStop").hidden = !share;
@@ -65,6 +66,7 @@ function show(state) {
   if (!share) {
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
     if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
+    resetShareTelemetry();
     if (state.notice && state.notice !== lastNotice) {
       lastNotice = state.notice;
       el("message").textContent = state.notice;
@@ -110,13 +112,41 @@ function fmtCountdown(expiresAt) {
   const h = Math.floor(left / 3600), m = Math.ceil((left % 3600) / 60);
   return m ? `stops in ${h}h ${m}m` : `stops in ${h}h`;
 }
+let shareRateSamples = [], lastShareBytes = null, lastShareAt = 0, lastShareUploads = null;
+function resetShareTelemetry() {
+  shareRateSamples = [];
+  lastShareBytes = null;
+  lastShareAt = 0;
+  lastShareUploads = null;
+  if (el("shareSpark")) el("shareSpark").hidden = true;
+}
 async function pollStats() {
   const pill = el("shareStats");
   if (!pill || el("running").hidden || !el("locked").hidden) return;
   try {
     const s = await invoke("share_stats");
-    if (!s || el("running").hidden || !el("locked").hidden) { pill.hidden = true; return; }
+    if (!s || el("running").hidden || !el("locked").hidden) { pill.hidden = true; resetShareTelemetry(); return; }
     const dl = Number(s.downloads) || 0, ul = Number(s.uploads) || 0;
+    const totalBytes = (Number(s.bytes_sent) || 0) + (Number(s.bytes_received) || 0);
+    const now = Date.now();
+    if (lastShareUploads !== null && ul > lastShareUploads) {
+      const diff = ul - lastShareUploads;
+      window.jtSound?.play("complete", `${diff} new ${diff === 1 ? "file" : "files"} received on your Jalantol share.`);
+    }
+    lastShareUploads = ul;
+    let speedNote = "";
+    if (lastShareBytes !== null && now > lastShareAt) {
+      const dt = (now - lastShareAt) / 1000;
+      const mbps = Math.max(0, (totalBytes - lastShareBytes) / 1e6 / dt);
+      shareRateSamples.push(mbps);
+      if (shareRateSamples.length > 24) shareRateSamples.shift();
+      if (shareRateSamples.some(v => v > 0.05)) {
+        window.jtSparkline?.(el("shareSpark"), shareRateSamples);
+        if (mbps >= 0.1) speedNote = `${mbps.toFixed(1)} MB/s`;
+      }
+    }
+    lastShareBytes = totalBytes;
+    lastShareAt = now;
     const isDrop = el("mode").textContent.startsWith("Drop-only");
     const parts = [];
     if (!isDrop) {
@@ -125,6 +155,7 @@ async function pollStats() {
     if (isDrop || ul > 0 || !el("mode").textContent.startsWith("Read only")) {
       parts.push(`${ul} upload${ul === 1 ? "" : "s"}${s.bytes_received ? " (" + fmtBytes(s.bytes_received) + ")" : ""}`);
     }
+    if (speedNote) parts.push(speedNote);
     if (s.once) parts.push("1 download left");
     if (s.expires_at) parts.push(fmtCountdown(s.expires_at));
     pill.textContent = "Live activity · " + parts.join(" · ");
@@ -147,6 +178,7 @@ async function refresh() {
       el("write").checked = !!state.saved.write;
       if (el("dropOnly")) el("dropOnly").checked = !!state.saved.drop_only;
       if (el("autoStop")) el("autoStop").value = state.saved.once ? "once" : (state.saved.auto_stop || "");
+      if (el("shareLimit")) el("shareLimit").value = state.saved.limit_mb_s ? String(state.saved.limit_mb_s) : "0";
       el("tailscale").checked = !!state.saved.tailscale;
       el("keep").checked = !!state.saved.keep;
       el("resume").checked = !!state.saved.resume;
@@ -179,6 +211,8 @@ el("start").onclick = () => task("Starting the share…", async () => {
   const stopVal = el("autoStop")?.value || "";
   if (stopVal === "once" && !options.drop_only) options.once = true;
   else if (stopVal && stopVal !== "once") options.auto_stop = stopVal;
+  const lim = Number(el("shareLimit")?.value || 0);
+  if (lim > 0) options.limit_mb_s = lim;
   await invoke("start_share", { options });
   await refresh();
   await loadSharePresets();
@@ -348,6 +382,7 @@ async function loadSharePresets() {
       el("write").checked = !!p.write;
       if (el("dropOnly")) el("dropOnly").checked = !!p.drop_only;
       if (el("autoStop")) el("autoStop").value = p.once ? "once" : (p.auto_stop || "");
+      if (el("shareLimit")) el("shareLimit").value = p.limit_mb_s ? String(p.limit_mb_s) : "0";
       el("tailscale").checked = !!p.tailscale;
       el("keep").checked = !!p.keep;
       el("resume").checked = !!p.resume;

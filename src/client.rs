@@ -34,20 +34,33 @@ const RESUME_MIN: u64 = 4 << 20;
 const IDLE: Duration = Duration::from_secs(120);
 const CACHE_FILE: &str = ".jalantol-hashes.json";
 const LOCK_FILE: &str = ".jalantol-sync.lock";
-/// Progress is printed only for transfers at least this large, this often.
-const PROGRESS_MIN: u64 = 64 << 20;
-const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+/// Progress is printed for transfers at least this large, this often.
+const PROGRESS_MIN: u64 = 4 << 20;
+const PROGRESS_EVERY: Duration = Duration::from_secs(2);
 
 /// File bytes sent or received over the network by this process, for progress
 /// and the transfer summary. Delta transfers count only what travelled.
 static MOVED: AtomicU64 = AtomicU64::new(0);
 
-/// Counts what a request body yields towards `MOVED`.
-struct Counted<R>(R);
+/// Counts what a request body yields towards `MOVED`, with optional rate limiting.
+struct Counted<R> {
+    inner: R,
+    limiter: Option<std::sync::Arc<crate::server::RateLimiter>>,
+}
+impl<R> Counted<R> {
+    fn new(inner: R, limiter: Option<std::sync::Arc<crate::server::RateLimiter>>) -> Self {
+        Self { inner, limiter }
+    }
+}
 impl<R: Read> Read for Counted<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.read(buf)?;
-        MOVED.fetch_add(n as u64, Ordering::Relaxed);
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(lim) = &self.limiter {
+                lim.throttle_blocking(n as u64);
+            }
+            MOVED.fetch_add(n as u64, Ordering::Relaxed);
+        }
         Ok(n)
     }
 }
@@ -61,9 +74,16 @@ struct SendProgress<R> {
     last_print: Option<Instant>,
     prev_len: usize,
     show: bool,
+    limiter: Option<std::sync::Arc<crate::server::RateLimiter>>,
 }
 impl<R> SendProgress<R> {
-    fn new(inner: R, total: u64, offset: u64, show: bool) -> Self {
+    fn new(
+        inner: R,
+        total: u64,
+        offset: u64,
+        show: bool,
+        limiter: Option<std::sync::Arc<crate::server::RateLimiter>>,
+    ) -> Self {
         Self {
             inner,
             total,
@@ -73,6 +93,7 @@ impl<R> SendProgress<R> {
             last_print: None,
             prev_len: 0,
             show,
+            limiter,
         }
     }
     fn clear(&mut self) {
@@ -89,6 +110,9 @@ impl<R: Read> Read for SendProgress<R> {
         if n == 0 {
             self.clear();
             return Ok(0);
+        }
+        if let Some(lim) = &self.limiter {
+            lim.throttle_blocking(n as u64);
         }
         self.sent += n as u64;
         MOVED.fetch_add(n as u64, Ordering::Relaxed);
@@ -309,6 +333,7 @@ pub struct Peer {
     token: String,
     features: Mutex<Option<Features>>,
     json_out: AtomicBool,
+    limiter: Option<std::sync::Arc<crate::server::RateLimiter>>,
 }
 
 /// An HTTP error status from the peer.
@@ -440,6 +465,7 @@ fn receive_with_progress(
     total: Option<u64>,
     offset: u64,
     show: bool,
+    limiter: Option<&crate::server::RateLimiter>,
 ) -> Result<u64> {
     let buf_len = total
         .and_then(|t| usize::try_from(t).ok())
@@ -461,6 +487,9 @@ fn receive_with_progress(
                 return Err(anyhow!(e).context("transfer interrupted"));
             }
         };
+        if let Some(lim) = limiter {
+            lim.throttle_blocking(n as u64);
+        }
         digest.update(&buf[..n]);
         out.write_all(&buf[..n])?;
         count += n as u64;
@@ -676,6 +705,12 @@ impl Peer {
         self.list("", false).map(drop)
     }
 
+    /// Applies a transfer bandwidth limit in bytes/sec across all workers.
+    pub fn set_limit(&mut self, bytes_per_sec: Option<u64>) {
+        self.limiter =
+            bytes_per_sec.map(|bps| std::sync::Arc::new(crate::server::RateLimiter::new(bps)));
+    }
+
     fn at(addr: std::net::SocketAddrV4, key: String) -> Result<Self> {
         let build = |idle: Option<Duration>| {
             // The blocking client applies its timeout to waiting for the
@@ -699,6 +734,7 @@ impl Peer {
             token: key,
             features: Mutex::new(None),
             json_out: AtomicBool::new(false),
+            limiter: None,
         })
     }
 
@@ -989,6 +1025,7 @@ impl Peer {
                     Some(size),
                     0,
                     show,
+                    self.limiter.as_deref(),
                 )?;
                 out.flush()?;
                 count
@@ -1139,6 +1176,7 @@ impl Peer {
                 Some(size),
                 0,
                 progress,
+                self.limiter.as_deref(),
             )?;
             out.flush()?;
             count
@@ -1294,6 +1332,7 @@ impl Peer {
                 Some(total),
                 have,
                 progress,
+                self.limiter.as_deref(),
             );
             // Keep whatever arrived for the next attempt.
             out.flush()?;
@@ -1389,6 +1428,9 @@ impl Peer {
                 for missing in &remote.chunks[i..j] {
                     let mut data = vec![0; usize::try_from(missing.len)?];
                     response.read_exact(&mut data)?;
+                    if let Some(lim) = &self.limiter {
+                        lim.throttle_blocking(missing.len);
+                    }
                     MOVED.fetch_add(missing.len, Ordering::Relaxed);
                     ensure!(
                         sha256(&data) == missing.hash,
@@ -1517,9 +1559,10 @@ impl Peer {
             }
             let input = File::open(file)?;
             let len = input.metadata()?.len();
-            Ok(req
-                .header("content-length", len)
-                .body(Body::sized(SendProgress::new(input, len, 0, progress), len)))
+            Ok(req.header("content-length", len).body(Body::sized(
+                SendProgress::new(input, len, 0, progress, self.limiter.clone()),
+                len,
+            )))
         })?;
         Ok(())
     }
@@ -1560,7 +1603,13 @@ impl Peer {
                 req = req.query(&[("old", old)])
             }
             let req = req.header("content-length", len).body(Body::sized(
-                SendProgress::new(input.take(len), size, offset, progress),
+                SendProgress::new(
+                    input.take(len),
+                    size,
+                    offset,
+                    progress,
+                    self.limiter.clone(),
+                ),
                 len,
             ));
             match checked(req) {
@@ -1629,7 +1678,10 @@ impl Peer {
                 .query(&[("path", path), ("hash", hash), ("old", old)])
                 .query(&[("size", local.size)])
                 .header("content-length", length)
-                .body(Body::sized(Counted(body), length)),
+                .body(Body::sized(
+                    Counted::new(body, self.limiter.clone()),
+                    length,
+                )),
         )?;
         if !self.json_out.load(Ordering::Relaxed) {
             item!("DELTA  {path}  ({reused} of {} bytes reused)", local.size);
@@ -1686,9 +1738,9 @@ impl Peer {
                 }
             }
             let _over = Over(&over);
-            // A large sync says how it is going, so a long transfer does not
-            // look like a hang.
-            if total >= PROGRESS_MIN && !crate::runlog::quiet() {
+            // A multi-file or large sync reports live throughput & ETA so a
+            // long transfer never looks hung and Desktop can plot speed.
+            if (total >= PROGRESS_MIN || jobs.len() >= 5) && !crate::runlog::quiet() {
                 outer.spawn(|| {
                     let mut last = Instant::now();
                     while !over.load(Ordering::Acquire) {
@@ -1698,12 +1750,22 @@ impl Peer {
                         }
                         last = Instant::now();
                         let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before);
-                        let rate = moved as f64 / began.elapsed().as_secs_f64();
+                        let secs = began.elapsed().as_secs_f64().max(0.001);
+                        let rate = moved as f64 / secs;
+                        let eta = if rate > 1.0 && total > moved {
+                            format!(
+                                ", ~{} left",
+                                eta_text(((total - moved) as f64 / rate).ceil() as u64)
+                            )
+                        } else {
+                            String::new()
+                        };
                         eprintln!(
-                            "  ... {} of {} files done, {} transferred ({}/s)",
+                            "  ... {} of {} files done, {} / {} transferred ({}/s{eta})",
                             finished.load(Ordering::Relaxed),
                             jobs.len(),
                             size(moved),
+                            size(total),
                             size(rate as u64)
                         );
                     }

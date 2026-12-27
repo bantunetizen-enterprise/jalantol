@@ -26,6 +26,10 @@
 <label for="autoStop" style="margin:0">Auto-stop share</label>
 <select id="autoStop"><option value="" selected>Manual (until stopped)</option><option value="30m">After 30 minutes</option><option value="2h">After 2 hours</option><option value="6h">After 6 hours</option><option value="once">After 1 completed download</option></select>
 </div>
+<div class="inline-field" style="display:flex;align-items:center;gap:8px;margin-top:8px">
+<label for="shareLimit" style="margin:0">Speed limit</label>
+<select id="shareLimit"><option value="0" selected>Unlimited</option><option value="5">5 MB/s (friendly)</option><option value="15">15 MB/s</option><option value="50">50 MB/s</option></select>
+</div>
 <label class="check"><input type="checkbox" id="keep">Keep the same access key next time</label>
 <small>For devices that sync on a schedule: they keep working after this share restarts. The key is kept in this computer's credential store. Turn it off to retire the key; the next one is new.</small>
 <label class="check"><input type="checkbox" id="resume">Share this folder again when Jalantol starts</label>
@@ -39,6 +43,7 @@
 <h2>Sharing <span id="name"></span></h2>
 <p id="mode"></p>
 <small id="shareStats" class="stats-pill" hidden></small>
+<svg id="shareSpark" class="sparkline" viewBox="0 0 220 28" hidden aria-hidden="true"></svg>
 <label for="url">Address</label><div class="path"><input id="url" readonly><button id="copyUrl">Copy</button><button id="copyInvite" title="Copy a friendly invite message (without the key)">Invite</button><button id="copySync" title="Copy CLI sync command">Sync cmd</button><button id="open">Open</button><button id="toggleQr" aria-expanded="false">QR</button></div>
 <div id="qrBox" hidden><div id="qr"></div><small id="qrHint">Scan to open the address on your phone. Send the access key separately.</small></div>
 <label for="key">Access key</label><div class="path"><input id="key" type="password" readonly autocomplete="off"><button id="reveal" aria-pressed="false">Show</button><button id="copyKey">Copy</button></div>
@@ -54,4 +59,4 @@
 <button class="primary danger" id="lockedStop" hidden>Stop sharing</button>
 </div>
 <p id="message" role="status" aria-live="polite"></p></section></main>
-<script src="qr.js"></script><script src="share.js"></script></body></html>
+<script src="qr.js"></script><script src="sound.js"></script><script src="share.js"></script></body></html>

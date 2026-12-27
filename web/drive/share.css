@@ -33,4 +33,6 @@ code{font-family:var(--mono);font-size:.92em}
 .preset-chip .preset-del{color:var(--hint)}
 .preset-chip .preset-del:hover{color:var(--danger)}
 nav a .nav-dot{display:inline-block;width:7px;height:7px;margin-left:6px;border-radius:50%;background:var(--accent);vertical-align:middle}
+.sparkline{display:block;width:220px;height:28px;margin:6px 0 8px;border-radius:6px;background:var(--paper);border:1px solid var(--line)}
+.sparkline[hidden]{display:none}
 @media(max-width:800px){nav a{padding:5px 10px}}

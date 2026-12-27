@@ -25,7 +25,9 @@ function options() {
   const out = { host: normalizeHost(el("host").value), folder: el("folder").value, mode: mode(),
     delete: mode() === "two-way" && el("delete").checked, replace: mode() !== "two-way" && el("replace").checked,
     max_change: mc > 0 ? mc : null, interval: el("interval") ? el("interval").value : "1h" };
+  const lim = Number(el("syncLimit")?.value || 0);
   if (el("excludeJunk")?.checked) out.exclude_junk = true;
+  if (lim > 0) out.limit_mb_s = lim;
   return out;
 }
 function ready() {
@@ -153,11 +155,40 @@ function report(result, dry) {
     : "";
   show(title, result, banner, dry, true);
   el("status").textContent = dry ? "Preview" : result.ok ? "In sync" : stoppedByLimit ? "Stopped by safety limit" : conflicts ? "Needs a choice" : "Sync failed";
+  if (!dry) {
+    if (result.ok) window.jtSound?.play("complete", "Jalantol sync completed.");
+    else if (conflicts) window.jtSound?.play("attention", `Jalantol sync found ${conflicts} conflicts to review.`);
+    else window.jtSound?.play("alert", "Jalantol sync did not finish.");
+  }
 }
 // While a sync runs, its latest output line, and Stop; after, its result.
-let watchBusy = false;
+let watchBusy = false, syncRateSamples = [];
+function parseRateMb(line) {
+  const m = (line || "").match(/\(([\d.]+)\s*(B|kB|KB|MB|GB)\/s/i);
+  if (!m) return null;
+  const v = Number(m[1]);
+  const u = m[2].toUpperCase();
+  return u === "GB" ? v * 1000 : u === "MB" ? v : u === "KB" ? v / 1000 : v / 1e6;
+}
+function updateSyncTelemetry(line) {
+  const bar = el("syncBar");
+  const filesMatch = (line || "").match(/(\d+)\s+of\s+(\d+)\s+files done/i);
+  if (bar && filesMatch) {
+    const done = Number(filesMatch[1]), tot = Number(filesMatch[2]);
+    if (tot > 0) { bar.value = Math.min(1, done / tot); bar.hidden = false; }
+  }
+  const mbps = parseRateMb(line);
+  if (mbps !== null) {
+    syncRateSamples.push(mbps);
+    if (syncRateSamples.length > 24) syncRateSamples.shift();
+    window.jtSparkline?.(el("syncSpark"), syncRateSamples);
+  }
+}
 function watch() {
   if (watching) return;
+  syncRateSamples = [];
+  if (el("syncBar")) { el("syncBar").value = 0; el("syncBar").hidden = true; }
+  if (el("syncSpark")) el("syncSpark").hidden = true;
   el("working").hidden = false;
   watching = setInterval(async () => {
     if (watchBusy) return;
@@ -171,6 +202,7 @@ function watch() {
         return;
       }
       el("progress").textContent = state.progress || "Syncing…";
+      updateSyncTelemetry(state.progress);
       if (!state.running) {
         unwatch();
         if (state.last && !busy) report(state.last, !!state.last.dry);
@@ -184,6 +216,8 @@ function unwatch() {
   clearInterval(watching);
   watching = null;
   el("working").hidden = true;
+  if (el("syncBar")) el("syncBar").hidden = true;
+  if (el("syncSpark")) el("syncSpark").hidden = true;
 }
 let keySeq = 0, scheduleSeq = 0;
 async function keyState() {
@@ -228,6 +262,7 @@ async function refresh() {
     if (el("maxChange") && s.max_change !== undefined) el("maxChange").value = s.max_change ? String(s.max_change) : "0";
     if (el("interval") && s.interval) el("interval").value = s.interval;
     if (el("excludeJunk")) el("excludeJunk").checked = !!s.exclude_junk;
+    if (el("syncLimit")) el("syncLimit").value = s.limit_mb_s ? String(s.limit_mb_s) : "0";
     await scheduleState();
     await keyState();
   }
@@ -479,6 +514,7 @@ async function loadSyncPresets() {
       if (el("maxChange")) el("maxChange").value = p.max_change ? String(p.max_change) : "0";
       if (el("interval") && p.interval) el("interval").value = p.interval;
       if (el("excludeJunk")) el("excludeJunk").checked = !!p.exclude_junk;
+      if (el("syncLimit")) el("syncLimit").value = p.limit_mb_s ? String(p.limit_mb_s) : "0";
       clearStaleResult();
       ready();
       await keyState().catch(() => {});
@@ -552,7 +588,7 @@ let committed = null;
 function snapshot() {
   return { mode: mode(), delete: el("delete").checked, replace: el("replace").checked,
     maxChange: el("maxChange")?.value || "30", interval: el("interval")?.value || "1h",
-    excludeJunk: !!el("excludeJunk")?.checked };
+    excludeJunk: !!el("excludeJunk")?.checked, limitMb: el("syncLimit")?.value || "0" };
 }
 function restoreSnapshot(snap) {
   if (!snap) return;
@@ -563,6 +599,7 @@ function restoreSnapshot(snap) {
   if (el("maxChange")) el("maxChange").value = snap.maxChange;
   if (el("interval")) el("interval").value = snap.interval;
   if (el("excludeJunk")) el("excludeJunk").checked = !!snap.excludeJunk;
+  if (el("syncLimit")) el("syncLimit").value = snap.limitMb || "0";
   ready();
 }
 function updateScheduleIfOn() {
@@ -583,6 +620,7 @@ function updateScheduleIfOn() {
 if (el("interval")) el("interval").onchange = updateScheduleIfOn;
 if (el("maxChange")) el("maxChange").onchange = updateScheduleIfOn;
 if (el("excludeJunk")) el("excludeJunk").onchange = updateScheduleIfOn;
+if (el("syncLimit")) el("syncLimit").onchange = updateScheduleIfOn;
 el("delete").onchange = updateScheduleIfOn;
 el("replace").onchange = updateScheduleIfOn;
 if (el("viewLog")) {

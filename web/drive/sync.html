@@ -32,8 +32,12 @@
 <label for="maxChange">Safety limit: stop if more than</label>
 <select id="maxChange"><option value="10">10%</option><option value="30" selected>30% (default)</option><option value="50">50%</option><option value="80">80%</option><option value="0">Off</option></select>
 <span>of files would change</span></div>
+<div class="inline-field">
+<label for="syncLimit">Speed limit</label>
+<select id="syncLimit"><option value="0" selected>Unlimited</option><option value="5">5 MB/s (friendly)</option><option value="15">15 MB/s</option><option value="50">50 MB/s</option></select>
+</div>
 <div class="actions"><button id="preview">Preview</button><button class="primary" id="run">Sync now</button></div>
-<div id="working" hidden><p id="progress" aria-live="polite"></p><button class="primary danger" id="stop">Stop the sync</button>
+<div id="working" hidden><p id="progress" aria-live="polite"></p><progress id="syncBar" max="1" value="0" hidden></progress><svg id="syncSpark" class="sparkline" viewBox="0 0 220 28" hidden aria-hidden="true"></svg><button class="primary danger" id="stop">Stop the sync</button>
 <small>Stopping keeps every file that is done; the next sync goes on from there.</small></div>
 <small id="missing" aria-live="polite"></small>
 <div class="schedule-row"><label class="check"><input type="checkbox" id="hourly">Sync in the background</label>
@@ -77,4 +81,4 @@
     <button type="button" id="compareKeepRemote">Keep theirs</button>
   </div>
 </dialog>
-<script src="sync.js"></script></body></html>
+<script src="sound.js"></script><script src="sync.js"></script></body></html>

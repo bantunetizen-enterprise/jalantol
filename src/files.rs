@@ -227,12 +227,10 @@ pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn hash_reader(reader: &mut impl Read, hint: u64) -> io::Result<String> {
+fn hash_reader_buf(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    // One large buffer avoids thousands of small syscalls on big files.
-    let mut buf = vec![0; (hint as usize).saturating_add(1).clamp(8 * 1024, 1 << 20)];
     loop {
-        match reader.read(&mut buf) {
+        match reader.read(buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -240,6 +238,12 @@ fn hash_reader(reader: &mut impl Read, hint: u64) -> io::Result<String> {
         }
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+fn hash_reader(reader: &mut impl Read, hint: u64) -> io::Result<String> {
+    // One large buffer avoids thousands of small syscalls on big files.
+    let mut buf = vec![0; (hint as usize).saturating_add(1).clamp(8 * 1024, 1 << 20)];
+    hash_reader_buf(reader, &mut buf)
 }
 
 /// Lowercase hex SHA-256 of an open file from its current position.
@@ -560,6 +564,40 @@ impl Source<'_> {
         })
     }
 
+    /// Hash `rel` reusing `buf` and make sure it did not change while read.
+    fn hash_stable_with_buf(
+        &self,
+        root: &Path,
+        rel: &str,
+        buf: &mut [u8],
+    ) -> Result<(String, Stamp)> {
+        match self {
+            Self::Ambient => {
+                let path = root.join(rel);
+                for _ in 0..2 {
+                    let before = Stamp::of_path(&path)?;
+                    let mut file = File::open(&path)?;
+                    let hash = hash_reader_buf(&mut file, buf)?;
+                    if Stamp::of_path(&path)? == before {
+                        return Ok((hash, before));
+                    }
+                }
+                bail!("file kept changing while it was read")
+            }
+            Self::Confined(dir) => {
+                for _ in 0..2 {
+                    let before = Stamp::of(&dir.symlink_metadata(rel)?);
+                    let mut file = dir.open(rel)?.into_std();
+                    let hash = hash_reader_buf(&mut file, buf)?;
+                    if Stamp::of(&dir.symlink_metadata(rel)?) == before {
+                        return Ok((hash, before));
+                    }
+                }
+                bail!("file kept changing while it was read")
+            }
+        }
+    }
+
     /// Hash `rel` and make sure it did not change while it was being read.
     pub fn hash_stable(&self, root: &Path, rel: &str) -> Result<(String, Stamp)> {
         let Self::Confined(dir) = self else {
@@ -582,8 +620,8 @@ fn hash_jobs(
     jobs: &[String],
     cache: Option<&HashCache>,
 ) -> Vec<Result<(String, Stamp)>> {
-    let work = |rel: &String| {
-        let (hash, stamp) = source.hash_stable(root, rel)?;
+    let work = |rel: &String, buf: &mut [u8]| {
+        let (hash, stamp) = source.hash_stable_with_buf(root, rel, buf)?;
         if let Some(cache) = cache {
             cache.put(rel, stamp, hash.clone());
         }
@@ -594,7 +632,8 @@ fn hash_jobs(
         .clamp(1, 8)
         .min(jobs.len());
     if workers <= 1 {
-        return jobs.iter().map(work).collect();
+        let mut buf = vec![0u8; 256 * 1024];
+        return jobs.iter().map(|rel| work(rel, &mut buf)).collect();
     }
     let next = AtomicUsize::new(0);
     let mut results: Vec<Option<Result<(String, Stamp)>>> = (0..jobs.len()).map(|_| None).collect();
@@ -602,11 +641,14 @@ fn hash_jobs(
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
+                    // One reusable 256 KiB buffer per worker avoids thousands
+                    // of per-file heap allocations on large sync scans.
+                    let mut buf = vec![0u8; 256 * 1024];
                     let mut done = vec![];
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(job) = jobs.get(i) else { break };
-                        done.push((i, work(job)));
+                        done.push((i, work(job, &mut buf)));
                     }
                     done
                 })

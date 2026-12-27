@@ -7,8 +7,136 @@ const perPage = 100;
 const picked = new Map();
 let statusTimer = null, countdownTimer = null, catFilter = 'all';
 let shareView = localStorage.jtShareView === 'grid' ? 'grid' : 'list';
+let lastPickIdx = -1, kbIdx = -1;
+const listEtags = new Map();
+let sseAbort = null;
 const canRecordVoice = () => !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
+const WAVE_MAX_BYTES = 15 * 1024 * 1024;
+const SMALL_UPLOAD_BYTES = 256 * 1024;
+const SMALL_UPLOAD_CONC = 4;
+const POS_KEY = 'jtAudioPos';
+function applyShareAppearance() {
+  const theme = localStorage.jtShareTheme || 'system';
+  document.documentElement.dataset.theme = theme === 'system' ? '' : theme;
+  if (el('themeBtn')) {
+    el('themeBtn').textContent = theme === 'dark' ? 'Dark' : theme === 'light' ? 'Light' : 'Auto';
+  }
+  const compact = localStorage.jtShareCompact === '1';
+  document.body.classList.toggle('compact', compact);
+  if (el('compactBtn')) el('compactBtn').setAttribute('aria-pressed', String(compact));
+}
+applyShareAppearance();
+if (el('themeBtn')) {
+  el('themeBtn').onclick = () => {
+    const order = ['system', 'dark', 'light'];
+    const cur = localStorage.jtShareTheme || 'system';
+    try { localStorage.jtShareTheme = order[(order.indexOf(cur) + 1) % order.length]; } catch {}
+    applyShareAppearance();
+  };
+}
+if (el('compactBtn')) {
+  el('compactBtn').onclick = () => {
+    try { localStorage.jtShareCompact = localStorage.jtShareCompact === '1' ? '0' : '1'; } catch {}
+    applyShareAppearance();
+  };
+}
+function fmtClock(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+}
+function loadAudioPositions() {
+  try { return JSON.parse(localStorage.getItem(POS_KEY) || '{}'); } catch { return {}; }
+}
+function saveAudioPosition(path, time, dur) {
+  if (!path || !Number.isFinite(dur) || dur < 120) return;
+  try {
+    const map = loadAudioPositions();
+    if (time < 5 || time > dur - 8) delete map[path];
+    else map[path] = { t: Math.floor(time), at: Date.now() };
+    const keys = Object.keys(map);
+    if (keys.length > 50) {
+      keys.sort((a, b) => (map[a].at || 0) - (map[b].at || 0));
+      for (const k of keys.slice(0, keys.length - 50)) delete map[k];
+    }
+    localStorage.setItem(POS_KEY, JSON.stringify(map));
+  } catch {}
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  }
+}
+function stopShareEvents() {
+  sseAbort?.abort();
+  sseAbort = null;
+}
+function startShareEvents() {
+  if (!key || sseAbort) return;
+  const ctrl = sseAbort = new AbortController();
+  (async () => {
+    let backoff = 1500;
+    while (!ctrl.signal.aborted && key) {
+      if (document.hidden) {
+        await new Promise(done => {
+          const onVis = () => { if (!document.hidden) { document.removeEventListener('visibilitychange', onVis); done(); } };
+          document.addEventListener('visibilitychange', onVis);
+          ctrl.signal.addEventListener('abort', () => { document.removeEventListener('visibilitychange', onVis); done(); }, { once: true });
+        });
+        if (ctrl.signal.aborted || !key) break;
+      }
+      try {
+        const res = await fetch('/events', {
+          headers: { Authorization: 'Bearer ' + key },
+          redirect: 'error',
+          signal: ctrl.signal,
+        });
+        if (res.status === 401) { forget(); return; }
+        if (!res.ok || !res.body) throw new Error('events unavailable');
+        backoff = 1500;
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const parts = buf.split('\n\n');
+          buf = parts.pop() || '';
+          for (const frame of parts) {
+            const line = frame.split('\n').find(l => l.startsWith('data:'));
+            if (!line) continue;
+            let ev;
+            try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
+            if (ev.kind === 'upload' || ev.kind === 'trash' || ev.kind === 'refresh') {
+              listEtags.clear();
+              if (ev.kind === 'upload' && ev.path) {
+                flashStatus('New file arrived: ' + ev.path.split('/').pop(), 4500);
+              }
+              if (!el('upload')?.disabled && !listing?.drop_only && !el('previewModal')?.open) {
+                load(current, true);
+              }
+            }
+          }
+        }
+      } catch {
+        if (ctrl.signal.aborted || !key) break;
+        await pause(backoff);
+        backoff = Math.min(backoff * 2, 30000);
+      }
+    }
+  })();
+}
+addEventListener('pagehide', stopShareEvents);
 const isTouchDevice = () =>
   !!(window.matchMedia?.('(pointer: coarse)')?.matches || navigator.maxTouchPoints > 0);
 function fmtCountdown(expiresAt) {
@@ -95,6 +223,11 @@ function forget() {
   cancelled = true;
   stopHashing?.();
   if (hashWorker) { hashWorker.terminate(); hashWorker = null; }
+  stopShareEvents();
+  listEtags.clear();
+  try { localStorage.removeItem(POS_KEY); } catch {}
+  for (const x of activeXhrs) { try { x.abort(); } catch {} }
+  activeXhrs.clear();
   active?.abort();
   closePreview();
   closeMiniPlayer();
@@ -171,7 +304,9 @@ function render(data) {
   ['Home', ...parts].forEach((part, index) => {
     const button = document.createElement('button');
     button.textContent = part;
-    button.onclick = () => browse(parts.slice(0,index).join('/'));
+    const targetPath = parts.slice(0, index).join('/');
+    button.onclick = () => browse(targetPath);
+    if (data.write) bindDropTarget(button, targetPath);
     if (index) nav.append(' / ');
     nav.append(button);
   });
@@ -356,7 +491,7 @@ function attachMediaSession(title, mediaEl, stepper = stepPreview) {
     navigator.mediaSession.setActionHandler('nexttrack', () => stepper(1));
   } catch {}
 }
-function buildMediaControls(mediaEl, fileName, streamUrl, allowMini, filePath = '') {
+function buildMediaControls(mediaEl, fileName, streamUrl, allowMini, filePath = '', onBoost = null) {
   const bar = document.createElement('div');
   bar.className = 'audio-toolbar';
   const mk = (text, fn) => {
@@ -374,6 +509,36 @@ function buildMediaControls(mediaEl, fileName, streamUrl, allowMini, filePath = 
     spd.textContent = next + '×';
   });
   bar.append(back, fwd, spd);
+  if (onBoost) {
+    let boosted = false;
+    const boostBtn = mk('Voice boost', () => {
+      boosted = !boosted;
+      boostBtn.classList.toggle('active', boosted);
+      boostBtn.setAttribute('aria-pressed', String(boosted));
+      onBoost(boosted);
+    });
+    boostBtn.title = 'Speech clarity EQ (100 Hz cut + 2.8 kHz presence)';
+    boostBtn.setAttribute('aria-pressed', 'false');
+    bar.append(boostBtn);
+  }
+  const tsBtn = mk('@ 00:00', async () => {
+    const stamp = `[${fmtClock(mediaEl.currentTime)}]`;
+    await copyText(`${fileName} ${stamp}`);
+    flashStatus(`Copied timestamp ${stamp}`);
+  });
+  tsBtn.title = 'Copy current timestamp';
+  mediaEl.addEventListener('timeupdate', () => { tsBtn.textContent = '@ ' + fmtClock(mediaEl.currentTime); });
+  bar.append(tsBtn);
+  if (listing?.write && el('noteModal')) {
+    bar.append(mk('Note @ time', () => {
+      const stamp = `[${fmtClock(mediaEl.currentTime)}] `;
+      closePreview();
+      el('noteName').value = stampName('note', 'txt');
+      el('noteText').value = `${fileName} ${stamp}\n`;
+      el('noteModal').showModal();
+      el('noteText').focus();
+    }));
+  }
   if (allowMini && streamUrl && el('miniPlayer') && el('miniAudio')) {
     bar.append(mk('Play in bar', () => {
       const pos = mediaEl.currentTime || 0;
@@ -386,8 +551,93 @@ function buildMediaControls(mediaEl, fileName, streamUrl, allowMini, filePath = 
   }
   return bar;
 }
+function wirePlaybackResume(audioEl, filePath) {
+  if (!filePath) return;
+  const saved = loadAudioPositions()[filePath];
+  if (saved?.t > 5) {
+    audioEl.addEventListener('loadedmetadata', () => {
+      if (audioEl.duration >= 120 && saved.t < audioEl.duration - 8) {
+        try { audioEl.currentTime = saved.t; } catch {}
+        flashStatus(`Resumed at ${fmtClock(saved.t)}`, 3000);
+      }
+    }, { once: true });
+  }
+  let lastSaved = 0;
+  audioEl.addEventListener('timeupdate', () => {
+    const now = Date.now();
+    if (now - lastSaved < 3000) return;
+    lastSaved = now;
+    saveAudioPosition(filePath, audioEl.currentTime, audioEl.duration);
+  });
+  audioEl.addEventListener('pause', () => saveAudioPosition(filePath, audioEl.currentTime, audioEl.duration));
+  audioEl.addEventListener('ended', () => saveAudioPosition(filePath, 0, audioEl.duration));
+}
+function attachAudioWaveform(audioEl, container, streamUrl, fileSize, signal) {
+  if (!window.AudioContext || !streamUrl || !fileSize || fileSize > WAVE_MAX_BYTES) return null;
+  const canvas = document.createElement('canvas');
+  canvas.className = 'audio-wave';
+  canvas.width = 540;
+  canvas.height = 58;
+  canvas.title = 'Click anywhere on the waveform to seek';
+  container.append(canvas);
+  const g = canvas.getContext('2d');
+  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
+  const track = getComputedStyle(document.documentElement).getPropertyValue('--line').trim() || '#cdd7d2';
+  let peaks = null;
+  const renderWave = () => {
+    if (!peaks || !canvas.isConnected) return;
+    g.clearRect(0, 0, canvas.width, canvas.height);
+    const pct = audioEl.duration ? Math.min(1, Math.max(0, audioEl.currentTime / audioEl.duration)) : 0;
+    const w = canvas.width / peaks.length;
+    for (let i = 0; i < peaks.length; i++) {
+      const h = Math.max(4, peaks[i] * (canvas.height - 8));
+      g.fillStyle = (i / peaks.length) <= pct ? accent : track;
+      g.fillRect(i * w + 1, (canvas.height - h) / 2, Math.max(2, w - 2), h);
+    }
+  };
+  canvas.addEventListener('pointerdown', e => {
+    if (!audioEl.duration) return;
+    const rect = canvas.getBoundingClientRect();
+    const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    audioEl.currentTime = frac * audioEl.duration;
+    renderWave();
+  });
+  audioEl.addEventListener('timeupdate', renderWave);
+  audioEl.addEventListener('loadedmetadata', renderWave);
+  (async () => {
+    try {
+      const res = await fetch(streamUrl, { signal });
+      if (!res.ok) return;
+      const arr = await res.arrayBuffer();
+      const tmpCtx = new AudioContext();
+      try {
+        const decoded = await tmpCtx.decodeAudioData(arr);
+        const ch = decoded.getChannelData(0);
+        const bars = 120, step = Math.max(1, Math.floor(ch.length / bars));
+        const raw = new Float32Array(bars);
+        let peakMax = 0.01;
+        for (let i = 0; i < bars; i++) {
+          let sum = 0;
+          const base = i * step;
+          const end = Math.min(ch.length, base + step);
+          for (let j = base; j < end; j += Math.max(1, Math.floor((end - base) / 128))) {
+            sum += ch[j] * ch[j];
+          }
+          const rms = Math.sqrt(sum / Math.max(1, Math.min(128, end - base)));
+          raw[i] = rms;
+          if (rms > peakMax) peakMax = rms;
+        }
+        peaks = Array.from(raw, v => Math.min(1, v / peakMax));
+        renderWave();
+      } finally {
+        tmpCtx.close().catch(() => {});
+      }
+    } catch {}
+  })();
+  return canvas;
+}
 function attachAudioVisualizer(audioEl, container) {
-  if (!window.AudioContext) return;
+  if (!window.AudioContext) return null;
   const canvas = document.createElement('canvas');
   canvas.className = 'audio-viz';
   canvas.width = 480;
@@ -395,7 +645,38 @@ function attachAudioVisualizer(audioEl, container) {
   container.append(canvas);
   const g = canvas.getContext('2d');
   const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
-  let ctx = null, analyser = null, data = null, raf = 0, alive = true;
+  let ctx = null, analyser = null, data = null, hp = null, presence = null, comp = null, raf = 0, alive = true, boostWanted = false;
+  const applyBoost = () => {
+    if (!ctx || !hp || !presence || !comp) return;
+    const t = ctx.currentTime;
+    hp.frequency.setTargetAtTime(boostWanted ? 110 : 20, t, 0.02);
+    presence.gain.setTargetAtTime(boostWanted ? 4.5 : 0, t, 0.02);
+    comp.threshold.setTargetAtTime(boostWanted ? -20 : 0, t, 0.02);
+    comp.ratio.setTargetAtTime(boostWanted ? 4 : 1, t, 0.02);
+  };
+  const ensureChain = () => {
+    if (ctx || !alive) return;
+    try {
+      ctx = new AudioContext();
+      const src = ctx.createMediaElementSource(audioEl);
+      hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 20;
+      presence = ctx.createBiquadFilter();
+      presence.type = 'peaking';
+      presence.frequency.value = 2800;
+      presence.Q.value = 1.1;
+      presence.gain.value = 0;
+      comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = 0;
+      comp.ratio.value = 1;
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      data = new Uint8Array(analyser.frequencyBinCount);
+      src.connect(hp).connect(presence).connect(comp).connect(analyser).connect(ctx.destination);
+      applyBoost();
+    } catch { ctx = null; }
+  };
   const drawFrame = () => {
     if (!alive || !analyser || !data || audioEl.paused || document.hidden) { raf = 0; return; }
     analyser.getByteFrequencyData(data);
@@ -412,17 +693,8 @@ function attachAudioVisualizer(audioEl, container) {
   };
   audioEl.addEventListener('play', () => {
     if (!alive) return;
-    if (!ctx) {
-      try {
-        ctx = new AudioContext();
-        const src = ctx.createMediaElementSource(audioEl);
-        analyser = ctx.createAnalyser();
-        analyser.fftSize = 128;
-        data = new Uint8Array(analyser.frequencyBinCount);
-        src.connect(analyser);
-        analyser.connect(ctx.destination);
-      } catch { return; }
-    }
+    ensureChain();
+    if (!ctx) return;
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     if (!raf) raf = requestAnimationFrame(drawFrame);
   });
@@ -437,6 +709,11 @@ function attachAudioVisualizer(audioEl, container) {
     document.removeEventListener('visibilitychange', onVis);
     if (raf) cancelAnimationFrame(raf);
     if (ctx) { ctx.close().catch(() => {}); ctx = null; }
+  };
+  return (on) => {
+    boostWanted = !!on;
+    ensureChain();
+    applyBoost();
   };
 }
 if (el('previewClose')) el('previewClose').onclick = closePreview;
@@ -480,6 +757,27 @@ async function openPreview(file, kind) {
   const fileName = file.path.split('/').pop();
   el('previewTitle').textContent = multi && pos >= 0 ? `${fileName} · ${pos + 1} of ${list.length}` : fileName;
   el('previewDownload').onclick = () => download(file.path);
+  if (el('previewGuest')) {
+    el('previewGuest').hidden = !!listing?.drop_only;
+    el('previewGuest').onclick = async () => {
+      try {
+        const res = await fetch('/guest-link', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+          redirect: 'error',
+          body: JSON.stringify({ path: file.path, ttl_secs: 3600 }),
+        });
+        if (res.status === 401) { forget(); return; }
+        if (!res.ok) throw new Error(await res.text() || 'Could not create link');
+        const info = await res.json();
+        const link = location.origin + info.url;
+        await copyText(link);
+        flashStatus(`Copied 1-hour single-file link for ${fileName} (folder key stays private).`, 4500);
+      } catch (err) {
+        flashStatus(err?.message || 'Could not create share link', 4000);
+      }
+    };
+  }
   el('previewBody').textContent = 'Loading preview…';
   if (!dlg.open) dlg.showModal();
   const controller = previewAbort = new AbortController();
@@ -502,8 +800,14 @@ async function openPreview(file, kind) {
           audio.controls = true;
           audio.preload = 'metadata';
           audio.addEventListener('play', () => { try { el('miniAudio')?.pause(); } catch {} });
-          el('previewBody').replaceChildren(audio, buildMediaControls(audio, fileName, streamUrl, true, file.path));
-          attachAudioVisualizer(audio, el('previewBody'));
+          wirePlaybackResume(audio, file.path);
+          el('previewBody').replaceChildren(audio);
+          const setBoost = attachAudioVisualizer(audio, el('previewBody'));
+          el('previewBody').insertBefore(
+            buildMediaControls(audio, fileName, streamUrl, true, file.path, setBoost),
+            audio.nextSibling,
+          );
+          attachAudioWaveform(audio, el('previewBody'), streamUrl, file.size, controller.signal);
           attachMediaSession(fileName, audio);
         } else if (kind === 'video') {
           const video = document.createElement('video');
@@ -703,9 +1007,64 @@ function observeThumb(img, path) {
   if (thumbObserver) thumbObserver.observe(img);
   else { thumbQueue.push({ img, path }); pumpThumbs(); }
 }
+function renderCompBar() {
+  const bar = el('compBar');
+  if (!bar) return;
+  if (!listing || listing.drop_only) { bar.hidden = true; return; }
+  const totals = { images: 0, media: 0, docs: 0, other: 0 };
+  let sum = 0;
+  for (const f of listing.entries) {
+    if (f.dir || !f.size) continue;
+    totals[fileCategory(f)] += f.size;
+    sum += f.size;
+  }
+  if (sum <= 0) { bar.hidden = true; return; }
+  const defs = [
+    ['images', 'seg-img', 'Images'],
+    ['media', 'seg-media', 'Media'],
+    ['docs', 'seg-doc', 'Docs'],
+    ['other', 'seg-other', 'Other'],
+  ];
+  bar.replaceChildren(...defs.filter(([k]) => totals[k] > 0).map(([k, cls, label]) => {
+    const seg = document.createElement('span');
+    seg.className = cls;
+    const pct = (totals[k] / sum) * 100;
+    seg.style.flex = `${Math.max(1.5, pct)} 0 0`;
+    seg.title = `${label}: ${size(totals[k])} (${Math.round(pct)}%)`;
+    return seg;
+  }));
+  bar.hidden = false;
+}
+function bindDropTarget(node, targetDir) {
+  node.addEventListener('dragover', e => {
+    if (!listing?.write || el('upload')?.disabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    node.classList.add('drop-hover');
+    if (el('dropOverlay')) el('dropOverlay').hidden = true;
+  });
+  node.addEventListener('dragleave', () => node.classList.remove('drop-hover'));
+  node.addEventListener('drop', async e => {
+    if (!listing?.write || el('upload')?.disabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    node.classList.remove('drop-hover');
+    if (el('dropOverlay')) el('dropOverlay').hidden = true;
+    try {
+      const items = e.dataTransfer.items ? Array.from(e.dataTransfer.items) : [];
+      const files = items.length ? await collectDropped(items) : Array.from(e.dataTransfer.files);
+      upload(files, targetDir);
+    } catch (err) {
+      flashStatus('Could not read dropped files: ' + (err?.message || err), 5000);
+    }
+  });
+}
 function draw() {
   resetThumbQueue();
   renderCategories();
+  renderCompBar();
+  lastPickIdx = -1;
+  kbIdx = -1;
   const term = el('filter').value.trim();
   const n = listing.total;
   const start = page * perPage;
@@ -713,15 +1072,31 @@ function draw() {
   const grid = shareView === 'grid' && !listing.drop_only;
   el('rows').classList.toggle('grid-view', grid);
   const rows = document.createDocumentFragment();
-  for (const file of visible) {
+  visible.forEach((file, idx) => {
     // Search results from subfolders show where they are.
     const name = current ? file.path.slice(current.length + 1) : file.path;
     const item = document.createElement('div');
     item.className = 'item';
+    if (file.dir && listing.write) bindDropTarget(item, file.path);
     const pick = document.createElement('input');
     pick.type = 'checkbox';
     pick.checked = picked.has(file.path);
     pick.setAttribute('aria-label', 'Select ' + name);
+    pick.addEventListener('click', ev => {
+      if (ev.shiftKey && lastPickIdx >= 0 && lastPickIdx !== idx) {
+        const lo = Math.min(lastPickIdx, idx), hi = Math.max(lastPickIdx, idx);
+        const on = pick.checked;
+        for (let k = lo; k <= hi; k++) {
+          const f = visible[k];
+          if (on) picked.set(f.path, { dir: !!f.dir, size: f.size || 0 });
+          else picked.delete(f.path);
+        }
+        lastPickIdx = idx;
+        draw();
+        return;
+      }
+      lastPickIdx = idx;
+    });
     pick.onchange = () => {
       pick.checked ? picked.set(file.path, {dir: !!file.dir, size: file.size || 0}) : picked.delete(file.path);
       selection();
@@ -792,7 +1167,7 @@ function draw() {
       }
     }
     rows.append(item);
-  }
+  });
   if (!n) {
     if (listing.drop_only && sentThisSession.length) {
       const hdr = document.createElement('div');
@@ -887,26 +1262,45 @@ function browse(path) {
 }
 addEventListener('hashchange', () => { if (key) load(folderFromAddress()); });
 
-async function load(path) {
+async function load(path, silent = false) {
   const seq = ++request;
   if (current !== path) { page = 0; el('filter').value = ''; picked.clear(); }
   current = path;
-  el('status').textContent = 'Loading folder…';
+  if (!silent) el('status').textContent = 'Loading folder…';
   try {
     const query = new URLSearchParams({
       path, limit: perPage, offset: page * perPage, sort: el('sort').value,
       q: el('filter').value.trim(), deep: el('deep').checked
     });
-    const data = await (await api('/list?' + query)).json();
+    const qKey = query.toString();
+    const hdrs = { Authorization: 'Bearer ' + key };
+    const cachedTag = listEtags.get(qKey);
+    if (cachedTag && listing && !el('browser').hidden) hdrs['If-None-Match'] = cachedTag;
+    let res;
+    try {
+      res = await fetch('/list?' + qKey, { headers: hdrs, redirect: 'error' });
+    } catch {
+      throw new Error('Cannot reach ' + location.host + ' — check that Tailscale is connected and jalantol serve is still running.');
+    }
+    if (res.status === 401) { forget(); return; }
+    if (res.status === 304) {
+      if (seq === request && !silent) el('status').textContent = '';
+      return;
+    }
+    if (!res.ok) throw new Error(await res.text() || 'Connection failed');
+    const etag = res.headers.get('etag');
+    if (etag) listEtags.set(qKey, etag);
+    const data = await res.json();
     if (seq !== request) return;
     // The folder shrank under us: show its last page instead of an empty one.
     if (page && !data.entries.length) {
       page = Math.max(0, Math.ceil(data.total / perPage) - 1);
-      return load(path);
+      return load(path, silent);
     }
     sessionStorage.setItem('jtKey', key);
     bumpIdle();
     render(data);
+    startShareEvents();
     el('gate').hidden = true;
     el('key').value = '';
     if (el('upload')) el('upload').disabled = false;
@@ -916,9 +1310,9 @@ async function load(path) {
   if (el('recordVoice')) el('recordVoice').disabled = false;
   hideKey();
     el('browser').hidden = el('leave').hidden = false;
-    el('status').textContent = '';
+    if (!silent) el('status').textContent = '';
   } catch (error) {
-    if (seq === request) el(el('gate').hidden ? 'status' : 'error').textContent = error.message;
+    if (seq === request && !silent) el(el('gate').hidden ? 'status' : 'error').textContent = error.message;
   }
 }
 
@@ -993,65 +1387,74 @@ if (el('sendNote') && el('noteModal')) {
     await upload([f], current);
   };
 }
-// One-tap private Voice Note recorder (Opus/WebM or MP4 via MediaRecorder).
-let voiceRec = null, voiceStream = null, voiceCtx = null, voiceRaf = 0, voiceClock = null, voiceCancelled = false;
-function stopVoiceRecording(discard = false) {
-  voiceCancelled = discard;
+// Studio-clean private Voice Note recorder (80 Hz rumble cut + compressor, Pause/Resume & Review).
+let voiceRec = null, voiceStream = null, voiceCtx = null, voiceRaf = 0, voiceClock = null;
+let voiceCancelled = false, voiceElapsedMs = 0, voiceSegStart = 0, voiceBlob = null, voiceBlobUrl = null, voiceMime = 'audio/webm';
+function clearVoiceReview() {
+  if (voiceBlobUrl) { URL.revokeObjectURL(voiceBlobUrl); voiceBlobUrl = null; }
+  voiceBlob = null;
+  if (el('voicePlayback')) {
+    try { el('voicePlayback').pause(); el('voicePlayback').removeAttribute('src'); el('voicePlayback').load(); } catch {}
+  }
+  if (el('voiceReview')) el('voiceReview').hidden = true;
+  if (el('voiceRecActions')) el('voiceRecActions').hidden = false;
+}
+function stopVoiceHardware() {
   clearInterval(voiceClock);
   voiceClock = null;
   if (voiceRaf) { cancelAnimationFrame(voiceRaf); voiceRaf = 0; }
   if (voiceCtx) { voiceCtx.close().catch(() => {}); voiceCtx = null; }
-  if (voiceRec && voiceRec.state !== 'inactive') {
-    try { voiceRec.stop(); } catch {}
-  }
   if (voiceStream) {
     voiceStream.getTracks().forEach(t => t.stop());
     voiceStream = null;
   }
-  if (el('voiceModal')?.open) el('voiceModal').close();
 }
-if (el('recordVoice') && el('voiceModal')) {
-  el('recordVoice').onclick = async () => {
-    if (el('upload').disabled || !canRecordVoice()) return;
+function stopVoiceRecording(discard = false) {
+  voiceCancelled = discard;
+  if (voiceRec && voiceRec.state !== 'inactive') {
+    try { voiceRec.stop(); } catch {}
+  }
+  stopVoiceHardware();
+  if (discard) {
+    clearVoiceReview();
+    if (el('voiceModal')?.open) el('voiceModal').close();
+  }
+}
+async function beginVoiceCapture() {
+  if (el('upload').disabled || !canRecordVoice()) return;
+  clearVoiceReview();
+  stopVoiceHardware();
+  try {
+    voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    flashStatus('Microphone permission denied or unavailable.', 4000);
+    return;
+  }
+  const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
+    .find(t => MediaRecorder.isTypeSupported?.(t)) || '';
+  const chunks = [];
+  voiceCancelled = false;
+  voiceElapsedMs = 0;
+  voiceSegStart = Date.now();
+  let recordStream = voiceStream;
+  if (window.AudioContext) {
     try {
-      voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      flashStatus('Microphone permission denied or unavailable.', 4000);
-      return;
-    }
-    const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
-      .find(t => MediaRecorder.isTypeSupported?.(t)) || '';
-    const chunks = [];
-    voiceCancelled = false;
-    try {
-      voiceRec = new MediaRecorder(voiceStream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined);
-    } catch {
-      stopVoiceRecording(true);
-      flashStatus('Voice recording is not supported in this browser.', 4000);
-      return;
-    }
-    voiceRec.ondataavailable = e => { if (e.data?.size) chunks.push(e.data); };
-    voiceRec.onstop = () => {
-      const recMime = voiceRec?.mimeType || mime || 'audio/webm';
-      voiceRec = null;
-      if (voiceCancelled || !chunks.length || !key) return;
-      const ext = recMime.includes('mp4') ? 'm4a' : 'webm';
-      const f = new File(chunks, stampName('voice', ext), { type: recMime });
-      upload([f], current);
-    };
-    const startedAt = Date.now();
-    el('voiceTimer').textContent = '00:00';
-    voiceClock = setInterval(() => {
-      const secs = Math.floor((Date.now() - startedAt) / 1000);
-      el('voiceTimer').textContent = String(Math.floor(secs / 60)).padStart(2, '0') + ':' + String(secs % 60).padStart(2, '0');
-    }, 500);
-    if (window.AudioContext && el('voiceMeter')) {
-      try {
-        voiceCtx = new AudioContext();
-        const src = voiceCtx.createMediaStreamSource(voiceStream);
-        const analyser = voiceCtx.createAnalyser();
-        analyser.fftSize = 64;
-        src.connect(analyser);
+      voiceCtx = new AudioContext();
+      const src = voiceCtx.createMediaStreamSource(voiceStream);
+      const hp = voiceCtx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 80;
+      const comp = voiceCtx.createDynamicsCompressor();
+      comp.threshold.value = -24;
+      comp.ratio.value = 4;
+      const analyser = voiceCtx.createAnalyser();
+      analyser.fftSize = 64;
+      const dest = voiceCtx.createMediaStreamDestination();
+      src.connect(hp).connect(comp);
+      comp.connect(analyser);
+      comp.connect(dest);
+      recordStream = dest.stream;
+      if (el('voiceMeter')) {
         const data = new Uint8Array(analyser.frequencyBinCount);
         const canvas = el('voiceMeter'), g = canvas.getContext('2d');
         const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
@@ -1068,13 +1471,76 @@ if (el('recordVoice') && el('voiceModal')) {
           voiceRaf = requestAnimationFrame(drawMeter);
         };
         voiceRaf = requestAnimationFrame(drawMeter);
-      } catch {}
-    }
-    voiceRec.start(250);
-    el('voiceModal').showModal();
+      }
+    } catch { voiceCtx = null; recordStream = voiceStream; }
+  }
+  try {
+    voiceRec = new MediaRecorder(recordStream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined);
+  } catch {
+    stopVoiceRecording(true);
+    flashStatus('Voice recording is not supported in this browser.', 4000);
+    return;
+  }
+  voiceRec.ondataavailable = e => { if (e.data?.size) chunks.push(e.data); };
+  voiceRec.onstop = () => {
+    voiceMime = voiceRec?.mimeType || mime || 'audio/webm';
+    voiceRec = null;
+    stopVoiceHardware();
+    if (voiceCancelled || !chunks.length || !key) return;
+    const ext = voiceMime.includes('mp4') ? 'm4a' : 'webm';
+    voiceBlob = new Blob(chunks, { type: voiceMime });
+    voiceBlobUrl = URL.createObjectURL(voiceBlob);
+    if (el('voicePlayback')) el('voicePlayback').src = voiceBlobUrl;
+    if (el('voiceName')) el('voiceName').value = stampName('voice', ext);
+    if (el('voiceRecActions')) el('voiceRecActions').hidden = true;
+    if (el('voiceReview')) el('voiceReview').hidden = false;
+    if (el('voiceHint')) el('voiceHint').textContent = 'Review your voice note, rename if desired, then send.';
+    if (el('voiceDot')) el('voiceDot').classList.add('paused');
   };
+  el('voiceTimer').textContent = '00:00';
+  if (el('voicePause')) el('voicePause').textContent = 'Pause';
+  if (el('voiceDot')) el('voiceDot').classList.remove('paused');
+  if (el('voiceHint')) el('voiceHint').textContent = 'Noise-filtered Opus audio (80 Hz cut + auto level)';
+  voiceClock = setInterval(() => {
+    const ms = voiceElapsedMs + (voiceRec?.state === 'recording' ? Date.now() - voiceSegStart : 0);
+    el('voiceTimer').textContent = fmtClock(ms / 1000);
+  }, 300);
+  voiceRec.start(250);
+  if (!el('voiceModal').open) el('voiceModal').showModal();
+}
+if (el('recordVoice') && el('voiceModal')) {
+  el('recordVoice').onclick = () => beginVoiceCapture();
+  if (el('voicePause')) {
+    el('voicePause').onclick = () => {
+      if (!voiceRec) return;
+      if (voiceRec.state === 'recording') {
+        voiceElapsedMs += Date.now() - voiceSegStart;
+        try { voiceRec.pause(); } catch {}
+        el('voicePause').textContent = 'Resume';
+        if (el('voiceDot')) el('voiceDot').classList.add('paused');
+      } else if (voiceRec.state === 'paused') {
+        voiceSegStart = Date.now();
+        try { voiceRec.resume(); } catch {}
+        el('voicePause').textContent = 'Pause';
+        if (el('voiceDot')) el('voiceDot').classList.remove('paused');
+      }
+    };
+  }
   el('voiceStop').onclick = () => stopVoiceRecording(false);
   el('voiceCancel').onclick = () => stopVoiceRecording(true);
+  if (el('voiceRedo')) el('voiceRedo').onclick = () => beginVoiceCapture();
+  if (el('voiceSend')) {
+    el('voiceSend').onclick = async () => {
+      if (!voiceBlob || !key) return;
+      const ext = voiceMime.includes('mp4') ? 'm4a' : 'webm';
+      let name = (el('voiceName')?.value || '').trim().replace(/[\\/]/g, '-') || stampName('voice', ext);
+      if (!/\.[a-z0-9]{1,8}$/i.test(name)) name += '.' + ext;
+      const f = new File([voiceBlob], name, { type: voiceMime });
+      clearVoiceReview();
+      if (el('voiceModal').open) el('voiceModal').close();
+      await upload([f], current);
+    };
+  }
   el('voiceModal').addEventListener('cancel', e => { e.preventDefault(); stopVoiceRecording(true); });
 }
 // Touch swipe left/right inside the preview lightbox to step gallery files.
@@ -1152,11 +1618,14 @@ function duration(s) {
 }
 
 let active = null, cancelled = false;
+const activeXhrs = new Set();
 const pause = ms => new Promise(done => setTimeout(done, ms));
 const RESUME_MIN = 4 * 1024 * 1024;
 function sendChunk(blob, query, offset, totalSize, sending) {
   return new Promise((resolve, reject) => {
     const xhr = active = new XMLHttpRequest();
+    activeXhrs.add(xhr);
+    const doneXhr = () => { activeXhrs.delete(xhr); if (active === xhr) active = null; };
     xhr.open('PUT', '/file?' + new URLSearchParams(query));
     xhr.setRequestHeader('Authorization', 'Bearer ' + key);
     xhr.upload.onprogress = e => {
@@ -1166,14 +1635,15 @@ function sendChunk(blob, query, offset, totalSize, sending) {
       sending(e.loaded, done);
     };
     xhr.onload = () => {
+      doneXhr();
       if (xhr.status === 201) return resolve();
       const error = new Error(xhr.responseText || 'Upload failed');
       error.status = xhr.status;
       error.retry = [423, 429, 503].includes(xhr.status);
       reject(error);
     };
-    xhr.onerror = () => { const err = new Error('Connection lost'); err.retry = true; reject(err); };
-    xhr.onabort = () => reject(new Error('Cancelled'));
+    xhr.onerror = () => { doneXhr(); const err = new Error('Connection lost'); err.retry = true; reject(err); };
+    xhr.onabort = () => { doneXhr(); reject(new Error('Cancelled')); };
     xhr.send(blob);
   });
 }
@@ -1296,7 +1766,55 @@ async function upload(files, dir) {
   el('failures').replaceChildren();
   el('retry').hidden = true;
   el('retry').onclick = null;
+  const smallQueue = [];
+  const largeQueue = [];
   for (const file of files) {
+    if (file.size < SMALL_UPLOAD_BYTES) smallQueue.push(file);
+    else largeQueue.push(file);
+  }
+  let authFailed = false;
+  // Parallel small-file uploads (up to 4 concurrent) match the server's 32 small-file slots.
+  if (smallQueue.length) {
+    let cursor = 0;
+    const workers = Math.min(SMALL_UPLOAD_CONC, smallQueue.length);
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (!cancelled && !authFailed) {
+        const idx = cursor++;
+        if (idx >= smallQueue.length) break;
+        const file = smallQueue[idx];
+        const relName = (file._rel || file.webkitRelativePath || file.name).replace(/\\/g, '/').replace(/^\/+/, '');
+        const path = targetDir ? targetDir + '/' + relName : relName;
+        waiting -= file.size;
+        const doneCount = sent + failed.length + conflicts.length + 1;
+        el('progressLabel').textContent = `${doneCount} of ${files.length} · ${path}`;
+        try {
+          let hash = null;
+          if (crypto?.subtle?.digest) {
+            const buf = await file.arrayBuffer();
+            const sum = await crypto.subtle.digest('SHA-256', buf);
+            hash = Array.from(new Uint8Array(sum), b => b.toString(16).padStart(2, '0')).join('');
+          }
+          if (cancelled) { failed.push(file); break; }
+          await sendFile(file, path, hash, () => {});
+          sent++;
+          recordSent(path, file.size);
+          el('progress').value = Math.min(1, (sent + failed.length + conflicts.length) / files.length);
+        } catch (error) {
+          if (error.status === 401) { authFailed = true; forget(); return; }
+          if (error.status === 409) conflicts.push({ file, relName, message: error.message });
+          else { failed.push(file); errors.push(relName + ' — ' + error.message); }
+        }
+      }
+    }));
+    if (authFailed) return;
+    if (cancelled) {
+      for (const f of smallQueue.slice(cursor)) failed.push(f);
+    }
+  }
+  // Pipeline hashing of file N+1 in the Web Worker while file N uploads.
+  let prefetched = null;
+  for (let i = 0; i < largeQueue.length; i++) {
+    const file = largeQueue[i];
     if (cancelled) { failed.push(file); continue; }
     const relName = (file._rel || file.webkitRelativePath || file.name).replace(/\\/g, '/').replace(/^\/+/, '');
     const path = targetDir ? targetDir + '/' + relName : relName;
@@ -1304,8 +1822,15 @@ async function upload(files, dir) {
     waiting -= file.size;
     el('progressLabel').textContent = label + ' · checking';
     el('progress').value = 0;
-    const hash = await digest(file, done => { el('progress').value = done; });
+    const hash = prefetched && prefetched.file === file
+      ? await prefetched.promise
+      : await digest(file, done => { el('progress').value = done; });
+    prefetched = null;
     if (cancelled) { failed.push(file); continue; }
+    if (i + 1 < largeQueue.length && !cancelled) {
+      const nextFile = largeQueue[i + 1];
+      prefetched = { file: nextFile, promise: digest(nextFile, () => {}) };
+    }
     el('progressLabel').textContent = label;
     el('progress').value = 0;
     let started = performance.now();
@@ -1360,7 +1885,13 @@ async function upload(files, dir) {
   if (el('recordVoice')) el('recordVoice').disabled = false;
   if (current === dir && key) await load(current);
 }
-el('cancel').onclick = () => { cancelled = true; stopHashing?.(); active?.abort(); };
+el('cancel').onclick = () => {
+  cancelled = true;
+  stopHashing?.();
+  for (const x of activeXhrs) { try { x.abort(); } catch {} }
+  activeXhrs.clear();
+  active?.abort();
+};
 async function collectDropped(items) {
   // Snapshot all entries/files synchronously before the first await so the
   // browser does not clear DataTransferItemList after the event turn ends.
@@ -1436,6 +1967,23 @@ addEventListener('keydown', event => {
   if (event.key === '/' && !typing && !listing?.drop_only) {
     event.preventDefault();
     el('filter').focus();
+  } else if ((event.key === 'j' || event.key === 'k') && !typing && !listing?.drop_only) {
+    const items = Array.from(el('rows')?.querySelectorAll('.item') || []);
+    if (!items.length) return;
+    event.preventDefault();
+    items.forEach(n => n.classList.remove('kb-focus'));
+    kbIdx = event.key === 'j'
+      ? Math.min(items.length - 1, kbIdx + 1)
+      : Math.max(0, kbIdx <= 0 ? 0 : kbIdx - 1);
+    items[kbIdx].classList.add('kb-focus');
+    items[kbIdx].scrollIntoView({ block: 'nearest' });
+  } else if (event.key === 'Enter' && !typing && kbIdx >= 0 && !listing?.drop_only) {
+    const items = Array.from(el('rows')?.querySelectorAll('.item') || []);
+    const node = items[kbIdx];
+    if (node) {
+      event.preventDefault();
+      (node.querySelector('.row-action') || node.querySelector('.row'))?.click();
+    }
   } else if (event.key === 'Backspace' && !typing && current) {
     event.preventDefault();
     const parts = current.split('/');
