@@ -78,7 +78,11 @@ function show(state) {
   lastNotice = "";
   el("name").textContent = base(share.folder);
   const modeLabel = share.drop_only ? "Drop-only inbox" : share.write ? "Read and write" : "Read only";
-  const extras = [share.once && "stops after 1 download", share.auto_stop && `stops after ${share.auto_stop}`].filter(Boolean);
+  const extras = [
+    share.once && "stops after 1 download",
+    share.auto_stop && `stops after ${share.auto_stop}`,
+    share.limit_mb_s && `limit ${share.limit_mb_s} MB/s`,
+  ].filter(Boolean);
   el("mode").textContent = modeLabel + (extras.length ? " · " + extras.join(" · ") : "") + " · " + share.folder;
   el("url").value = share.url;
   el("key").value = share.key;

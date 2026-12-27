@@ -9,10 +9,12 @@ let statusTimer = null, countdownTimer = null, catFilter = 'all';
 let shareView = localStorage.jtShareView === 'grid' ? 'grid' : 'list';
 let lastPickIdx = -1, kbIdx = -1;
 const listEtags = new Map();
+let lastRenderedQuery = '';
+const waveCache = new Map();
 let sseAbort = null;
 const canRecordVoice = () => !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
-const WAVE_MAX_BYTES = 15 * 1024 * 1024;
+const WAVE_MAX_BYTES = 8 * 1024 * 1024;
 const SMALL_UPLOAD_BYTES = 256 * 1024;
 const SMALL_UPLOAD_CONC = 4;
 const POS_KEY = 'jtAudioPos';
@@ -119,10 +121,18 @@ function startShareEvents() {
             try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
             if (ev.kind === 'upload' || ev.kind === 'trash' || ev.kind === 'refresh') {
               listEtags.clear();
+              const busyUi = el('upload')?.disabled || listing?.drop_only
+                || el('previewModal')?.open || el('noteModal')?.open || el('voiceModal')?.open
+                || picked.size > 0 || document.activeElement === el('filter');
               if (ev.kind === 'upload' && ev.path) {
-                flashStatus('New file arrived: ' + ev.path.split('/').pop(), 4500);
+                flashStatus(
+                  busyUi
+                    ? 'New file arrived: ' + ev.path.split('/').pop() + ' — click Refresh to update.'
+                    : 'New file arrived: ' + ev.path.split('/').pop(),
+                  4500,
+                );
               }
-              if (!el('upload')?.disabled && !listing?.drop_only && !el('previewModal')?.open) {
+              if (!busyUi) {
                 load(current, true);
               }
             }
@@ -225,6 +235,8 @@ function forget() {
   if (hashWorker) { hashWorker.terminate(); hashWorker = null; }
   stopShareEvents();
   listEtags.clear();
+  lastRenderedQuery = '';
+  waveCache.clear();
   try { localStorage.removeItem(POS_KEY); } catch {}
   for (const x of activeXhrs) { try { x.abort(); } catch {} }
   activeXhrs.clear();
@@ -572,20 +584,23 @@ function wirePlaybackResume(audioEl, filePath) {
   audioEl.addEventListener('pause', () => saveAudioPosition(filePath, audioEl.currentTime, audioEl.duration));
   audioEl.addEventListener('ended', () => saveAudioPosition(filePath, 0, audioEl.duration));
 }
-function attachAudioWaveform(audioEl, container, streamUrl, fileSize, signal) {
+function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, signal) {
   if (!window.AudioContext || !streamUrl || !fileSize || fileSize > WAVE_MAX_BYTES) return null;
+  const cacheKey = `${filePath}:${fileSize}`;
   const canvas = document.createElement('canvas');
   canvas.className = 'audio-wave';
   canvas.width = 540;
   canvas.height = 58;
   canvas.title = 'Click anywhere on the waveform to seek';
+  canvas.hidden = true;
   container.append(canvas);
   const g = canvas.getContext('2d');
   const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
   const track = getComputedStyle(document.documentElement).getPropertyValue('--line').trim() || '#cdd7d2';
-  let peaks = null;
+  let peaks = waveCache.get(cacheKey) || null;
   const renderWave = () => {
     if (!peaks || !canvas.isConnected) return;
+    canvas.hidden = false;
     g.clearRect(0, 0, canvas.width, canvas.height);
     const pct = audioEl.duration ? Math.min(1, Math.max(0, audioEl.currentTime / audioEl.duration)) : 0;
     const w = canvas.width / peaks.length;
@@ -604,14 +619,20 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, signal) {
   });
   audioEl.addEventListener('timeupdate', renderWave);
   audioEl.addEventListener('loadedmetadata', renderWave);
+  if (peaks) {
+    renderWave();
+    return canvas;
+  }
   (async () => {
     try {
       const res = await fetch(streamUrl, { signal });
-      if (!res.ok) return;
+      if (!res.ok || signal?.aborted) { canvas.remove(); return; }
       const arr = await res.arrayBuffer();
+      if (signal?.aborted) { canvas.remove(); return; }
       const tmpCtx = new AudioContext();
       try {
         const decoded = await tmpCtx.decodeAudioData(arr);
+        if (signal?.aborted || !canvas.isConnected) { canvas.remove(); return; }
         const ch = decoded.getChannelData(0);
         const bars = 120, step = Math.max(1, Math.floor(ch.length / bars));
         const raw = new Float32Array(bars);
@@ -628,11 +649,15 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, signal) {
           if (rms > peakMax) peakMax = rms;
         }
         peaks = Array.from(raw, v => Math.min(1, v / peakMax));
+        if (waveCache.size >= 16) waveCache.delete(waveCache.keys().next().value);
+        waveCache.set(cacheKey, peaks);
         renderWave();
       } finally {
         tmpCtx.close().catch(() => {});
       }
-    } catch {}
+    } catch {
+      canvas.remove();
+    }
   })();
   return canvas;
 }
@@ -807,7 +832,7 @@ async function openPreview(file, kind) {
             buildMediaControls(audio, fileName, streamUrl, true, file.path, setBoost),
             audio.nextSibling,
           );
-          attachAudioWaveform(audio, el('previewBody'), streamUrl, file.size, controller.signal);
+          attachAudioWaveform(audio, el('previewBody'), streamUrl, file.size, file.path, controller.signal);
           attachMediaSession(fileName, audio);
         } else if (kind === 'video') {
           const video = document.createElement('video');
@@ -1274,7 +1299,7 @@ async function load(path, silent = false) {
     });
     const qKey = query.toString();
     const hdrs = { Authorization: 'Bearer ' + key };
-    const cachedTag = listEtags.get(qKey);
+    const cachedTag = qKey === lastRenderedQuery ? listEtags.get(qKey) : null;
     if (cachedTag && listing && !el('browser').hidden) hdrs['If-None-Match'] = cachedTag;
     let res;
     try {
@@ -1299,6 +1324,7 @@ async function load(path, silent = false) {
     }
     sessionStorage.setItem('jtKey', key);
     bumpIdle();
+    lastRenderedQuery = qKey;
     render(data);
     startShareEvents();
     el('gate').hidden = true;
@@ -1621,7 +1647,7 @@ let active = null, cancelled = false;
 const activeXhrs = new Set();
 const pause = ms => new Promise(done => setTimeout(done, ms));
 const RESUME_MIN = 4 * 1024 * 1024;
-function sendChunk(blob, query, offset, totalSize, sending) {
+function sendChunk(blob, query, offset, totalSize, sending, updateBar = true) {
   return new Promise((resolve, reject) => {
     const xhr = active = new XMLHttpRequest();
     activeXhrs.add(xhr);
@@ -1631,7 +1657,7 @@ function sendChunk(blob, query, offset, totalSize, sending) {
     xhr.upload.onprogress = e => {
       if (!e.lengthComputable || !totalSize) return;
       const done = offset + e.loaded;
-      el('progress').value = Math.min(1, done / totalSize);
+      if (updateBar) el('progress').value = Math.min(1, done / totalSize);
       sending(e.loaded, done);
     };
     xhr.onload = () => {
@@ -1647,7 +1673,7 @@ function sendChunk(blob, query, offset, totalSize, sending) {
     xhr.send(blob);
   });
 }
-async function sendFile(file, path, hash, sending, onAttempt) {
+async function sendFile(file, path, hash, sending, onAttempt, updateBar = true) {
   for (let attempt = 0; ; attempt++) {
     if (cancelled) throw new Error('Cancelled');
     onAttempt?.();
@@ -1668,7 +1694,7 @@ async function sendFile(file, path, hash, sending, onAttempt) {
       ? { path, hash, size: file.size, offset }
       : (hash ? { path, hash } : { path });
     try {
-      await sendChunk(slice, query, offset, file.size, sending);
+      await sendChunk(slice, query, offset, file.size, sending, updateBar);
       return;
     } catch (err) {
       if (!err.retry || attempt >= 3 || cancelled) throw err;
@@ -1776,6 +1802,18 @@ async function upload(files, dir) {
   // Parallel small-file uploads (up to 4 concurrent) match the server's 32 small-file slots.
   if (smallQueue.length) {
     let cursor = 0;
+    // On plain-HTTP Tailscale origins, crypto.subtle is unavailable; serialize fallback through hashWorker.
+    let workerChain = Promise.resolve();
+    const hashSmall = async (f) => {
+      if (crypto?.subtle?.digest) {
+        const buf = await f.arrayBuffer();
+        const sum = await crypto.subtle.digest('SHA-256', buf);
+        return Array.from(new Uint8Array(sum), b => b.toString(16).padStart(2, '0')).join('');
+      }
+      const next = workerChain.then(() => cancelled ? null : digest(f, () => {}));
+      workerChain = next.catch(() => {});
+      return next;
+    };
     const workers = Math.min(SMALL_UPLOAD_CONC, smallQueue.length);
     await Promise.all(Array.from({ length: workers }, async () => {
       while (!cancelled && !authFailed) {
@@ -1788,14 +1826,9 @@ async function upload(files, dir) {
         const doneCount = sent + failed.length + conflicts.length + 1;
         el('progressLabel').textContent = `${doneCount} of ${files.length} · ${path}`;
         try {
-          let hash = null;
-          if (crypto?.subtle?.digest) {
-            const buf = await file.arrayBuffer();
-            const sum = await crypto.subtle.digest('SHA-256', buf);
-            hash = Array.from(new Uint8Array(sum), b => b.toString(16).padStart(2, '0')).join('');
-          }
+          const hash = await hashSmall(file);
           if (cancelled) { failed.push(file); break; }
-          await sendFile(file, path, hash, () => {});
+          await sendFile(file, path, hash, () => {}, null, false);
           sent++;
           recordSent(path, file.size);
           el('progress').value = Math.min(1, (sent + failed.length + conflicts.length) / files.length);

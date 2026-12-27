@@ -44,6 +44,8 @@ function tinyWav() {
   );
   fs.writeFileSync(path.join(dir, "a-tone.wav"), tinyWav());
   fs.writeFileSync(path.join(dir, "b-tone.wav"), tinyWav());
+  fs.mkdirSync(path.join(dir, "sub"));
+  fs.writeFileSync(path.join(dir, "sub", "nested.txt"), "inside subfolder");
 
   const server = spawn(bin, ["serve", dir, "--port", "0", "--write"], {
     windowsHide: true,
@@ -96,7 +98,17 @@ function tinyWav() {
     await page.click("#catBar button:has-text('Media')");
     assert.equal(await page.locator("#rows .item").count(), 2);
     await page.click("#catBar button:has-text('All')");
-    assert.equal(await page.locator("#rows .item").count(), 5);
+    assert.equal(await page.locator("#rows .item").count(), 6);
+
+    // Navigating A -> B -> A -> B must always render B (never get stuck on A via ETag 304).
+    await page.locator('#rows .item:has-text("sub") .row').click();
+    await page.locator("#rows .item").getByText("nested.txt").waitFor();
+    await page.click('#crumbs button:has-text("Home")');
+    await page.locator("#rows .item").getByText("readme.txt").waitFor();
+    await page.locator('#rows .item:has-text("sub") .row').click();
+    await page.locator("#rows .item").getByText("nested.txt").waitFor();
+    await page.click('#crumbs button:has-text("Home")');
+    await page.locator("#rows .item").getByText("readme.txt").waitFor();
 
     // Grid view lazy-loads raster images via /stream/{ticket} and keeps SVG as badge tile.
     await page.click("#viewMode");
