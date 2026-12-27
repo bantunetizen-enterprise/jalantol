@@ -41,6 +41,7 @@ function tinyWav() {
     path.join(dir, "notes.md"),
     "# Release Notes\n\n- **Fast** local transfer\n- Check `jalantol verify` works\n",
   );
+  fs.writeFileSync(path.join(dir, "config.json"), '{"mode":"fast","port":7433}');
   fs.writeFileSync(path.join(dir, "metrics.csv"), "name,score\nalpha,98\nbeta,87\n");
   fs.writeFileSync(path.join(dir, "pixel.png"), PNG_1X1);
   fs.writeFileSync(
@@ -103,15 +104,16 @@ function tinyWav() {
     await page.click("#catBar button:has-text('Media')");
     assert.equal(await page.locator("#rows .item").count(), 2);
     await page.click("#compBar button.seg-doc");
-    assert.equal(await page.locator("#rows .item").count(), 3);
+    assert.equal(await page.locator("#rows .item").count(), 4);
     await page.click("#compBar button.seg-doc");
-    assert.equal(await page.locator("#rows .item").count(), 8);
+    assert.equal(await page.locator("#rows .item").count(), 9);
 
-    // Keyboard J + Enter on focused folder opens the folder (never downloads ZIP).
+    // Keyboard J + Enter opens focused folder, and Backspace returns to parent even with row focused.
     await page.keyboard.press("j");
     await page.keyboard.press("Enter");
     await page.locator("#rows .item").getByText("nested.txt").waitFor();
-    await page.click('#crumbs button:has-text("Home")');
+    await page.keyboard.press("j");
+    await page.keyboard.press("Backspace");
     await page.locator("#rows .item").getByText("readme.txt").waitFor();
 
     // Navigating A -> B -> A -> B must always render B (never get stuck on A via ETag 304).
@@ -154,6 +156,19 @@ function tinyWav() {
     await page.locator("#previewBody pre").getByText("# Release Notes").waitFor();
     await page.fill("#previewBody .find-bar input", "verify");
     await page.waitForSelector("#previewBody mark.hit");
+    await page.click("#previewClose");
+    await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
+
+    // JSON preview starts Pretty, toggles to Raw, and Find-in-file searches the active Raw text.
+    await page.locator('#rows .item:has-text("config.json") .row-action').click();
+    await page.waitForSelector("#previewModal[open]");
+    await page.click('#previewBody button:has-text("Pretty JSON")');
+    await page.fill("#previewBody .find-bar input", "7433");
+    await page.waitForSelector("#previewBody mark.hit");
+    assert.equal(
+      await page.locator("#previewBody pre").textContent(),
+      '{"mode":"fast","port":7433}',
+    );
     await page.click("#previewClose");
     await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
 

@@ -680,6 +680,16 @@ impl Hub {
             .query_row(params![path, dest, hash], |r| r.get(0))?)
     }
 
+    /// Whether any version of this path was ever backed up.
+    pub(super) fn backed_up(&self, path: &str, dest: &str) -> Result<bool> {
+        Ok(self
+            .reader()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE j_path=? AND j_dest=? AND state IN ('done','restoring'))",
+            )?
+            .query_row(params![path, dest], |r| r.get(0))?)
+    }
+
     /// Holds a plan that looks like ransomware, unless someone chose Upload
     /// anyway for it; clears an earlier hold once the folder looks normal.
     pub(super) fn check_guard(&self, p: &scan::Preview) -> Result<()> {

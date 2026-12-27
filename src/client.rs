@@ -1501,7 +1501,22 @@ impl Peer {
         if !resp.status().is_success() {
             return Err(failed(resp));
         }
-        Ok(header_str(&resp, "x-jalantol-sha256").map(str::to_owned))
+        if let Some(hash) = header_str(&resp, "x-jalantol-sha256") {
+            return Ok(Some(hash.to_owned()));
+        }
+        // Files larger than HASH_ON_DEMAND (64 MiB) that are not yet cached omit
+        // `x-jalantol-sha256` on HEAD; ask `/chunks` to hash just this file, or
+        // fall back to listing its parent folder on older hosts.
+        if let Ok(chunks) = self.chunks(path) {
+            return Ok(Some(chunks.hash));
+        }
+        let parent = path.rsplit_once('/').map_or("", |(d, _)| d);
+        let listing = self.list(parent, false)?;
+        Ok(listing
+            .entries
+            .into_iter()
+            .find(|e| !e.dir && e.path == path)
+            .and_then(|e| e.hash))
     }
 
     pub fn send(&self, file: &Path, remote: Option<String>, replace: bool) -> Result<()> {

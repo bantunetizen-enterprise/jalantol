@@ -83,6 +83,12 @@ pub(super) struct Page {
     /// Whether `--once` stops this share after one download.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     once: bool,
+    /// Configured download cap (`--once` or `--max-downloads N`), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_downloads: Option<u64>,
+    /// Remaining downloads before auto-stop, if capped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    downloads_remaining: Option<u64>,
 }
 
 impl Page {
@@ -102,6 +108,12 @@ impl Page {
         if let Some(e) = self.expires_at {
             h.update(e.to_le_bytes());
         }
+        if let Some(m) = self.max_downloads {
+            h.update(m.to_le_bytes());
+        }
+        if let Some(r) = self.downloads_remaining {
+            h.update(r.to_le_bytes());
+        }
         for e in &self.listing.entries {
             h.update(e.path.as_bytes());
             h.update([0, e.dir as u8]);
@@ -120,6 +132,8 @@ impl Page {
             truncated: false,
             expires_at: None,
             once: false,
+            max_downloads: None,
+            downloads_remaining: None,
         }
     }
     pub(super) fn drop_only_inbox(folder: String, expires_at: Option<u64>, once: bool) -> Self {
@@ -134,6 +148,8 @@ impl Page {
             truncated: false,
             expires_at,
             once,
+            max_downloads: once.then_some(1),
+            downloads_remaining: once.then_some(1),
         }
     }
 }
@@ -239,12 +255,17 @@ pub(super) fn page(s: &Share, q: &Params) -> Result<Page, Failure> {
         .drain(start..)
         .take(q.limit.unwrap_or(usize::MAX))
         .collect();
+    let max_downloads = s.max_downloads.as_ref().map(|(n, _)| *n);
+    let downloads_remaining = max_downloads
+        .map(|limit| limit.saturating_sub(s.downloads.load(std::sync::atomic::Ordering::Relaxed)));
     Ok(Page {
         listing,
         total: Some(total),
         truncated,
         expires_at: s.expires_at,
-        once: s.max_downloads.as_ref().is_some_and(|(n, _)| *n == 1),
+        once: max_downloads == Some(1),
+        max_downloads,
+        downloads_remaining,
     })
 }
 
@@ -459,6 +480,9 @@ fn write_zip(
         if dir {
             match files::list_from(&source, &s.root, &path, false, false, None) {
                 Ok(listing) => {
+                    if visited + pending.len() + listing.entries.len() > ARCHIVE_MAX_ENTRIES {
+                        return Err(io::Error::other("archive exceeds maximum entry limit"));
+                    }
                     zip.add_directory(inside, options)?;
                     pending.extend(listing.entries.into_iter().rev().map(|e| (e.path, e.dir)));
                 }

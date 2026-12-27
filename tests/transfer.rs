@@ -2538,6 +2538,17 @@ fn archive_dedup_max_downloads_send_replace_guest_cli_and_verify() {
         .unwrap();
     assert_eq!(st1["max_downloads"].as_u64(), Some(2));
     assert_eq!(st1["downloads_remaining"].as_u64(), Some(1));
+    let page1: serde_json::Value = c
+        .get(format!("{cap_url}/list?limit=50&offset=0"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(page1["max_downloads"].as_u64(), Some(2));
+    assert_eq!(page1["downloads_remaining"].as_u64(), Some(1));
     assert!(cap.try_wait().unwrap().is_none());
     assert_eq!(
         c.get(format!("{cap_url}/file?path=alpha.txt"))

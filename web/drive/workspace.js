@@ -1078,7 +1078,7 @@ function palette() {
           b.textContent = label;
           b.onclick = () => {
             $("dialog").close();
-            fn();
+            Promise.resolve(fn()).catch(report);
           };
           return b;
         }),

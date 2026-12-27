@@ -169,7 +169,12 @@ async function pollStats() {
       parts.push(`${ul} upload${ul === 1 ? "" : "s"}${s.bytes_received ? " (" + fmtBytes(s.bytes_received) + ")" : ""}`);
     }
     if (speedNote) parts.push(speedNote);
-    if (s.once) parts.push("1 download left");
+    if (s.downloads_remaining != null) {
+      const rem = Number(s.downloads_remaining) || 0;
+      parts.push(`${rem} ${rem === 1 ? "download" : "downloads"} left`);
+    } else if (s.once) {
+      parts.push("1 download left");
+    }
     if (s.expires_at) parts.push(fmtCountdown(s.expires_at));
     pill.textContent = "Live activity · " + parts.join(" · ");
     pill.hidden = false;

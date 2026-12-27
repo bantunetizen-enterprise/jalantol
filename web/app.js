@@ -160,6 +160,9 @@ addEventListener('pagehide', () => {
   stopShareEvents();
   stopVoiceRecording(true);
   clearPreviewMedia();
+  clearMiniSleep();
+  const mini = el('miniAudio');
+  if (mini && miniCurrentPath) saveAudioPosition(miniCurrentPath, mini.currentTime, mini.duration);
   if (hashWorker) { hashWorker.terminate(); hashWorker = null; }
 });
 const isTouchDevice = () =>
@@ -175,7 +178,12 @@ function fmtCountdown(expiresAt) {
 function updateModeText() {
   if (!listing) return;
   const parts = [listing.drop_only ? 'Drop-only inbox' : listing.write ? 'Read & write' : 'Read only'];
-  if (listing.once) parts.push('1 download left');
+  if (listing.downloads_remaining != null) {
+    const rem = Number(listing.downloads_remaining) || 0;
+    parts.push(`${rem} ${rem === 1 ? 'download' : 'downloads'} left`);
+  } else if (listing.once) {
+    parts.push('1 download left');
+  }
   if (listing.expires_at) {
     parts.push(fmtCountdown(listing.expires_at));
     if (listing.expires_at <= Date.now() / 1000) {
@@ -430,12 +438,34 @@ async function issueMediaUrl(path, signal) {
 }
 
 let previewUrl = null, previewSeq = 0, previewAbort = null, previewCurrentPath = null;
-let previewVizStop = null, slideshowTimer = null;
-function stopSlideshow() {
-  clearInterval(slideshowTimer);
-  slideshowTimer = null;
+let previewVizStop = null, slideshowTimer = null, slideshowActive = false;
+function syncSlideshowBtn() {
   const btn = el('previewBody')?.querySelector('[data-slideshow]');
-  if (btn) { btn.classList.remove('active'); btn.textContent = 'Slideshow'; btn.setAttribute('aria-pressed', 'false'); }
+  if (!btn) return;
+  btn.classList.toggle('active', slideshowActive);
+  btn.textContent = slideshowActive ? 'Stop show' : 'Slideshow';
+  btn.setAttribute('aria-pressed', String(slideshowActive));
+}
+function stopSlideshow() {
+  slideshowActive = false;
+  clearTimeout(slideshowTimer);
+  slideshowTimer = null;
+  syncSlideshowBtn();
+}
+function scheduleNextSlide(seq) {
+  clearTimeout(slideshowTimer);
+  slideshowTimer = null;
+  if (!slideshowActive || seq !== previewSeq || !el('previewModal')?.open) return;
+  slideshowTimer = setTimeout(() => {
+    slideshowTimer = null;
+    if (!slideshowActive || seq !== previewSeq || !el('previewModal')?.open) return;
+    if (document.hidden) { scheduleNextSlide(seq); return; }
+    const imgs = previewableList().filter(x => x.kind === 'image');
+    const i = imgs.findIndex(x => x.file.path === previewCurrentPath);
+    if (i < 0 || imgs.length < 2) { stopSlideshow(); return; }
+    const next = imgs[(i + 1) % imgs.length];
+    openPreview(next.file, 'image', { keepSlideshow: true });
+  }, 4000);
 }
 let currentGuestTicket = null;
 function clearGuestQr() {
@@ -443,8 +473,13 @@ function clearGuestQr() {
   const box = el('guestQrBox');
   if (box) { box.replaceChildren(); box.hidden = true; }
 }
-function clearPreviewMedia() {
-  stopSlideshow();
+function clearPreviewMedia(keepSlideshow = false) {
+  if (keepSlideshow) {
+    clearTimeout(slideshowTimer);
+    slideshowTimer = null;
+  } else {
+    stopSlideshow();
+  }
   previewVizStop?.();
   previewVizStop = null;
   previewAbort?.abort();
@@ -996,28 +1031,16 @@ function renderImagePreview(container, src, file) {
     const slideBtn = document.createElement('button');
     slideBtn.type = 'button';
     slideBtn.dataset.slideshow = '1';
-    slideBtn.textContent = 'Slideshow';
-    slideBtn.setAttribute('aria-pressed', 'false');
+    slideBtn.textContent = slideshowActive ? 'Stop show' : 'Slideshow';
+    slideBtn.classList.toggle('active', slideshowActive);
+    slideBtn.setAttribute('aria-pressed', String(slideshowActive));
     slideBtn.onclick = () => {
-      if (slideshowTimer) {
+      if (slideshowActive) {
         stopSlideshow();
       } else {
-        slideBtn.classList.add('active');
-        slideBtn.textContent = 'Stop show';
-        slideBtn.setAttribute('aria-pressed', 'true');
-        slideshowTimer = setInterval(() => {
-          if (document.hidden || !el('previewModal')?.open) return;
-          const imgs = previewableList().filter(x => x.kind === 'image');
-          const i = imgs.findIndex(x => x.file.path === previewCurrentPath);
-          if (i < 0 || imgs.length < 2) { stopSlideshow(); return; }
-          const next = imgs[(i + 1) % imgs.length];
-          const wasRunning = !!slideshowTimer;
-          openPreview(next.file, 'image').then(() => {
-            if (wasRunning && el('previewModal')?.open) {
-              el('previewBody')?.querySelector('[data-slideshow]')?.click();
-            }
-          });
-        }, 4000);
+        slideshowActive = true;
+        syncSlideshowBtn();
+        scheduleNextSlide(previewSeq);
       }
     };
     actions.append(slideBtn);
@@ -1158,11 +1181,11 @@ async function createGuestLink(file, fileName, maxDownloads = null, replacePrev 
     el('guestQrBox')?.querySelectorAll('button').forEach(b => { b.disabled = false; });
   }
 }
-async function openPreview(file, kind) {
+async function openPreview(file, kind, { keepSlideshow = false } = {}) {
   const dlg = el('previewModal');
   if (!dlg) return download(file.path);
   const seq = ++previewSeq;
-  clearPreviewMedia();
+  clearPreviewMedia(keepSlideshow && kind === 'image');
   previewCurrentPath = file.path;
   const list = previewableList();
   const pos = list.findIndex(x => x.file.path === file.path);
@@ -1223,6 +1246,7 @@ async function openPreview(file, kind) {
           attachMediaSession(fileName, video);
         } else {
           renderImagePreview(el('previewBody'), streamUrl, file);
+          if (slideshowActive) scheduleNextSlide(seq);
           // Prefetch the next raster image's ticket so stepping right is instantaneous.
           if (multi && pos >= 0) {
             const next = list[(pos + 1) % list.length];
@@ -1327,6 +1351,7 @@ function renderMarkdownDom(text) {
   return wrap;
 }
 function attachFindInPre(pre, rawText, actions) {
+  let currentText = rawText;
   const bar = document.createElement('span');
   bar.className = 'find-bar';
   const input = document.createElement('input');
@@ -1351,25 +1376,25 @@ function attachFindInPre(pre, rawText, actions) {
     const q = input.value;
     marks = []; curIdx = -1;
     if (!q || q.length < 1) {
-      pre.textContent = rawText;
+      pre.textContent = currentText;
       count.textContent = '';
       prevBtn.hidden = nextBtn.hidden = true;
       return;
     }
-    const lower = rawText.toLowerCase(), ql = q.toLowerCase();
+    const lower = currentText.toLowerCase(), ql = q.toLowerCase();
     const frag = document.createDocumentFragment();
     let pos = 0, idx, found = 0;
     while ((idx = lower.indexOf(ql, pos)) !== -1 && found < 500) {
-      if (idx > pos) frag.append(rawText.slice(pos, idx));
+      if (idx > pos) frag.append(currentText.slice(pos, idx));
       const m = document.createElement('mark');
       m.className = 'hit';
-      m.textContent = rawText.slice(idx, idx + q.length);
+      m.textContent = currentText.slice(idx, idx + q.length);
       frag.append(m);
       marks.push(m);
       found++;
       pos = idx + q.length;
     }
-    if (pos < rawText.length) frag.append(rawText.slice(pos));
+    if (pos < currentText.length) frag.append(currentText.slice(pos));
     pre.replaceChildren(frag);
     prevBtn.hidden = nextBtn.hidden = !marks.length;
     if (marks.length) jump(1);
@@ -1384,7 +1409,11 @@ function attachFindInPre(pre, rawText, actions) {
   nextBtn.onclick = () => jump(1);
   bar.append(input, count, prevBtn, nextBtn);
   actions.prepend(bar);
-  return { bar, reset: () => { input.value = ''; apply(); } };
+  return {
+    bar,
+    reset: () => { input.value = ''; apply(); },
+    setText: (nextText) => { currentText = nextText; apply(); },
+  };
 }
     if (kind === 'text') {
       const text = await res.text();
@@ -1484,15 +1513,15 @@ function attachFindInPre(pre, rawText, actions) {
           toggle.className = 'active';
           toggle.textContent = 'Pretty JSON';
           toggle.setAttribute('aria-pressed', 'true');
+          actions.append(toggle);
+          finder = attachFindInPre(pre, prettyText, actions);
           toggle.onclick = () => {
             pretty = !pretty;
             toggle.classList.toggle('active', pretty);
             toggle.textContent = pretty ? 'Pretty JSON' : 'Raw text';
             toggle.setAttribute('aria-pressed', String(pretty));
-            pre.textContent = pretty ? prettyText : text;
+            finder.setText(pretty ? prettyText : text);
           };
-          actions.append(toggle);
-          attachFindInPre(pre, prettyText, actions);
         } else {
           attachFindInPre(pre, text, actions);
         }
@@ -1531,6 +1560,7 @@ function attachFindInPre(pre, rawText, actions) {
         el('previewBody').replaceChildren(video);
       } else {
         renderImagePreview(el('previewBody'), previewUrl, file);
+        if (slideshowActive) scheduleNextSlide(seq);
       }
     }
     el('previewDownload').onclick = () => {
@@ -2590,6 +2620,8 @@ async function upload(files, dir) {
           if (error.status === 401) { authFailed = true; forget(); return; }
           if (error.status === 409) conflicts.push({ file, relName, message: error.message });
           else { failed.push(file); errors.push(relName + ' — ' + error.message); }
+          doneBytes += file.size;
+          updateBatchBar(0);
         }
       }
     }));
@@ -2630,6 +2662,8 @@ async function upload(files, dir) {
       if (error.status === 401) { forget(); return; }
       if (error.status === 409) conflicts.push({file, relName, message: error.message});
       else { failed.push(file); errors.push(relName + ' — ' + error.message); }
+      doneBytes += file.size;
+      updateBatchBar(0);
     }
     finally { active = null; }
   }
@@ -2783,7 +2817,7 @@ addEventListener('keydown', event => {
       if (node.dataset.dir === '1') node.querySelector('.row')?.click();
       else (node.querySelector('.row-action') || node.querySelector('.row'))?.click();
     }
-  } else if (event.key === 'Backspace' && !typing && tag !== 'BUTTON' && tag !== 'A' && current) {
+  } else if (event.key === 'Backspace' && !typing && current && !el('noteModal')?.open && !el('voiceModal')?.open) {
     event.preventDefault();
     const parts = current.split('/');
     parts.pop();
