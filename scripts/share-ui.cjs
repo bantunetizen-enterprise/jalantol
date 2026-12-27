@@ -131,7 +131,7 @@ function tinyWav() {
     await page.fill("#noteName", "e2e-note.txt");
     await page.fill("#noteText", "uploaded from playwright");
     await page.click('#noteForm button[type="submit"]');
-    await page.getByText("e2e-note.txt").waitFor();
+    await page.locator("#rows .item").getByText("e2e-note.txt").waitFor();
     assert.equal(
       fs.readFileSync(path.join(dir, "e2e-note.txt"), "utf8"),
       "uploaded from playwright",
@@ -139,7 +139,7 @@ function tinyWav() {
 
     // Disconnect clears session, reloads, and returns to access-key gate.
     await Promise.all([
-      page.waitForLoadState("load"),
+      page.waitForEvent("load"),
       page.click("#leave"),
     ]);
     await page.waitForSelector("#gate:not([hidden])");
