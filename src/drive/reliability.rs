@@ -199,6 +199,7 @@ impl Hub {
                 })
         };
         let mut dirs_to_walk = vec![self.restore.clone()];
+        let mut stale_canaries = Vec::new();
         let mut depth_guard = 0usize;
         while let Some(dir) = dirs_to_walk.pop() {
             depth_guard += 1;
@@ -209,13 +210,20 @@ impl Hub {
                 continue;
             };
             for e in entries.flatten() {
-                let Ok(meta) = e.metadata() else { continue };
+                let path = e.path();
+                // Use symlink_metadata so symlinks inside restore are never followed.
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
                 if meta.is_dir() {
                     let is_root = dir == self.restore;
                     let name = e.file_name();
                     let name_str = name.to_str().unwrap_or("");
                     if !is_root || name_str.starts_with("restore-") {
-                        dirs_to_walk.push(e.path());
+                        dirs_to_walk.push(path.clone());
                     }
                     if is_root
                         && name_str.starts_with("restore-test-")
@@ -227,12 +235,16 @@ impl Hub {
                             .as_secs()
                             >= stale_secs
                     {
-                        remove_empty_tree(&e.path());
+                        stale_canaries.push(path);
                     }
-                } else if is_stale_tmp(&meta, &e.file_name()) && fs::remove_file(e.path()).is_ok() {
+                } else if is_stale_tmp(&meta, &e.file_name()) && fs::remove_file(&path).is_ok() {
                     removed += 1;
                 }
             }
+        }
+        // Remove emptied stale canary trees after sweeping any stale temp files inside them.
+        for canary in stale_canaries {
+            remove_empty_tree(&canary);
         }
         self.temp_changed();
         self.compact(p)?;
@@ -817,7 +829,7 @@ impl Hub {
     }
     fn unreferenced(&self, remote: &str) -> Result<bool> {
         Ok(self.db().query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=?1)
+            "SELECT NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=?1 OR json_extract(data,'$.marker')=?1)
              AND NOT EXISTS(SELECT 1 FROM live_pins WHERE remote=?1)
              AND EXISTS(SELECT 1 FROM retired WHERE remote=?1)",
             [remote],
@@ -864,7 +876,15 @@ impl Hub {
                     .execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
                 continue;
             }
-            let entry = json!({"path":j.path,"dest":j.dest,"remote":j.remote,"size":j.total(),"checksum":j.checksum});
+            let obj_size = if is_marker {
+                m["size"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+            } else {
+                j.total()
+            };
+            let entry = json!({"path":j.path,"dest":j.dest,"remote":j.remote,"size":obj_size,"checksum":j.checksum});
             if apply {
                 if !approved["objects"]
                     .as_array()
@@ -1062,11 +1082,19 @@ pub(super) fn retention_cli(
                     }
                     continue;
                 }
+                let obj_size = if is_marker {
+                    m["size"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                } else {
+                    j.total()
+                };
                 let entry = json!({
                     "path": j.path,
                     "dest": j.dest,
                     "remote": j.remote,
-                    "size": j.total(),
+                    "size": obj_size,
                     "checksum": j.checksum,
                 });
                 if apply {

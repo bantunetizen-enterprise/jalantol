@@ -411,7 +411,9 @@ async function issueMediaUrl(path, signal) {
 
 let previewUrl = null, previewSeq = 0, previewAbort = null, previewCurrentPath = null;
 let previewVizStop = null;
+let currentGuestTicket = null;
 function clearGuestQr() {
+  currentGuestTicket = null;
   const box = el('guestQrBox');
   if (box) { box.replaceChildren(); box.hidden = true; }
 }
@@ -816,34 +818,54 @@ function stepPreview(delta) {
 if (el('previewPrev')) el('previewPrev').onclick = () => stepPreview(-1);
 if (el('previewNext')) el('previewNext').onclick = () => stepPreview(1);
 
+function detectCsvDelim(text) {
+  const firstLine = (text.split(/\r?\n/, 1)[0] || '').replace(/^\uFEFF/, '');
+  let inQ = false;
+  const counts = { ',': 0, ';': 0, '\t': 0 };
+  for (let i = 0; i < firstLine.length; i++) {
+    const c = firstLine[i];
+    if (c === '"') inQ = !inQ;
+    else if (!inQ && c in counts) counts[c]++;
+  }
+  if (counts[';'] > counts[','] && counts[';'] >= counts['\t']) return ';';
+  if (counts['\t'] > counts[','] && counts['\t'] > counts[';']) return '\t';
+  return ',';
+}
 function parseCsvRows(text, maxRows = 500) {
+  const src = text.startsWith('\uFEFF') ? text.slice(1) : text;
+  const delim = detectCsvDelim(src);
   const rows = [];
-  let row = [], cell = '', inQuotes = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
+  let row = [], cell = '', inQuotes = false, truncated = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
     if (inQuotes) {
-      if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+      if (c === '"' && src[i + 1] === '"') { cell += '"'; i++; }
       else if (c === '"') inQuotes = false;
       else cell += c;
     } else if (c === '"') {
       inQuotes = true;
-    } else if (c === ',') {
+    } else if (c === delim) {
       row.push(cell); cell = '';
     } else if (c === '\r' || c === '\n') {
-      if (c === '\r' && text[i + 1] === '\n') i++;
+      if (c === '\r' && src[i + 1] === '\n') i++;
       row.push(cell); cell = '';
-      if (row.some(x => x !== '')) rows.push(row);
+      if (row.some(x => x !== '')) {
+        if (rows.length >= maxRows) { truncated = true; break; }
+        rows.push(row);
+      }
       row = [];
-      if (rows.length >= maxRows) break;
     } else {
       cell += c;
     }
   }
-  if ((cell !== '' || row.length) && rows.length < maxRows) {
+  if (!truncated && (cell !== '' || row.length)) {
     row.push(cell);
-    if (row.some(x => x !== '')) rows.push(row);
+    if (row.some(x => x !== '')) {
+      if (rows.length >= maxRows) truncated = true;
+      else rows.push(row);
+    }
   }
-  return rows;
+  return { rows, truncated };
 }
 function renderImagePreview(container, src, file) {
   const meta = document.createElement('div');
@@ -853,6 +875,8 @@ function renderImagePreview(container, src, file) {
   const actions = document.createElement('div');
   actions.className = 'preview-meta-actions';
   let rot = 0;
+  const stage = document.createElement('div');
+  stage.className = 'img-stage';
   const img = document.createElement('img');
   img.src = src;
   img.alt = file.path;
@@ -869,6 +893,7 @@ function renderImagePreview(container, src, file) {
   rotBtn.onclick = () => {
     rot = (rot + 90) % 360;
     img.style.transform = rot ? `rotate(${rot}deg)` : '';
+    img.classList.toggle('rot-sideways', rot % 180 !== 0);
   };
   actions.append(rotBtn);
   if (navigator.clipboard?.write && window.ClipboardItem && !/\.svg$/i.test(file.path)) {
@@ -879,9 +904,14 @@ function renderImagePreview(container, src, file) {
       try {
         const w = img.naturalWidth, h = img.naturalHeight;
         if (!w || !h) return;
+        const sideways = rot % 180 !== 0;
         const c = document.createElement('canvas');
-        c.width = w; c.height = h;
-        c.getContext('2d').drawImage(img, 0, 0);
+        c.width = sideways ? h : w;
+        c.height = sideways ? w : h;
+        const ctx = c.getContext('2d');
+        ctx.translate(c.width / 2, c.height / 2);
+        if (rot) ctx.rotate((rot * Math.PI) / 180);
+        ctx.drawImage(img, -w / 2, -h / 2);
         const blob = await new Promise(res => c.toBlob(res, 'image/png'));
         if (!blob) throw new Error('encode failed');
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
@@ -892,86 +922,109 @@ function renderImagePreview(container, src, file) {
     };
     actions.append(cpBtn);
   }
+  stage.append(img);
   meta.append(info, actions);
-  container.replaceChildren(meta, img);
+  container.replaceChildren(meta, stage);
 }
-async function createGuestLink(file, fileName, maxDownloads = null) {
-  const body = maxDownloads ? { path: file.path, ttl_secs: 3600, max_downloads: maxDownloads } : { path: file.path, ttl_secs: 3600 };
-  const res = await fetch('/guest-link', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+async function revokeGuestTicket(ticket) {
+  if (!ticket || !key) return;
+  await fetch('/guest-link/' + encodeURIComponent(ticket), {
+    method: 'DELETE',
+    headers: { Authorization: 'Bearer ' + key },
     redirect: 'error',
-    body: JSON.stringify(body),
-  });
-  if (res.status === 401) { forget(); return; }
-  if (!res.ok) throw new Error(await res.text() || 'Could not create link');
-  const info = await res.json();
-  if (!key) return;
-  const link = location.origin + info.url;
-  const ticket = (info.url || '').split('/').pop() || '';
-  await copyText(link);
-  const modeNote = maxDownloads === 1 ? '1-time link (1 hour)' : '1-hour single-file link';
-  flashStatus(`Copied ${modeNote} for ${fileName} (folder key stays private).`, 4500);
-  const box = el('guestQrBox');
-  if (!box) return;
-  box.replaceChildren();
-  const svg = typeof window.qrSvg === 'function' ? window.qrSvg(link) : '';
-  if (svg) {
-    const qrWrap = document.createElement('div');
-    qrWrap.className = 'qr-svg';
-    qrWrap.setAttribute('aria-label', 'QR code for single-file link');
-    qrWrap.innerHTML = svg;
-    box.append(qrWrap);
-  }
-  const col = document.createElement('div');
-  col.className = 'qr-info';
-  const caption = document.createElement('small');
-  caption.textContent = maxDownloads === 1
-    ? 'Scan or share — expires after 1 download or 1 hour (folder key stays private).'
-    : 'Scan or share — valid for 1 hour for this file only (folder key stays private).';
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.readOnly = true;
-  input.className = 'qr-url';
-  input.value = link;
-  input.setAttribute('aria-label', 'Single-file share URL');
-  input.onclick = () => input.select();
-  const acts = document.createElement('div');
-  acts.className = 'qr-actions';
-  const copyBtn = document.createElement('button');
-  copyBtn.type = 'button';
-  copyBtn.textContent = 'Copy link';
-  copyBtn.onclick = async () => { await copyText(link); flashStatus('Link copied.'); };
-  const onceBtn = document.createElement('button');
-  onceBtn.type = 'button';
-  onceBtn.textContent = maxDownloads === 1 ? 'Multi-use (1h)' : '1-time link';
-  onceBtn.onclick = () => createGuestLink(file, fileName, maxDownloads === 1 ? null : 1).catch(e => flashStatus(e?.message || 'Could not create link', 4000));
-  const revokeBtn = document.createElement('button');
-  revokeBtn.type = 'button';
-  revokeBtn.textContent = 'Revoke';
-  revokeBtn.onclick = async () => {
-    if (!ticket) return;
-    try {
-      const r = await fetch('/guest-link/' + encodeURIComponent(ticket), {
-        method: 'DELETE',
-        headers: { Authorization: 'Bearer ' + key },
-        redirect: 'error',
-      });
-      if (r.status === 401) { forget(); return; }
-      clearGuestQr();
-      flashStatus('Share link revoked.');
-    } catch {
-      flashStatus('Could not revoke link.', 3500);
+  }).catch(() => {});
+}
+async function createGuestLink(file, fileName, maxDownloads = null, replacePrev = false) {
+  const seq = previewSeq;
+  const guestBtn = el('previewGuest');
+  if (guestBtn) guestBtn.disabled = true;
+  const prevTicket = replacePrev ? currentGuestTicket : null;
+  try {
+    const body = maxDownloads ? { path: file.path, ttl_secs: 3600, max_downloads: maxDownloads } : { path: file.path, ttl_secs: 3600 };
+    const res = await fetch('/guest-link', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      redirect: 'error',
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) { forget(); return; }
+    if (!res.ok) throw new Error(await res.text() || 'Could not create link');
+    const info = await res.json();
+    const ticket = (info.url || '').split('/').pop() || '';
+    if (!key || seq !== previewSeq || !el('previewModal')?.open) {
+      // Modal closed or user stepped to another file while minting: revoke orphan ticket.
+      if (ticket) revokeGuestTicket(ticket);
+      return;
     }
-  };
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.textContent = 'Hide';
-  closeBtn.onclick = clearGuestQr;
-  acts.append(copyBtn, onceBtn, revokeBtn, closeBtn);
-  col.append(caption, input, acts);
-  box.append(col);
-  box.hidden = false;
+    if (prevTicket && prevTicket !== ticket) revokeGuestTicket(prevTicket);
+    currentGuestTicket = ticket;
+    const link = location.origin + info.url;
+    await copyText(link);
+    const modeNote = maxDownloads === 1 ? '1-time link (1 hour)' : '1-hour single-file link';
+    flashStatus(`Copied ${modeNote} for ${fileName} (folder key stays private).`, 4500);
+    const box = el('guestQrBox');
+    if (!box) return;
+    box.replaceChildren();
+    const svg = typeof window.qrSvg === 'function' ? window.qrSvg(link) : '';
+    if (svg) {
+      const qrWrap = document.createElement('div');
+      qrWrap.className = 'qr-svg';
+      qrWrap.setAttribute('aria-label', 'QR code for single-file link');
+      qrWrap.innerHTML = svg;
+      box.append(qrWrap);
+    }
+    const col = document.createElement('div');
+    col.className = 'qr-info';
+    const caption = document.createElement('small');
+    caption.textContent = maxDownloads === 1
+      ? 'Scan or share — expires after 1 download or 1 hour (folder key stays private).'
+      : 'Scan or share — valid for 1 hour for this file only (folder key stays private).';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.readOnly = true;
+    input.className = 'qr-url';
+    input.value = link;
+    input.setAttribute('aria-label', 'Single-file share URL');
+    input.onclick = () => input.select();
+    const acts = document.createElement('div');
+    acts.className = 'qr-actions';
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.textContent = 'Copy link';
+    copyBtn.onclick = async () => { await copyText(link); flashStatus('Link copied.'); };
+    const onceBtn = document.createElement('button');
+    onceBtn.type = 'button';
+    onceBtn.textContent = maxDownloads === 1 ? 'Multi-use (1h)' : '1-time link';
+    onceBtn.onclick = () => createGuestLink(file, fileName, maxDownloads === 1 ? null : 1, true).catch(e => flashStatus(e?.message || 'Could not create link', 4000));
+    const revokeBtn = document.createElement('button');
+    revokeBtn.type = 'button';
+    revokeBtn.textContent = 'Revoke';
+    revokeBtn.onclick = async () => {
+      if (!ticket) return;
+      try {
+        const r = await fetch('/guest-link/' + encodeURIComponent(ticket), {
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer ' + key },
+          redirect: 'error',
+        });
+        if (r.status === 401) { forget(); return; }
+        clearGuestQr();
+        flashStatus('Share link revoked.');
+      } catch {
+        flashStatus('Could not revoke link.', 3500);
+      }
+    };
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = 'Hide';
+    closeBtn.onclick = clearGuestQr;
+    acts.append(copyBtn, onceBtn, revokeBtn, closeBtn);
+    col.append(caption, input, acts);
+    box.append(col);
+    box.hidden = false;
+  } finally {
+    if (guestBtn) guestBtn.disabled = false;
+  }
 }
 async function openPreview(file, kind) {
   const dlg = el('previewModal');
@@ -991,7 +1044,7 @@ async function openPreview(file, kind) {
     el('previewGuest').hidden = !!listing?.drop_only;
     el('previewGuest').onclick = async () => {
       try {
-        await createGuestLink(file, fileName, null);
+        await createGuestLink(file, fileName, null, true);
       } catch (err) {
         flashStatus(err?.message || 'Could not create share link', 4000);
       }
@@ -1071,8 +1124,9 @@ async function openPreview(file, kind) {
       pre.textContent = text;
       const isCsv = /\.csv$/i.test(file.path);
       if (isCsv) {
-        const csvRows = parseCsvRows(text, 500);
+        const { rows: csvRows, truncated: csvTruncated } = parseCsvRows(text, 500);
         if (csvRows.length > 0) {
+          if (csvTruncated) info.textContent += ' · showing first 500 rows';
           let tableMode = true;
           const wrap = document.createElement('div');
           wrap.className = 'csv-wrap';

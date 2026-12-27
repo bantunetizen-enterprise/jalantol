@@ -2139,7 +2139,8 @@ fn drop_only_blocks_overwrite_and_delta_guest_management_and_cli_json_flags() {
     assert_eq!(qr_js.status(), 200);
     assert!(qr_js.text().unwrap().contains("window.qrSvg"));
 
-    // One-time guest link enforces max_downloads=1 even with ?inline=1.
+    // One-time guest link ignores tiny Range: bytes=0-1 probes (Safari/PDF viewers),
+    // enforces max_downloads=1 on full GETs, and allows short continuation ranges.
     let once_link: serde_json::Value = c
         .post(format!("{}/guest-link", share.1))
         .bearer_auth(KEY)
@@ -2151,12 +2152,26 @@ fn drop_only_blocks_overwrite_and_delta_guest_management_and_cli_json_flags() {
         .json()
         .unwrap();
     let once_url = once_link["url"].as_str().unwrap();
+    let probe = c
+        .get(format!("{}{once_url}", share.1))
+        .header("Range", "bytes=0-1")
+        .send()
+        .unwrap();
+    assert_eq!(probe.status(), 206);
+    assert_eq!(probe.text().unwrap(), "ex");
     let first_dl = c
         .get(format!("{}{once_url}?inline=1", share.1))
         .send()
         .unwrap();
     assert_eq!(first_dl.status(), 200);
     assert_eq!(first_dl.text().unwrap(), "existing-secret");
+    let cont = c
+        .get(format!("{}{once_url}", share.1))
+        .header("Range", "bytes=2-6")
+        .send()
+        .unwrap();
+    assert_eq!(cont.status(), 206);
+    assert_eq!(cont.text().unwrap(), "istin");
     let second_dl = c.get(format!("{}{once_url}", share.1)).send().unwrap();
     assert_eq!(second_dl.status(), 401);
 

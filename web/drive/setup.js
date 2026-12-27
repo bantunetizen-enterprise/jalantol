@@ -92,7 +92,7 @@ function hideSecrets(clearValues = false){
 }
 el("codeSaved").onclick=()=>{clearCode();el("vault").hidden=true;};
 addEventListener("blur", () => hideSecrets(false));
-document.addEventListener("visibilitychange", () => { if (document.hidden) hideSecrets(true); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) hideSecrets(false); });
 async function keyStatus(){
   el("keyStatus").textContent=await invoke("keys_status").catch(e=>String(e));
 }

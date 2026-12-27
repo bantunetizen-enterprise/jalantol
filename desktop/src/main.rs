@@ -591,15 +591,17 @@ fn redact(line: &str) -> String {
             out.push_str("[redacted]");
         } else if tok.contains('/') {
             // Also catch path-embedded tickets like /g/<48hex> or /stream/<48hex>
-            // without breaking OAuth refresh prefixes (1//...) handled above.
+            // without mangling standard 32-hex UUID directory names.
+            let mut prev = "";
             let mut first = true;
             for seg in tok.split('/') {
                 if !first {
                     out.push('/');
                 }
                 first = false;
+                let ticket_ctx = matches!(prev, "g" | "stream");
                 let seg_hex = seg.chars().filter(|c| c.is_ascii_hexdigit()).count();
-                let seg_secret = (seg_hex >= 32
+                let seg_secret = ((seg_hex >= if ticket_ctx { 32 } else { 40 })
                     && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
                     || (seg.len() >= 32
                         && seg
@@ -613,6 +615,7 @@ fn redact(line: &str) -> String {
                 } else {
                     out.push_str(seg);
                 }
+                prev = seg;
             }
         } else {
             out.push_str(tok);
@@ -4515,9 +4518,21 @@ mod tests {
             redact("bearer AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
             "bearer [redacted]"
         );
-        // Normal filesystem paths and lowercase folder names stay readable.
+        // Normal filesystem paths, UUID folder names, and lowercase folder names stay readable,
+        // while embedded /g/ and /stream/ 48-hex tickets are redacted.
         let path = r"C:\Users\user\backup-2026-12-26-my-long-folder-name\notes.txt";
         assert_eq!(redact(path), path);
+        let uuid_path = "/home/user/550e8400-e29b-41d4-a716-446655440000/report.pdf";
+        assert_eq!(redact(uuid_path), uuid_path);
+        let ticket = "a1b2c3d4".repeat(6);
+        assert_eq!(
+            redact(&format!("http://127.0.0.1:7433/g/{ticket}")),
+            "http://127.0.0.1:7433/g/[redacted]"
+        );
+        assert_eq!(
+            redact(&format!("GET /stream/{ticket} HTTP/1.1")),
+            "GET /stream/[redacted] HTTP/1.1"
+        );
         let unix = "/home/user/projects/2026-release-notes-v2/report.pdf";
         assert_eq!(redact(unix), unix);
     }

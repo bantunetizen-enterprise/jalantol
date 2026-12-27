@@ -728,8 +728,26 @@ impl Hub {
             return;
         }
         let mut db = self.db();
+        Self::write_log_rows(&mut db, &rows);
+    }
+    /// Non-blocking log flush for read-only callers like `insights()`: returns
+    /// `true` if pending logs were empty or flushed without waiting on a writer.
+    fn try_flush_log(&self) -> bool {
+        if self.runtime.pending_log.lock().unwrap().is_empty() {
+            return true;
+        }
+        let Ok(mut db) = self.db.try_lock() else {
+            return false;
+        };
+        let rows = std::mem::take(&mut *self.runtime.pending_log.lock().unwrap());
+        if !rows.is_empty() {
+            Self::write_log_rows(&mut db, &rows);
+        }
+        true
+    }
+    fn write_log_rows(db: &mut Connection, rows: &[(i64, String, String)]) {
         let Ok(tx) = db.transaction() else { return };
-        for (at, op, detail) in &rows {
+        for (at, op, detail) in rows {
             let _ = tx
                 .prepare_cached("INSERT INTO events(at,op,detail) VALUES(?,?,?)")
                 .and_then(|mut q| q.execute(params![at, op, detail]));

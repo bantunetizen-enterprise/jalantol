@@ -19,9 +19,23 @@ impl Hub {
         let audit = self.config("audit_report")?;
         let checked = self.config("last_check")?;
         let audited = self.config("audit_at")?;
+        let flushed = self.try_flush_log();
         let db = self.reader()?;
         let mut stmt = db.prepare("SELECT at,op,detail FROM events ORDER BY id DESC LIMIT 100")?;
-        let events=stmt.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"detail":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut events=stmt.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"detail":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if !flushed {
+            let pending = self.runtime.pending_log.lock().unwrap().clone();
+            if !pending.is_empty() {
+                let mut merged: Vec<Value> = pending
+                    .into_iter()
+                    .rev()
+                    .map(|(at, op, detail)| json!({"at":at,"op":op,"detail":detail}))
+                    .collect();
+                merged.extend(events);
+                merged.truncate(100);
+                events = merged;
+            }
+        }
         let mut stmt=db.prepare("SELECT id,at,source,dest,coalesce(files,(SELECT count(*) FROM members WHERE snap=ready_snapshots.id)),coalesce(excluded,0) FROM ready_snapshots LEFT JOIN snap_summary ON snap=id ORDER BY id DESC LIMIT 40")?;
         let snaps=stmt.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,"source":r.get::<_,String>(2)?,"dest":r.get::<_,String>(3)?,"files":r.get::<_,u64>(4)?,"excluded":r.get::<_,u64>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let verified: u64 =

@@ -65,6 +65,8 @@ body.has-mini #browser{padding-bottom:130px}
 #previewBody img,#previewBody video{display:block;max-width:100%;max-height:70vh;margin:auto;border-radius:var(--radius-s);transition:transform .18s ease}
 #previewBody img{cursor:zoom-in}
 #previewBody img.zoomed{max-width:none;max-height:none;cursor:zoom-out}
+.img-stage{display:grid;place-items:center;min-height:120px;overflow:auto}
+#previewBody img.rot-sideways{max-width:58vh;max-height:58vw;margin:40px auto}
 .preview-meta{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;font-size:var(--text-sm);color:var(--hint)}
 .preview-meta-actions{display:flex;flex-wrap:wrap;gap:6px}
 .preview-meta-actions button{padding:5px 10px;font-size:12px;border-radius:var(--radius-s)}

@@ -66,11 +66,16 @@ struct MediaTicket {
     last_used: Instant,
 }
 
+/// Grace window allowing multi-range continuations (`Range: bytes=N-...`, `N > 0`)
+/// to finish after a `max_downloads` guest link hits its limit (e.g. Safari/PDF viewers).
+const GUEST_CONT_GRACE: Duration = Duration::from_secs(60);
+
 struct GuestTicket {
     path: String,
     expires_at: Instant,
     max_downloads: Option<u32>,
     downloads: u32,
+    last_download: Option<Instant>,
 }
 
 /// Simple token-bucket rate limiter shared across active transfers (bytes/sec).
@@ -1000,6 +1005,7 @@ async fn issue_guest_link(
                 expires_at: now + Duration::from_secs(ttl_secs),
                 max_downloads,
                 downloads: 0,
+                last_download: None,
             },
         );
     }
@@ -1018,9 +1024,15 @@ async fn list_guest_links(State(s): State<Shared>) -> Json<serde_json::Value> {
         .guest_tickets
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    map.retain(|_, v| v.expires_at > now);
+    map.retain(|_, v| {
+        v.expires_at > now
+            && (!v.max_downloads.is_some_and(|m| v.downloads >= m)
+                || v.last_download
+                    .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE))
+    });
     let items: Vec<serde_json::Value> = map
         .iter()
+        .filter(|(_, v)| !v.max_downloads.is_some_and(|m| v.downloads >= m))
         .map(|(ticket, v)| {
             serde_json::json!({
                 "ticket": ticket,
@@ -1052,6 +1064,30 @@ async fn revoke_guest_link(
     }
 }
 
+/// Classifies a `Range` header for guest download accounting:
+/// `(is_tiny_probe, is_continuation)` where `bytes=0-0` / `bytes=0-1` are
+/// Safari/PDF metadata probes and `bytes=N-...` (`N > 0`) are range resumes.
+fn classify_guest_range(headers: &HeaderMap) -> (bool, bool) {
+    let Some(raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return (false, false);
+    };
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return (false, false);
+    };
+    let first = spec.split(',').next().unwrap_or("").trim();
+    let Some((start_s, end_s)) = first.split_once('-') else {
+        return (false, false);
+    };
+    let Ok(start) = start_s.trim().parse::<u64>() else {
+        return (false, false);
+    };
+    if start > 0 {
+        return (false, true);
+    }
+    let tiny = end_s.trim().parse::<u64>().is_ok_and(|end| end <= 1);
+    (tiny, false)
+}
+
 async fn guest_download(
     State(s): State<Shared>,
     AxumPath(ticket): AxumPath<String>,
@@ -1066,6 +1102,8 @@ async fn guest_download(
         return Err(DENIED);
     }
     let is_head = method == axum::http::Method::HEAD;
+    let (is_tiny_probe, is_continuation) = classify_guest_range(&headers);
+    let should_count = !is_head && !is_tiny_probe && !is_continuation;
     let path = {
         let now = Instant::now();
         let mut map = s
@@ -1074,25 +1112,28 @@ async fn guest_download(
             .unwrap_or_else(PoisonError::into_inner);
         match map.get_mut(&ticket) {
             Some(entry) if entry.expires_at > now => {
-                if !is_head {
-                    if let Some(max) = entry.max_downloads {
-                        if entry.downloads >= max {
-                            map.remove(&ticket);
-                            return Err(DENIED);
-                        }
-                        entry.downloads += 1;
-                    } else {
-                        entry.downloads = entry.downloads.saturating_add(1);
-                    }
-                }
-                let p = entry.path.clone();
-                if entry
+                let exhausted = entry
                     .max_downloads
-                    .is_some_and(|max| entry.downloads >= max)
-                {
-                    map.remove(&ticket);
+                    .is_some_and(|max| entry.downloads >= max);
+                if exhausted {
+                    let within_grace = is_continuation
+                        && entry
+                            .last_download
+                            .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE);
+                    if !within_grace {
+                        if entry
+                            .last_download
+                            .is_none_or(|t| now.saturating_duration_since(t) >= GUEST_CONT_GRACE)
+                        {
+                            map.remove(&ticket);
+                        }
+                        return Err(DENIED);
+                    }
+                } else if should_count {
+                    entry.downloads = entry.downloads.saturating_add(1);
+                    entry.last_download = Some(now);
                 }
-                p
+                entry.path.clone()
             }
             Some(_) => {
                 map.remove(&ticket);
@@ -1108,8 +1149,28 @@ async fn guest_download(
         .is_some_and(|v| matches!(v, "1" | "true" | "yes"))
         .then(|| media_mime(&path))
         .filter(|&m| m != "application/octet-stream");
-    // Guest link access always counts as a real download (never bypasses --once).
-    stream_inner(s, path, headers, is_head, inline, false, true).await
+    // Guest link access always counts as a real download (never bypasses --once),
+    // except HEAD / tiny probe / continuation chunks which continue the same transfer.
+    let result = stream_inner(
+        s.clone(),
+        path,
+        headers,
+        is_head,
+        inline,
+        false,
+        should_count,
+    )
+    .await;
+    if result.is_err() && should_count {
+        let mut map = s
+            .guest_tickets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&ticket) {
+            entry.downloads = entry.downloads.saturating_sub(1);
+        }
+    }
+    result
 }
 
 async fn download(
