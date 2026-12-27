@@ -78,6 +78,20 @@ struct GuestTicket {
     last_download: Option<Instant>,
 }
 
+impl GuestTicket {
+    fn is_exhausted(&self) -> bool {
+        self.max_downloads.is_some_and(|m| self.downloads >= m)
+    }
+
+    fn is_alive(&self, now: Instant) -> bool {
+        self.expires_at > now
+            && (!self.is_exhausted()
+                || self
+                    .last_download
+                    .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE))
+    }
+}
+
 /// Simple token-bucket rate limiter shared across active transfers (bytes/sec).
 pub struct RateLimiter {
     bytes_per_sec: f64,
@@ -989,11 +1003,11 @@ async fn issue_guest_link(
             .guest_tickets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        map.retain(|_, v| v.expires_at > now);
+        map.retain(|_, v| v.is_alive(now));
         if map.len() >= GUEST_TICKET_CAP
             && let Some(oldest) = map
                 .iter()
-                .min_by_key(|(_, v)| v.expires_at)
+                .min_by_key(|(_, v)| (usize::from(!v.is_exhausted()), v.expires_at))
                 .map(|(k, _)| k.clone())
         {
             map.remove(&oldest);
@@ -1024,15 +1038,10 @@ async fn list_guest_links(State(s): State<Shared>) -> Json<serde_json::Value> {
         .guest_tickets
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    map.retain(|_, v| {
-        v.expires_at > now
-            && (!v.max_downloads.is_some_and(|m| v.downloads >= m)
-                || v.last_download
-                    .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE))
-    });
+    map.retain(|_, v| v.is_alive(now));
     let items: Vec<serde_json::Value> = map
         .iter()
-        .filter(|(_, v)| !v.max_downloads.is_some_and(|m| v.downloads >= m))
+        .filter(|(_, v)| !v.is_exhausted())
         .map(|(ticket, v)| {
             serde_json::json!({
                 "ticket": ticket,
@@ -1074,8 +1083,10 @@ fn classify_guest_range(headers: &HeaderMap) -> (bool, bool) {
     let Some(spec) = raw.trim().strip_prefix("bytes=") else {
         return (false, false);
     };
-    let first = spec.split(',').next().unwrap_or("").trim();
-    let Some((start_s, end_s)) = first.split_once('-') else {
+    if spec.contains(',') {
+        return (false, false);
+    }
+    let Some((start_s, end_s)) = spec.trim().split_once('-') else {
         return (false, false);
     };
     let Ok(start) = start_s.trim().parse::<u64>() else {

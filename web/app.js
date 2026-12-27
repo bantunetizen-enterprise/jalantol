@@ -71,7 +71,9 @@ async function copyText(text) {
   catch {
     const ta = document.createElement('textarea');
     ta.value = text;
-    document.body.append(ta);
+    ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+    // Append inside an open top-layer <dialog> so document.body being inert never blocks selection.
+    (document.querySelector('dialog[open]') || document.body).append(ta);
     ta.select();
     const ok = document.execCommand('copy');
     ta.remove();
