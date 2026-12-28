@@ -36,6 +36,10 @@ code{font-family:var(--mono);font-size:.92em}
 .preset-chip button{border:0;background:transparent;padding:0 2px;font-size:12px;color:inherit;cursor:pointer;min-height:0}
 .preset-chip .preset-del{color:var(--hint)}
 .preset-chip .preset-del:hover{color:var(--danger)}
+.recipe-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0 4px}
+.recipe-bar small{margin:0 4px 0 0;font-weight:600}
+.recipe-bar button{padding:4px 10px;font-size:12px;border-radius:99px;background:var(--paper);border-color:var(--line);color:var(--ink)}
+.recipe-bar button:hover,.recipe-bar button.active{border-color:var(--accent);color:var(--accent);background:var(--soft)}
 nav a .nav-dot{display:inline-block;width:7px;height:7px;margin-left:6px;border-radius:50%;background:var(--accent);vertical-align:middle}
 .sparkline{display:block;width:220px;height:28px;margin:6px 0 8px;border-radius:6px;background:var(--paper);border:1px solid var(--line)}
 .sparkline[hidden]{display:none}

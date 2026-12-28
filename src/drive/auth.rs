@@ -318,6 +318,8 @@ pub fn http() -> Result<reqwest::blocking::Client> {
         .no_proxy()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(180))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(60))
         .build()?)
 }
 

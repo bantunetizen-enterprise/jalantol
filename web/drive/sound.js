@@ -20,11 +20,6 @@
     if (ctx && ctx.state !== "closed") ctx.close().catch(() => {});
     ctx = null;
   });
-  for (const ev of ["pointerdown", "keydown"]) {
-    addEventListener(ev, () => {
-      if (localStorage.jtSound === "1" && ctx?.state === "suspended") ctx.resume().catch(() => {});
-    }, { passive: true });
-  }
   function schedule(c, kind) {
     const notes = kind === "alert"
       ? [[330, 0, 0.14], [262, 0.16, 0.18]]

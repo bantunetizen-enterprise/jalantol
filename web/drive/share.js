@@ -309,9 +309,16 @@ if (el("copySync")) {
     el("message").textContent = (isDrop ? "Send" : "Sync") + " command copied (access key is kept separate)." + localNote;
   };
 }
+let disposed = false;
 const unlisteners = [];
 const trackUnlisten = p => {
-  if (p && typeof p.then === "function") p.then(fn => { if (typeof fn === "function") unlisteners.push(fn); }).catch(() => {});
+  if (p && typeof p.then === "function") {
+    p.then(fn => {
+      if (typeof fn !== "function") return;
+      if (disposed) { try { fn(); } catch {} }
+      else unlisteners.push(fn);
+    }).catch(() => {});
+  }
 };
 if (window.__TAURI__?.webview?.getCurrentWebview) {
   trackUnlisten(window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async e => {
@@ -365,6 +372,29 @@ if (el("toggleKeyQr")) {
 }
 if (el("shareStartup")) {
   el("shareStartup").onchange = () => task("", () => invoke("startup", { enable: el("shareStartup").checked }));
+}
+if (el("shareRecipes")) {
+  const recipes = {
+    send:  { tailscale: true, write: false, dropOnly: false, autoStop: "2h", keep: false, resume: false, msg: "Preset: 2-hour read-only share over Tailscale." },
+    inbox: { tailscale: true, write: true,  dropOnly: true,  autoStop: "",   keep: false, resume: false, msg: "Preset: Drop-only inbox — others can upload files without seeing existing ones." },
+    sync:  { tailscale: true, write: true,  dropOnly: false, autoStop: "",   keep: true,  resume: true,  msg: "Preset: Persistent read/write share with a saved key for scheduled sync." },
+  };
+  el("shareRecipes").addEventListener("click", e => {
+    const btn = e.target.closest?.("button[data-recipe]");
+    if (!btn || busy) return;
+    const r = recipes[btn.dataset.recipe];
+    if (!r) return;
+    el("tailscale").checked = r.tailscale;
+    el("write").checked = r.write;
+    if (el("dropOnly")) el("dropOnly").checked = r.dropOnly;
+    if (el("autoStop")) el("autoStop").value = r.autoStop;
+    el("keep").checked = r.keep;
+    el("resume").checked = r.resume;
+    el("shareRecipes").querySelectorAll("button").forEach(b => b.classList.toggle("active", b === btn));
+    firewall();
+    ready();
+    el("message").textContent = r.msg;
+  });
 }
 let cliServiceName = null;
 async function checkCliServices() {
@@ -424,6 +454,7 @@ document.addEventListener("visibilitychange", () => document.hidden ? away() : b
 addEventListener("blur", away);
 addEventListener("focus", back);
 addEventListener("pagehide", () => {
+  disposed = true;
   away();
   clearInterval(refreshTimer);
   clearInterval(statsTimer);
@@ -498,6 +529,14 @@ function paintNavBadges(summary) {
 invoke("desktop_summary").then(paintNavBadges).catch(() => {});
 trackUnlisten(window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
   paintNavBadges(payload);
+  if (payload?.locked) {
+    away();
+    if (el("key")) el("key").value = "";
+    if (el("url")) el("url").value = "";
+    if (el("qr")) el("qr").replaceChildren();
+    if (!busy) refresh().catch(() => {});
+    return;
+  }
   if (!busy && !document.hidden) refresh().catch(() => {});
 }));
 task("", async () => { await refresh(); await checkCliServices(); await loadSharePresets(); });

@@ -30,6 +30,26 @@ function options() {
   if (lim > 0) out.limit_mb_s = lim;
   return out;
 }
+function updateSyncExplain() {
+  const box = el("syncExplain");
+  if (!box) return;
+  const m = mode();
+  const host = normalizeHost(el("host").value) || "the share";
+  const folder = el("folder").value ? (el("folder").value.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || el("folder").value) : "your folder";
+  if (m === "two-way") {
+    box.textContent = el("delete").checked
+      ? `Two-way sync between "${folder}" and ${host}. Newer edits copy both ways; deletions move to .jalantol-trash for 30 days; conflicts keep both versions.`
+      : `Two-way sync between "${folder}" and ${host}. Edits copy both ways; deleted files stay safe (Sync deletions is off); conflicts keep both versions.`;
+  } else if (m === "get") {
+    box.textContent = el("replace").checked
+      ? `One-way download from ${host} into "${folder}". Missing and changed files are updated here — ${host} is never modified.`
+      : `One-way safe download from ${host} into "${folder}". Only missing files are copied — existing files here and on ${host} stay untouched.`;
+  } else {
+    box.textContent = el("replace").checked
+      ? `One-way upload from "${folder}" to ${host}. Missing and changed files are updated on ${host} — files here are never modified.`
+      : `One-way safe upload from "${folder}" to ${host}. Only new files are sent — existing files on ${host} are never overwritten.`;
+  }
+}
 function ready() {
   const twoWay = mode() === "two-way";
   el("deleteRow").hidden = !twoWay;
@@ -43,6 +63,7 @@ function ready() {
   if (el("testLink")) el("testLink").disabled = busy || !el("host").value.trim();
   if (el("checkTrash")) el("checkTrash").disabled = busy || !el("folder").value;
   el("saveKey").disabled = busy || !el("host").value.trim() || !el("key").value;
+  updateSyncExplain();
 }
 function sanitizeKey(raw) {
   return raw.trim().replace(/^access key:\s*/i, "").trim().replace(/^["']|["']$/g, "").trim();
@@ -478,13 +499,35 @@ async function openCompare(path) {
   await task(`Comparing ${path}…`, async () => {
     const info = await invoke("compare_conflict", { options: options(), path });
     el("compareTitle").textContent = "Compare · " + info.path;
+    const fmtAhead = (sec) => {
+      const a = Math.abs(Math.round(sec));
+      if (a < 60) return `${a}s ahead`;
+      if (a < 3600) return `${Math.round(a / 60)}m ahead`;
+      if (a < 86400) return `${Math.round(a / 3600)}h ahead`;
+      return `${Math.round(a / 86400)}d ahead`;
+    };
+    const mkBadge = (text, muted = false) => {
+      const s = document.createElement("span");
+      s.className = "cmp-badge" + (muted ? " muted" : "");
+      s.textContent = text;
+      return s;
+    };
     const localTime = info.local_modified ? " · modified " + new Date(info.local_modified * 1000).toLocaleString() : "";
+    const remoteTime = info.remote_modified ? " · modified " + new Date(info.remote_modified * 1000).toLocaleString() : "";
     const meta = el("compareMeta");
     meta.replaceChildren();
     const left = document.createElement("div");
     left.textContent = `This computer: ${fmtSize(info.local_size)}${localTime}`;
     const right = document.createElement("div");
-    right.textContent = `Share: ${fmtSize(info.remote_size)}` + (info.text_preview ? "" : " (binary or >256 KB — preview skipped)");
+    right.textContent = `Share: ${fmtSize(info.remote_size)}${remoteTime}` + (info.text_preview ? "" : " (binary or >256 KB — preview skipped)");
+    if (info.local_modified && info.remote_modified && info.local_modified !== info.remote_modified) {
+      const diffSec = info.local_modified - info.remote_modified;
+      (diffSec > 0 ? left : right).append(mkBadge(`Newer · ${fmtAhead(diffSec)}`));
+    }
+    if (info.local_size != null && info.remote_size != null && info.local_size !== info.remote_size) {
+      const diffB = info.local_size - info.remote_size;
+      (diffB > 0 ? left : right).append(mkBadge(`+${fmtSize(Math.abs(diffB))}`, true));
+    }
     meta.append(left, right);
     const grid = el("compareGrid");
     const diffBar = el("compareDiffBar");
@@ -582,6 +625,12 @@ async function openCompare(path) {
     el("compareKeepRemote").onclick = () => resolve("remote");
     if (!dlg.open) dlg.showModal();
   });
+  // Re-apply Prev/Next diff disabled state after `task()` re-enables page buttons.
+  if (el("compareModal")?.open) {
+    const empty = el("compareDiffPos")?.textContent === "Identical preview";
+    if (el("comparePrevDiff")) el("comparePrevDiff").disabled = empty;
+    if (el("compareNextDiff")) el("compareNextDiff").disabled = empty;
+  }
 }
 async function loadSyncPresets() {
   const bar = el("syncPresets");
@@ -652,10 +701,31 @@ function paintNavBadges(summary) {
     }
   });
 }
+let disposed = false;
 const unlisteners = [];
 const trackUnlisten = p => {
-  if (p && typeof p.then === "function") p.then(fn => { if (typeof fn === "function") unlisteners.push(fn); }).catch(() => {});
+  if (p && typeof p.then === "function") {
+    p.then(fn => {
+      if (typeof fn !== "function") return;
+      if (disposed) { try { fn(); } catch {} }
+      else unlisteners.push(fn);
+    }).catch(() => {});
+  }
 };
+function clearCompareModal() {
+  if (el("compareTitle")) el("compareTitle").textContent = "";
+  if (el("compareLocal")) el("compareLocal").replaceChildren();
+  if (el("compareRemote")) el("compareRemote").replaceChildren();
+  if (el("compareMeta")) el("compareMeta").replaceChildren();
+  if (el("compareDiffPos")) el("compareDiffPos").textContent = "";
+  if (el("compareOnlyDiff")) el("compareOnlyDiff").onchange = null;
+  for (const id of ["compareKeepBoth", "compareKeepLocal", "compareKeepRemote", "comparePrevDiff", "compareNextDiff"]) {
+    if (el(id)) el(id).onclick = null;
+  }
+}
+el("compareModal")?.addEventListener("close", () => {
+  if (!el("compareModal")?.open) clearCompareModal();
+});
 {
   const leftPane = el("compareLocal"), rightPane = el("compareRemote");
   let scrollSync = false;
@@ -670,8 +740,10 @@ const trackUnlisten = p => {
   bindScroll(rightPane, leftPane);
 }
 addEventListener("pagehide", () => {
+  disposed = true;
   unwatch();
   hideSyncKey();
+  clearCompareModal();
   while (unlisteners.length) {
     try { unlisteners.pop()(); } catch {}
   }

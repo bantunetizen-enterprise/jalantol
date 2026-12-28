@@ -275,10 +275,14 @@ struct Channel {
     share: Shared,
     handle: tokio::runtime::Handle,
     idle: std::time::Duration,
+    closed: bool,
 }
 
 impl Write for Channel {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.closed {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
         if let Some(lim) = &self.share.limiter {
             lim.throttle_blocking(buf.len() as u64);
         }
@@ -290,6 +294,7 @@ impl Write for Channel {
             ))
             .is_ok_and(|r| r.is_ok());
         if !ok {
+            self.closed = true;
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
         self.share
@@ -299,6 +304,9 @@ impl Write for Channel {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
         Ok(())
     }
 }
@@ -419,6 +427,7 @@ pub(super) async fn archive(
                 share: s.clone(),
                 handle,
                 idle,
+                closed: false,
             },
         );
         match write_zip(&s, items, strip, out) {

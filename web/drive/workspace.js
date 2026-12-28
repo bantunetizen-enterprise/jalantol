@@ -138,6 +138,7 @@ addEventListener("pagehide", () => {
   leaving = true;
   stream?.abort();
   eventsAbort?.abort();
+  if (typeof clearThumbnails === "function") clearThumbnails();
 });
 addEventListener("pageshow", () => { leaving = false; });
 async function events() {
@@ -736,7 +737,7 @@ async function downloadKit(file) {
 }
 const logEntries = (items) =>
   items.map((e) =>
-    keyed(e.at + "|" + (e.op || "") + "|" + e.detail, entry(e.op || "Notification", date(e.at) + " · " + e.detail)),
+    keyed(e.key || (e.at + "|" + (e.op || "") + "|" + e.detail), entry(e.op || "Notification", date(e.at) + " · " + e.detail)),
   );
 function logs() {
   const isWarnText = (op, detail) =>
@@ -747,7 +748,7 @@ function logs() {
     ...notices,
     ...devices.flatMap((d) =>
       d.offline
-        ? [{ at: Date.now() / 1000, op: d.device, detail: d.offline, warn: true }]
+        ? [{ key: "offline:" + d.device, at: d.info?.checked || Date.now() / 1000, op: d.device, detail: d.offline, warn: true }]
         : [
             ...d.info.events.map((x) => ({ ...x, op: d.device + " · " + x.op })),
             ...(d.info.held || []).map((h) => ({
@@ -759,10 +760,11 @@ function logs() {
             ...(d.info.invalid || d.info.health
               ? [
                   {
-                    op: d.device,
-                    at: Date.now() / 1000,
+                    key: "health:" + d.device + ":" + (d.info.health || d.info.invalid),
+                    at: d.info.checked || Date.now() / 1000,
                     detail: d.info.health || d.info.invalid + " Drive copies need review",
                     warn: true,
+                    op: d.device,
                   },
                 ]
               : []),
@@ -1060,6 +1062,7 @@ function palette() {
         notify((1048.576 / (performance.now() - start)).toFixed(1) + " MB/s · dashboard link only");
       },
     ],
+    ["Action · Keyboard shortcuts (?)", () => showShortcuts()],
     ["Action · Lock dashboard", () => $("reset").click()],
   ];
   const pages = [...document.querySelectorAll("[data-tab]")].map((b) => [b.textContent, () => b.click()]);
@@ -1116,6 +1119,20 @@ function palette() {
   $("query").oninput();
   $("query").focus();
 }
+function showShortcuts() {
+  modal(
+    "Keyboard shortcuts",
+    '<div class="info">' +
+      "<small><code>Ctrl+K</code> or <code>/</code> · Open quick search &amp; command palette</small>" +
+      "<small><code>N</code> · New upload (or New schedule on Schedules)</small>" +
+      "<small><code>,</code> · Open Upload settings</small>" +
+      "<small><code>Right-click</code> · Inspect any file or transfer row</small>" +
+      "<small><code>?</code> · Show this keyboard shortcut list</small>" +
+      "</div>",
+    "Done",
+    () => {},
+  );
+}
 document.addEventListener("keydown", (e) => {
   if (!overview || $("dialog").open) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -1125,6 +1142,10 @@ document.addEventListener("keydown", (e) => {
   if (e.target.matches("input,textarea,select")) return;
   if (e.key === "n") $("new").click();
   if (e.key === ",") settings();
+  if (e.key === "?") {
+    e.preventDefault();
+    showShortcuts();
+  }
   if (e.key === "/") {
     e.preventDefault();
     palette();

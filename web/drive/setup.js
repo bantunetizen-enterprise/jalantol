@@ -12,13 +12,46 @@ async function task(text, run) {
   finally {busy=false;document.querySelectorAll("button,input,select").forEach(b=>b.disabled=false);ready();}
 }
 // "Open dashboard" stays off until everything it needs is there.
+function fmtBytes(n) {
+  let v = Number(n || 0), i = 0;
+  while (v >= 1000 && i < 5) { v /= 1000; i++; }
+  return (i ? v.toFixed(1) : String(v)) + " " + ["B", "KB", "MB", "GB", "TB", "PB"][i];
+}
+function checkFolderWarnings() {
+  const warn = el("folderWarn");
+  if (!warn) return false;
+  const src = el("source").value, dst = el("restore").value;
+  const norm = s => s.toLowerCase().replaceAll("\\", "/").replace(/\/+$/, "");
+  const notes = [];
+  let blocking = false;
+  if (src && dst) {
+    const ns = norm(src), nd = norm(dst);
+    if (ns === nd || ns.startsWith(nd + "/") || nd.startsWith(ns + "/")) {
+      notes.push("Backup source and restore destination must be separate folders (not the same or inside each other).");
+      blocking = true;
+    }
+  }
+  const cloudRe = /(?:^|\/)(onedrive|dropbox|google drive|icloud drive|mobile documents)(?:\/|$)/i;
+  if (src && cloudRe.test(norm(src))) {
+    notes.push("Note: your backup source appears to be inside a cloud-synced folder (OneDrive/Dropbox/iCloud). On-demand placeholder files may wake cloud downloads during scans.");
+  }
+  warn.textContent = notes.join(" ");
+  warn.hidden = !notes.length;
+  return blocking;
+}
 function ready() {
+  const folderConflict = checkFolderWarnings();
   const missing = [
     !state?.signedIn && "connect Google Drive",
     !el("device").value.trim() && "name this device",
     !el("source").value && "choose a backup source",
     !el("restore").value && "choose a restore destination",
+    folderConflict && "choose two separate folders",
   ].filter(Boolean);
+  const step1Done = !!state?.signedIn;
+  const step2Done = !!el("device").value.trim() && !!el("source").value && !!el("restore").value && !folderConflict;
+  if (el("step1")) { el("step1").textContent = step1Done ? "✓" : "1"; el("step1").classList.toggle("done", step1Done); }
+  if (el("step2")) { el("step2").textContent = step2Done ? "✓" : "2"; el("step2").classList.toggle("done", step2Done); }
   el("start").disabled = busy || missing.length > 0;
   el("kitSnapshot").disabled = busy || !el("kitSnapshot").value;
   el("runKit").disabled = busy || !el("kitSnapshot").value || !el("kitInto").value;
@@ -34,9 +67,13 @@ async function inspect(initial=false) {
   if (el("fromKit")) el("fromKit").hidden = !!state.locked;
   if (state.locked) {
     hideSecrets(true);
-    for (const id of ["device","source","restore","peers","tlsDir","pairPeer","kit","kitInto"]) {
+    client = "";
+    if (el("vault")) el("vault").hidden = true;
+    for (const id of ["device","source","restore","peers","tlsDir","pairPeer","kit","kitInto","kitPath"]) {
       if (el(id)) el(id).value = "";
     }
+    if (el("resumeKit")) el("resumeKit").hidden = true;
+    lastRestoreFolder = "";
     if (el("kitSnapshot")) el("kitSnapshot").replaceChildren();
     if (el("kitDevice")) { el("kitDevice").replaceChildren(); el("kitDevice").hidden = true; }
     for (const id of ["kitResult","keyStatus","checks","message"]) {
@@ -219,27 +256,43 @@ el("readKit").onclick=()=>task("Opening the recovery kit…",async()=>{
   pick.replaceChildren(...summary.snapshots.map(x=>{
     const o=document.createElement("option");
     o.value=x.snapshot;
-    o.textContent="#"+x.snapshot+" · "+day(x.at)+" · "+x.dest+(x.source?"/"+x.source:"")+" · "+x.files+" files";
+    const sz = x.bytes != null ? " · " + fmtBytes(x.bytes) : "";
+    o.textContent="#"+x.snapshot+" · "+day(x.at)+" · "+x.dest+(x.source?"/"+x.source:"")+" · "+x.files+" files"+sz;
     return o;
   }));
   if(!summary.snapshots.length)throw Error("This kit has no snapshots.");
   el("kitResult").textContent="Kit from "+summary.device+", exported "+day(summary.exported)+".";
 });
-el("runKit").onclick=()=>task("Restoring and verifying every file. Large snapshots can take a while…",async()=>{
+let lastRestoreFolder = "";
+async function executeKitRestore(resumeFolder = null) {
   const snapshot=+el("kitSnapshot").value;
   if(!kitPath||!snapshot||!el("kitInto").value)throw Error("Open a kit, choose a snapshot and a folder first.");
   // Progress and a way out while it runs: everything else stays disabled.
   const stop=el("cancelKit");
   stop.hidden=false;stop.disabled=false;
-  let active = true;
+  let active = true, pollBusy = false;
   const timer=setInterval(async()=>{
-    const p=await invoke("restore_progress").catch(()=>"");
-    if(active) el("kitProgress").textContent=p;
+    if(pollBusy || document.hidden || !active) return;
+    pollBusy = true;
+    try {
+      const p=await invoke("restore_progress").catch(()=>"");
+      if(active) el("kitProgress").textContent=p;
+    } finally { pollBusy = false; }
   },1000);
   try{
+    const onePath = el("kitPath")?.value?.trim() || null;
     const r=await invoke("restore_from_kit",{kit:kitPath,into:el("kitInto").value,snapshot,
-      recovery:el("kitRecovery").value,backup:el("kitBackup").value});
+      recovery:el("kitRecovery").value,backup:el("kitBackup").value,path:onePath,resumeFolder});
+    lastRestoreFolder = "";
+    if (el("resumeKit")) el("resumeKit").hidden = true;
     el("kitResult").textContent=r.summary+" · "+r.folder;
+  }catch(err){
+    const m = String(err).match(/are in (.+)\.$/);
+    if (m && m[1]) {
+      lastRestoreFolder = m[1];
+      if (el("resumeKit")) el("resumeKit").hidden = false;
+    }
+    throw err;
   }finally{
     active = false;
     clearInterval(timer);
@@ -248,17 +301,57 @@ el("runKit").onclick=()=>task("Restoring and verifying every file. Large snapsho
     el("kitRecovery").value="";
     el("kitBackup").value="";
   }
-});
+}
+el("runKit").onclick=()=>task("Restoring and verifying every file. Large snapshots can take a while…",()=>executeKitRestore(null));
+if (el("resumeKit")) {
+  el("resumeKit").onclick=()=>task("Resuming interrupted restore (skipping verified files)…",()=>executeKitRestore(lastRestoreFolder||null));
+}
 el("cancelKit").onclick=async()=>{
   el("cancelKit").disabled=true;
   await invoke("cancel_restore").catch(e=>{el("message").textContent=String(e);});
 };
 el("sign").onclick=el("change").onclick=()=>task("Select your Desktop OAuth client…",async()=>login(await invoke("pick",{client:true})));
+if (el("quickReconnect")) {
+  el("quickReconnect").onclick=()=>task("Opening Google sign-in in your browser…",async()=>{
+    await invoke("reconnect_google");
+    await inspect();
+    el("message").textContent="Google Drive reconnected.";
+  });
+}
+if (el("copyReport")) {
+  el("copyReport").onclick=async()=>{
+    const d = await invoke("diagnostics").catch(()=>state);
+    const lines = [
+      "Jalantol Desktop Diagnostics (redacted)",
+      "Status: " + (d?.port ? "Connected on port " + d.port : d?.signedIn ? "Sign-in saved" : "Not connected"),
+      "Agent executable: " + (d?.available ? "Found" : "Missing"),
+      "Restarts: " + (d?.restarts ?? 0),
+      d?.notice ? "Notice: " + d.notice : "",
+      "",
+      "Recent log:",
+      ...((d?.log || []).slice(-80)),
+    ].filter(s => s !== undefined);
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      el("message").textContent = "Copied redacted support report to clipboard.";
+    } catch {
+      el("message").textContent = "Could not access clipboard.";
+    }
+  };
+}
+let disposed = false;
 const unlisteners = [];
 const trackUnlisten = p => {
-  if (p && typeof p.then === "function") p.then(fn => { if (typeof fn === "function") unlisteners.push(fn); }).catch(() => {});
+  if (p && typeof p.then === "function") {
+    p.then(fn => {
+      if (typeof fn !== "function") return;
+      if (disposed) { try { fn(); } catch {} }
+      else unlisteners.push(fn);
+    }).catch(() => {});
+  }
 };
 addEventListener("pagehide", () => {
+  disposed = true;
   hideSecrets(false);
   while (unlisteners.length) {
     try { unlisteners.pop()(); } catch {}

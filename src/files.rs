@@ -88,6 +88,9 @@ pub fn validate(rel: &str) -> Result<()> {
 /// The name two paths share on a case-insensitive or normalizing file system
 /// (Windows, macOS): Unicode NFC after lowercasing.
 pub fn fold(rel: &str) -> String {
+    if rel.is_ascii() {
+        return rel.to_ascii_lowercase();
+    }
     rel.nfc().collect::<String>().to_lowercase().nfc().collect()
 }
 
@@ -322,7 +325,7 @@ struct CacheFile {
 /// Remembers file hashes by relative path and [`Stamp`], so unchanged files are
 /// never re-read. Optionally persisted (atomically) to a JSON file.
 pub struct HashCache {
-    entries: Mutex<HashMap<String, Cached>>,
+    entries: std::sync::RwLock<HashMap<String, Cached>>,
     file: Option<PathBuf>,
     dirty: AtomicBool,
 }
@@ -330,7 +333,7 @@ pub struct HashCache {
 impl HashCache {
     pub fn memory() -> Self {
         Self {
-            entries: Mutex::default(),
+            entries: std::sync::RwLock::default(),
             file: None,
             dirty: AtomicBool::new(false),
         }
@@ -345,7 +348,7 @@ impl HashCache {
             .map(|c| c.entries)
             .unwrap_or_default();
         Self {
-            entries: Mutex::new(entries),
+            entries: std::sync::RwLock::new(entries),
             file: Some(file),
             dirty: AtomicBool::new(false),
         }
@@ -396,12 +399,16 @@ impl HashCache {
         }
     }
 
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read_map(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Cached>> {
+        self.entries.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn map(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Cached>> {
+        self.entries.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn get(&self, rel: &str, stamp: &Stamp) -> Option<String> {
-        self.map()
+        self.read_map()
             .get(rel)
             .filter(|c| c.stamp == *stamp)
             .map(|c| c.hash.clone())
@@ -448,7 +455,7 @@ impl HashCache {
     /// Prune entries whose path no longer exists under `source`, so long-lived
     /// browser shares never accumulate stale paths in memory or on disk.
     pub fn prune_missing(&self, source: &Source<'_>) {
-        let keys: Vec<String> = self.map().keys().cloned().collect();
+        let keys: Vec<String> = self.read_map().keys().cloned().collect();
         if keys.is_empty() {
             return;
         }
@@ -490,16 +497,27 @@ impl HashCache {
             return Ok(());
         }
         #[derive(Serialize)]
-        struct CacheFile {
+        struct CacheFileRef<'a> {
             v: u32,
-            entries: HashMap<String, Cached>,
+            entries: &'a HashMap<String, Cached>,
         }
-        let snapshot = self.map().clone();
-        let bytes = serde_json::to_vec(&CacheFile {
-            v: 1,
-            entries: snapshot,
-        })?;
-        durable_write(file, &bytes).inspect_err(|_| self.dirty.store(true, Ordering::Release))
+        let res = (|| -> Result<()> {
+            let mut tmp = stage(file)?;
+            {
+                let map = self.read_map();
+                let mut writer = io::BufWriter::with_capacity(64 * 1024, tmp.as_file_mut());
+                serde_json::to_writer(
+                    &mut writer,
+                    &CacheFileRef {
+                        v: 1,
+                        entries: &map,
+                    },
+                )?;
+                writer.flush()?;
+            }
+            commit(tmp, file, None)
+        })();
+        res.inspect_err(|_| self.dirty.store(true, Ordering::Release))
     }
 }
 
@@ -996,6 +1014,7 @@ fn list_from_filtered(
     if let Some(cache) = cache
         && recursive
         && sub.is_empty()
+        && ignore.is_none()
     {
         let mut seen: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
         // Keep hashes of files that were only temporarily unreadable.
@@ -1762,8 +1781,19 @@ pub fn sweep_temps_filtered(
                     .flatten()
                     .filter_map(|item| {
                         let name = item.file_name().into_string().ok()?;
+                        let ft = item.file_type().ok()?;
+                        if ft.is_symlink() {
+                            return None;
+                        }
+                        if ft.is_dir() {
+                            let m = item.metadata().ok()?;
+                            return Some((name, regular(&m), true, None));
+                        }
+                        if !(is_temp_name(&name) || name == ".jalantol-sync.lock") {
+                            return None;
+                        }
                         let m = item.metadata().ok()?;
-                        Some((name, regular(&m), m.is_dir(), age(m.modified())))
+                        Some((name, regular(&m), false, age(m.modified())))
                     })
                     .collect()
             }
@@ -1778,8 +1808,19 @@ pub fn sweep_temps_filtered(
                     .flatten()
                     .filter_map(|item| {
                         let name = item.file_name().into_string().ok()?;
+                        let ft = item.file_type().ok()?;
+                        if ft.is_symlink() {
+                            return None;
+                        }
+                        if ft.is_dir() {
+                            let m = item.metadata().ok()?;
+                            return Some((name, regular(&m), true, None));
+                        }
+                        if !(is_temp_name(&name) || name == ".jalantol-sync.lock") {
+                            return None;
+                        }
                         let m = item.metadata().ok()?;
-                        Some((name, regular(&m), m.is_dir(), age(m.mtime())))
+                        Some((name, regular(&m), false, age(m.mtime())))
                     })
                     .collect()
             }

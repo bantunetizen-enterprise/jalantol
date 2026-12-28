@@ -773,6 +773,9 @@ impl Hub {
         self.runtime
             .stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Remove the bridge secret immediately so a forced kill on a slow uplink
+        // can never leave a live secret file behind.
+        let _ = fs::remove_file(self.dir.join("baper-agent.json"));
         self.wake_workers();
         if let Some(t) = self.runtime.bridge.scheduler.get() {
             t.unpark();
@@ -780,15 +783,20 @@ impl Hub {
         if let Some(t) = self.runtime.bridge.receipts.get() {
             t.unpark();
         }
-        let until = Instant::now() + Duration::from_secs(10);
+        // Leave a 3 s margin under desktop's 10 s STOP_GRACE for log flush and WAL checkpoint.
+        let until = Instant::now() + Duration::from_secs(7);
         while Instant::now() < until {
             let busy: i64 = self
-                .db()
-                .query_row(
-                    "SELECT count(*) FROM jobs WHERE state='uploading'",
-                    [],
-                    |r| r.get(0),
-                )
+                .reader()
+                .ok()
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT count(*) FROM jobs WHERE state IN ('uploading','restoring')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                })
                 .unwrap_or(0);
             if busy == 0 {
                 break;
@@ -796,9 +804,6 @@ impl Hub {
             thread::sleep(Duration::from_millis(200));
         }
         self.flush_log();
-        // Clean exit via `std::process::exit(0)` in desktop/tray mode skips
-        // main-thread `Drop`, so remove the published bridge secret explicitly.
-        let _ = fs::remove_file(self.dir.join("baper-agent.json"));
         let _ = self.db().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     pub fn work(&self) -> Result<bool> {
@@ -956,74 +961,96 @@ impl Hub {
         use notify::Watcher;
         let h = self.clone();
         thread::spawn(move || {
-            while !h
-                .reader()
-                .ok()
-                .and_then(|db| {
-                    db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM schedules WHERE rule='watch')",
-                        [],
-                        |r| r.get::<_, bool>(0),
-                    )
+            let has_watch = || {
+                h.reader()
                     .ok()
-                })
-                .unwrap_or(false)
-            {
-                if h.runtime
-                    .stopping
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return;
-                }
-                thread::sleep(Duration::from_secs(5));
-            }
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let events = Arc::new(Mutex::new(tuning::Changes::default()));
-            let queue = events.clone();
-            let root = h.root.clone();
-            let Ok(mut w) = notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
-                let mut q = queue.lock().unwrap();
-                match r {
-                    Ok(e) if e.kind.is_access() => return,
-                    Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
-                        for path in e.paths {
-                            q.add(
-                                path.strip_prefix(&root)
-                                    .ok()
-                                    .and_then(|s| s.to_str())
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| s.replace('\\', "/")),
-                            );
-                        }
-                    }
-                    _ => q.add(None),
-                }
-                let _ = tx.try_send(());
-            }) else {
-                return;
+                    .and_then(|db| {
+                        db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM schedules WHERE rule='watch')",
+                            [],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or(false)
             };
-            if w.watch(&h.root, notify::RecursiveMode::Recursive).is_err() {
-                h.log("watch", "Using five minute scans");
-                return;
-            }
-            while rx.recv().is_ok() {
-                if h.runtime
-                    .stopping
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
+            loop {
+                while !has_watch() {
+                    if h.runtime
+                        .stopping
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    thread::sleep(Duration::from_secs(5));
+                }
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let events = Arc::new(Mutex::new(tuning::Changes::default()));
+                let queue = events.clone();
+                let root = h.root.clone();
+                let Ok(mut w) =
+                    notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
+                        let mut q = queue.lock().unwrap();
+                        match r {
+                            Ok(e) if e.kind.is_access() => return,
+                            Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
+                                for path in e.paths {
+                                    q.add(
+                                        path.strip_prefix(&root)
+                                            .ok()
+                                            .and_then(|s| s.to_str())
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| s.replace('\\', "/")),
+                                    );
+                                }
+                            }
+                            _ => q.add(None),
+                        }
+                        let _ = tx.try_send(());
+                    })
+                else {
+                    return;
+                };
+                if w.watch(&h.root, notify::RecursiveMode::Recursive).is_err() {
+                    h.log("watch", "Using five minute scans");
                     return;
                 }
-                thread::sleep(Duration::from_secs(3));
-                if h.runtime
-                    .stopping
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return;
-                }
-                let _ = rx.try_recv();
-                let changes = std::mem::take(&mut *events.lock().unwrap());
-                if let Err(e) = h.wake_changes(changes) {
-                    h.log("watch", &e.to_string());
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(()) => {
+                            if h.runtime
+                                .stopping
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            thread::sleep(Duration::from_secs(3));
+                            if h.runtime
+                                .stopping
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            let _ = rx.try_recv();
+                            let changes = std::mem::take(&mut *events.lock().unwrap());
+                            if let Err(e) = h.wake_changes(changes) {
+                                h.log("watch", &e.to_string());
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if h.runtime
+                                .stopping
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            // Release the recursive OS watcher if all watch schedules were removed.
+                            if !has_watch() {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
                 }
             }
         });

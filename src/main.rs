@@ -668,7 +668,22 @@ fn run(action: Action) -> Result<()> {
             let root = folder.canonicalize().context("select an existing folder")?;
             ensure!(root.is_dir(), "select a folder");
             let runtime = tokio::runtime::Runtime::new()?;
-            let listener = runtime.block_on(tokio::net::TcpListener::bind((ip, port)))?;
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind((ip, port)))
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AddrInUse {
+                        let next = if port == 0 {
+                            7434
+                        } else {
+                            port.saturating_add(1)
+                        };
+                        anyhow::anyhow!(
+                            "port {port} on {ip} is already in use (another Jalantol share may be running). Stop it or pass --port {next}"
+                        )
+                    } else {
+                        anyhow::Error::new(e).context(format!("bind {ip}:{port}"))
+                    }
+                })?;
             let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (token, fixed) = server_key(key_file.as_deref())?;
             let expires_at = auto_stop.map(|dur| {
@@ -796,10 +811,11 @@ fn run(action: Action) -> Result<()> {
             let result = runtime.block_on(server::serve(
                 root, listener, token, fixed, serve_opts, paused, stop,
             ));
-            runtime.shutdown_timeout(std::time::Duration::from_secs(5));
-            // Drop the named stop event only after `serve` and its listener have stopped.
+            // Drop the named stop event BEFORE runtime shutdown so the blocking
+            // `WaitForSingleObject` waiter wakes immediately instead of hanging 5 s.
             #[cfg(windows)]
             drop(_stop_event);
+            runtime.shutdown_timeout(std::time::Duration::from_secs(5));
             result
         }
         Action::Ls {

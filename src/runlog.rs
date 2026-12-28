@@ -119,9 +119,14 @@ pub fn redirect(path: &Path) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
     trim(path, LOG_MAX)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
         .open(path)
         .with_context(|| format!("open the log {}", path.display()))?;
     #[cfg(windows)]
@@ -152,6 +157,11 @@ pub fn redirect(path: &Path) -> Result<()> {
         let ok = unsafe { libc::dup2(fd, 1) >= 0 && libc::dup2(fd, 2) >= 0 };
         if !ok {
             bail!("could not write to the log {}", path.display());
+        }
+        // If stdout/stderr started closed, `open()` may have assigned fd 1 or 2;
+        // dropping `file` would immediately close the redirected stream.
+        if fd <= 2 {
+            std::mem::forget(file);
         }
     }
     Ok(())

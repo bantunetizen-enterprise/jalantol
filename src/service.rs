@@ -267,7 +267,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     // Restrict ACLs on the empty temp file BEFORE writing secret bytes so
     // inherited NTFS permissions never briefly expose plaintext keys on disk.
     #[cfg(windows)]
-    restrict_windows_acl(tmp.path());
+    restrict_windows_acl(tmp.path())?;
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
@@ -277,7 +277,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
 /// Restricts a private key file on Windows so only the current user SID has
 /// access (equivalent to Unix `chmod 600`), removing inherited group/user ACLs.
 #[cfg(windows)]
-pub(crate) fn restrict_windows_acl(path: &Path) {
+pub(crate) fn restrict_windows_acl(path: &Path) -> Result<()> {
     let sid = crate::child::command("whoami")
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
@@ -290,14 +290,13 @@ pub(crate) fn restrict_windows_acl(path: &Path) {
                 .next()
                 .map(|s| s.trim().trim_matches('"').to_owned())
                 .filter(|s| s.starts_with("S-1-"))
-        });
-    let Some(sid) = sid else {
-        eprintln!(
-            "Warning: could not read current Windows user SID to restrict ACL on {}",
-            path.display()
-        );
-        return;
-    };
+        })
+        .with_context(|| {
+            format!(
+                "could not read current Windows user SID to restrict ACL on {}",
+                path.display()
+            )
+        })?;
     let ok = crate::child::command("icacls")
         .arg(path)
         .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(F)")])
@@ -305,12 +304,12 @@ pub(crate) fn restrict_windows_acl(path: &Path) {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
-    if !ok {
-        eprintln!(
-            "Warning: could not restrict NTFS permissions on {}; check its folder ACLs",
-            path.display()
-        );
-    }
+    ensure!(
+        ok,
+        "could not restrict NTFS permissions on {}; check its folder ACLs",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Named Win32 event shared between `serve --key-file` and `service uninstall`

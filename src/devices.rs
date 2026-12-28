@@ -197,6 +197,44 @@ pub fn show(json: bool, scan: bool) -> Result<()> {
     Ok(())
 }
 
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn suggest_peer<'a>(name: &str, devices: &'a [Device]) -> Option<&'a str> {
+    let q = name.to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    devices
+        .iter()
+        .filter_map(|p| {
+            let cand = p.name();
+            let cl = cand.to_ascii_lowercase();
+            let score = if cl.starts_with(&q) || q.starts_with(&cl) {
+                1
+            } else {
+                let d = edit_distance(&q, &cl);
+                if d <= 2 { d + 1 } else { return None }
+            };
+            Some((score, cand))
+        })
+        .min_by_key(|(s, _)| *s)
+        .map(|(_, cand)| cand)
+}
+
 fn lookup(name: &str, devices: &[Device]) -> Result<Ipv4Addr> {
     let name = name.trim_end_matches('.');
     let mut matches = devices.iter().filter(|p| {
@@ -204,9 +242,12 @@ fn lookup(name: &str, devices: &[Device]) -> Result<Ipv4Addr> {
             .iter()
             .any(|n| n.eq_ignore_ascii_case(name))
     });
-    let device = matches
-        .next()
-        .context("unknown device. Run jalantol devices")?;
+    let Some(device) = matches.next() else {
+        if let Some(hint) = suggest_peer(name, devices) {
+            anyhow::bail!("unknown device {name:?}. Did you mean {hint:?}? (Run jalantol devices)");
+        }
+        anyhow::bail!("unknown device. Run jalantol devices");
+    };
     ensure!(
         matches.next().is_none(),
         "ambiguous device name. Use its Tailscale IPv4 address"

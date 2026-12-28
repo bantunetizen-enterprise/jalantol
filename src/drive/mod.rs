@@ -153,6 +153,9 @@ pub enum Action {
         /// One version by its catalog number.
         #[arg(long)]
         version: Option<i64>,
+        /// Continue an interrupted restore into the same output folder, skipping verified files.
+        #[arg(long)]
+        resume: bool,
     },
     /// Restore the newest copy of every file a device uploaded, straight from
     /// Google Drive, when neither the catalog nor a recovery kit is left.
@@ -1040,10 +1043,11 @@ pub fn run(action: Action) -> Result<()> {
             snapshot,
             path,
             version,
+            resume,
         } => {
             let (google, vault) = signed_in(&base)?;
             let open = || Ok(vault.clone());
-            return catalog::restore_kit(
+            return catalog::restore_kit_resumable(
                 &input,
                 &output,
                 &*auth::key_or_stored(&base, "JALANTOL_RECOVERY_KEY", open)?
@@ -1055,6 +1059,7 @@ pub fn run(action: Action) -> Result<()> {
                     path,
                     version,
                 },
+                resume,
             );
         }
         Action::RestoreDrive {

@@ -134,8 +134,8 @@ function tinyWav() {
     await page.click("#viewMode");
     await page.waitForSelector("#rows:not(.grid-view)");
 
-    // Text preview shows file contents, Share link QR popover + Revoke, and Copy button.
-    await page.locator('#rows .item:has-text("readme.txt") .row-action').click();
+    // Text preview opens directly on row click (consistent with Grid view), with Download on .row-action.
+    await page.locator('#rows .item:has-text("readme.txt") .row').click();
     await page.waitForSelector("#previewModal[open]");
     await page.locator("#previewBody pre").getByText("hello from share ui").waitFor();
     assert(await page.locator("#previewCopy").isVisible());
@@ -149,7 +149,7 @@ function tinyWav() {
     await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
 
     // Markdown preview renders Formatted view by default, toggles to Raw, and highlights Find-in-file matches.
-    await page.locator('#rows .item:has-text("notes.md") .row-action').click();
+    await page.locator('#rows .item:has-text("notes.md") .row').click();
     await page.waitForSelector("#previewModal[open]");
     await page.locator("#previewBody .md-view h1").getByText("Release Notes").waitFor();
     await page.click('#previewBody button:has-text("Formatted")');
@@ -160,7 +160,7 @@ function tinyWav() {
     await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
 
     // JSON preview starts Pretty, toggles to Raw, and Find-in-file searches the active Raw text.
-    await page.locator('#rows .item:has-text("config.json") .row-action').click();
+    await page.locator('#rows .item:has-text("config.json") .row').click();
     await page.waitForSelector("#previewModal[open]");
     await page.click('#previewBody button:has-text("Pretty JSON")');
     await page.fill("#previewBody .find-bar input", "7433");
@@ -173,7 +173,7 @@ function tinyWav() {
     await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
 
     // CSV preview renders a sortable HTML table and toggles cleanly to raw text.
-    await page.locator('#rows .item:has-text("metrics.csv") .row-action').click();
+    await page.locator('#rows .item:has-text("metrics.csv") .row').click();
     await page.waitForSelector("#previewModal[open]");
     await page.waitForSelector("#previewBody table.csv-table");
     await page.locator("#previewBody table.csv-table td").getByText("alpha").waitFor();
@@ -188,13 +188,13 @@ function tinyWav() {
     await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
 
     // SVG preview safely falls back to a Blob URL rather than /stream/{ticket}.
-    await page.locator('#rows .item:has-text("icon.svg") .row-action').click();
+    await page.locator('#rows .item:has-text("icon.svg") .row').click();
     await page.waitForSelector("#previewModal[open]");
     await page.waitForSelector('#previewBody img[src^="blob:"]');
     await page.click("#previewClose");
 
     // Audio streaming via /stream/{ticket}, visualizer, Voice Boost, Timestamp, and Mini-Player playlist skipping.
-    await page.locator('#rows .item:has-text("a-tone.wav") .row-action').click();
+    await page.locator('#rows .item:has-text("a-tone.wav") .row').click();
     await page.waitForSelector("#previewModal[open]");
     await page.waitForSelector('#previewBody audio[src^="/stream/"]');
     await page.waitForSelector("#previewBody canvas.audio-viz");

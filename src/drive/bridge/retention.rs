@@ -66,8 +66,8 @@ fn inventory(db: &Connection, channel: &str, dest: &str, request: &Value) -> Res
         let mut refs = db.prepare("SELECT snap FROM members WHERE job=?")?;
         let mut eligible=db.prepare("SELECT json_extract(data,'$.done') FROM jobs WHERE id=? AND state='done'
         AND id NOT IN (SELECT job FROM archived) AND id NOT IN (SELECT replacement FROM repairs)
-        AND id NOT IN(SELECT job FROM invalid) AND json_extract(data,'$.remote') NOT IN (SELECT remote FROM pinned)
-        AND (json_extract(data,'$.original_name') IS NOT NULL OR json_extract(data,'$.remote') IN (SELECT remote FROM managed))")?;
+        AND id NOT IN(SELECT job FROM invalid) AND j_remote NOT IN (SELECT remote FROM live_pins)
+        AND (j_remote IN (SELECT remote FROM managed) OR json_extract(data,'$.original_name') IS NOT NULL)")?;
         for id in discard {
             let mut rows = refs.query([id])?;
             let mut held = false;

@@ -124,9 +124,21 @@ fn open_clean(target: &str) -> std::io::Result<()> {
         c.arg(target);
         c
     };
-    cmd.stdin(std::process::Stdio::null())
+    let child = cmd
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
+        .spawn()?;
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = std::thread::Builder::new()
+            .name("tray-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    drop(child);
+    Ok(())
 }

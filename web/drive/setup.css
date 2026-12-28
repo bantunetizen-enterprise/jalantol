@@ -12,6 +12,8 @@ aside>svg{margin:auto 0 var(--space-5);border-radius:var(--radius)}
 h1{margin:14px 0;font-size:clamp(var(--title),4.1vw,46px);line-height:1.05;letter-spacing:-2px}
 h2{margin:0;font-size:var(--text-lg);letter-spacing:-.4px}
 b{display:inline-grid;place-items:center;width:28px;height:28px;margin-right:6px;border-radius:50%;background:var(--soft);color:var(--accent);font-size:15px}
+b.done{background:var(--accent);color:var(--card)}
+#copyReport,#resumeKit{margin-top:var(--space-2);background:var(--card);border-color:var(--line)}
 .eyebrow{color:var(--accent);font-size:11px;font-weight:700;letter-spacing:2px}
 p,small{margin:var(--space-2) 0 var(--space-4);color:var(--hint);overflow-wrap:anywhere}
 small{display:block;margin:7px 0;font-size:12px}

@@ -185,7 +185,7 @@ fn write_private_new(path: &Path, data: &[u8]) -> Result<()> {
         // Restrict NTFS ACLs BEFORE writing private key bytes so inherited
         // permissions never briefly expose the key on disk.
         #[cfg(windows)]
-        crate::service::restrict_windows_acl(path);
+        crate::service::restrict_windows_acl(path)?;
         file.write_all(data)?;
         file.sync_all()?;
         Ok(())

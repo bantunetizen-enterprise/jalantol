@@ -650,6 +650,10 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Result<Resp
         .or_insert(HeaderValue::from_static("no-store"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
         header::CONTENT_SECURITY_POLICY,
         "default-src 'self'; img-src 'self' blob:; frame-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
             .parse()
@@ -896,7 +900,9 @@ async fn browser_download(
         return Err(DENIED);
     }
     crate::awake::touch();
-    stream(s, body.path, HeaderMap::new(), false).await
+    // Skip blocking up-to-1 GiB on-demand SHA-256 for browser form downloads
+    // (still serves cached digest headers when already known) for instant TTFB.
+    stream_inner(s, body.path, HeaderMap::new(), false, None, false, true).await
 }
 
 /// Safe inline media MIME type by extension (never returns HTML or JS).
@@ -1255,6 +1261,12 @@ fn open(s: &Share, rel: &str) -> Result<(std::fs::File, Stamp), Failure> {
     files::resolve(&s.root, rel).map_err(|_| INVALID)?;
     let file = s.dir.open(rel).map_err(|_| MISSING)?.into_std();
     let m = file.metadata().map_err(|_| IO_ERROR)?;
+    if m.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Path is a folder; use `jalantol sync` to download folders",
+        ));
+    }
     if !m.is_file() {
         return Err(INVALID);
     }

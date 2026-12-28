@@ -777,7 +777,7 @@ impl Hub {
         let mut q=db.prepare("SELECT id,data,finished FROM jobs j WHERE state='done' AND id NOT IN (SELECT job FROM archived)
             AND id NOT IN (SELECT job FROM invalid) AND id NOT IN(SELECT replacement FROM repairs)
             AND j_remote NOT IN(SELECT remote FROM live_pins)
-            AND (json_extract(data,'$.original_name') IS NOT NULL OR j_remote IN (SELECT remote FROM managed))
+            AND (j_remote IN (SELECT remote FROM managed) OR json_extract(data,'$.original_name') IS NOT NULL)
             AND EXISTS(SELECT 1 FROM jobs n WHERE n.j_path=j.j_path
             AND n.j_dest=j.j_dest AND n.id>j.id AND n.state='done'
             AND n.id NOT IN(SELECT job FROM invalid) LIMIT 1 OFFSET ?) ORDER BY id")?;
@@ -855,10 +855,12 @@ impl Hub {
     fn cloud_plan(&self, apply: bool, approved: &Value) -> Result<Value> {
         let tag = self.catalog_tag()?;
         let candidates = self
-            .db()
+            .reader()?
             .prepare(
                 "SELECT data FROM retired r WHERE at<=? AND remote NOT IN(SELECT remote FROM live_pins)
-                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=r.remote) ORDER BY at,remote LIMIT 100",
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=r.remote)
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_marker=r.remote)
+                 ORDER BY at,remote LIMIT 100",
             )?
             .query_map([now() - 86400], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -975,15 +977,18 @@ impl Hub {
         };
         let plan = if kind == "retention" {
             let p = self.prefs()?;
-            let mut db = self.db();
-            let tx = db.transaction()?;
-            let actual = Self::retention_plan(&tx, &p)?;
             if apply {
+                let mut db = self.db();
+                let tx = db.transaction()?;
+                let actual = Self::retention_plan(&tx, &p)?;
                 ensure!(actual == approved, "Catalog changed. Review again");
                 Self::prune(&tx, &actual)?;
+                tx.commit()?;
+                actual
+            } else {
+                let db = self.reader()?;
+                Self::retention_plan(&db, &p)?
             }
-            tx.commit()?;
-            actual
         } else {
             ensure!(kind == "cleanup", "Unknown action");
             self.cloud_plan(apply, &approved)?
@@ -1063,6 +1068,7 @@ pub(super) fn retention_cli(
         .prepare(
             "SELECT data FROM retired r WHERE at<=? AND remote NOT IN(SELECT remote FROM live_pins)
              AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=r.remote)
+             AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_marker=r.remote)
              ORDER BY at,remote LIMIT 100",
         )?
         .query_map([now() - 86400], |r| r.get::<_, String>(0))?
@@ -1183,7 +1189,7 @@ pub(super) fn vacuum_cli(dir: &std::path::Path, vault: &[u8; 32], device: &str) 
     let conn = catalog::open(dir, vault)?;
     catalog::integrity(&conn, true)?;
     members::collect(&conn)?;
-    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     drop(conn);
     let after = fs::metadata(&cat).map(|m| m.len()).unwrap_or(0);
     let saved = before.saturating_sub(after);

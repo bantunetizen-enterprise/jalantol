@@ -348,7 +348,7 @@ const heldFor = (j) =>
     .find((d) => d.device === j.device)
     ?.info?.held?.find((h) => h.dest === j.dest && (h.source || "") === (j.source || ""));
 function row(j) {
-  const start = '<div data-id="' + j.id + '" data-device="' + esc(j.device) + '" ';
+  const start = '<div data-id="' + esc(j.id) + '" data-device="' + esc(j.device) + '" ';
   const sub = "<small>" + esc(j.device) + " · " + esc(j.dest) + "</small>";
   const message = j.error ? "<small>" + esc(j.error) + "</small>" : "";
   if (tab === "Schedules")
@@ -539,7 +539,12 @@ function render() {
       ([k]) => k,
       ([, html]) => html,
       queue
-        ? '<div class="empty"><h3>Nothing in this view</h3><p>Select New upload to preview an approved folder.</p></div>'
+        ? (allJobs("history").length === 0
+            ? '<div class="empty"><h3>Nothing in this view</h3><p>First time here? Start in 3 quick steps: preview your first upload, add a daily schedule, then export a recovery kit.</p><div class="tools" style="justify-content:center;margin-top:10px">' +
+              button("source", "1. Preview first upload") +
+              button("backups", "2. Browse snapshots") +
+              '</div></div>'
+            : '<div class="empty"><h3>Nothing in this view</h3><p>Select New upload to preview an approved folder.</p></div>')
         : favorites
           ? '<p class="empty">No favorites on this page.</p>'
           : '<p class="empty">Nothing here yet.</p>',
@@ -758,6 +763,8 @@ $("reset").onclick = async () => {
   if ($("logSearch")) $("logSearch").value = "";
   if (typeof clearThumbnails === "function") clearThumbnails();
   if (typeof dropStorageCache === "function") dropStorageCache();
+  try { sessionStorage.removeItem("jtClear"); } catch {}
+  try { localStorage.removeItem("jtRecent"); } catch {}
   try {
     await api("lock", {}, { timeout: 10000 });
   } catch {

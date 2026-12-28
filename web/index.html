@@ -54,8 +54,10 @@
       <label for="key">Access key</label>
       <div class="key-field">
         <input id="key" type="password" autocomplete="off" autofocus required placeholder="Paste access key">
+        <button type="button" id="pasteKey" hidden aria-label="Paste access key from clipboard">Paste</button>
         <button type="button" id="toggleKey" aria-label="Show access key">Show</button>
       </div>
+      <details class="key-tip"><summary>Where do I find the access key?</summary><small>Look at the Jalantol window or terminal on <strong class="host"></strong> and copy the access key (or scan its Key QR code on your phone).</small></details>
       <p id="error" role="alert"></p>
       <button class="primary">Connect <svg class="icon"><use href="#arrow"/></svg></button>
     </form>
@@ -112,7 +114,8 @@
       </div>
       <div id="rows"></div>
       <footer class="bar" id="panelFoot"><span id="count"></span>
-        <span class="shortcuts" aria-hidden="true">Shortcuts: <code>/</code> search · <code>J</code>/<code>K</code> navigate · <code>Enter</code> open · <code>Backspace</code> up · <code>Ctrl+V</code> paste · <code>Esc</code> close</span>
+        <span class="shortcuts" aria-hidden="true">Shortcuts: <code>/</code> search · <code>J</code>/<code>K</code> navigate · <code>Enter</code> open · <code>Backspace</code> up · <code>?</code> all</span>
+        <button type="button" id="helpBtn" class="tiny-link" title="Keyboard shortcuts (?)">?</button>
         <div id="pages" hidden>
           <button id="previous">Previous</button><button id="next">Next</button>
         </div>
@@ -174,6 +177,24 @@
     </div>
     <div id="guestQrBox" class="guest-qr" hidden></div>
     <div id="previewBody"></div>
+  </dialog>
+  <dialog id="helpModal" aria-labelledby="helpTitle">
+    <div class="bar preview-head">
+      <strong id="helpTitle">Keyboard shortcuts</strong>
+      <button type="button" id="helpClose">Close</button>
+    </div>
+    <div class="note-body help-grid">
+      <div><code>/</code><span>Search this folder</span></div>
+      <div><code>J</code> / <code>K</code><span>Move selection down / up</span></div>
+      <div><code>Enter</code><span>Open folder or preview file</span></div>
+      <div><code>Backspace</code><span>Go up to parent folder</span></div>
+      <div><code>Ctrl+V</code><span>Paste image to upload or text as note</span></div>
+      <div><code>←</code> / <code>→</code><span>Previous / next file in preview</span></div>
+      <div><code>Ctrl+F</code><span>Find inside text, JSON, Markdown, or CSV</span></div>
+      <div><code>R</code> / <code>+</code> / <code>-</code><span>Rotate or zoom image preview</span></div>
+      <div><code>Space</code><span>Play / pause audio or video preview</span></div>
+      <div><code>Esc</code><span>Close dialog or clear selection</span></div>
+    </div>
   </dialog>
   <dialog id="noteModal" aria-labelledby="noteTitle">
     <form id="noteForm">

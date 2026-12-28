@@ -196,18 +196,20 @@ function storagePanel(){
 }
 async function compareCopies(f){
   const items=inventory.filter(x=>x.hash===f.hash).slice(0,20);
+  const ctl=new AbortController();
+  $("dialog").addEventListener("close",()=>ctl.abort(),{once:true});
   modal("Compare matching files",'<small>Same SHA-256 · '+esc(f.hash)+'</small><div class="st-compare">'+items.map((x,i)=>
     '<article><div id="sample'+i+'"></div><strong>'+esc(x.path)+'</strong><small>'+esc(x.device+" / "+x.dest)+' · '+bytes(x.size)+'</small><small>'+date(x.finished)+' · '+(x.remote===f.remote?"Same Drive object":"Separate Drive object")+'</small></article>').join("")+'</div><small>Up to 20 copies. Thumbnails require matching local images up to 512 KiB.</small>',"Done",async()=>{});
   await pool(items, 4, async (x, i) => {
-    if(!$("dialog").open)return;
+    if(ctl.signal.aborted || !$("dialog").open)return;
     if(!/\.(png|jpe?g|webp)$/i.test(x.path) || x.size>524288)return;
     const target=$("sample"+i);
     if(!target || !target.isConnected)return;
     try{
-      const {src}=await api("thumb",{device:x.device,id:x.id});
-      if(!$("dialog").open || !target.isConnected)return;
+      const {src}=await api("thumb",{device:x.device,id:x.id},{signal:ctl.signal});
+      if(ctl.signal.aborted || !$("dialog").open || !target.isConnected)return;
       const img=new Image();img.alt=x.path;img.decoding="async";img.src=src;target.replaceChildren(img);
-    }catch{if(target.isConnected)target.textContent="Preview unavailable";}
+    }catch{if(!ctl.signal.aborted && target.isConnected)target.textContent="Preview unavailable";}
   });
 }
 $("rows").addEventListener("click",run(async e=>{

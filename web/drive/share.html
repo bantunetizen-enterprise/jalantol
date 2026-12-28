@@ -16,6 +16,12 @@
 <h2><b>1</b> Choose a folder</h2>
 <label for="folder">Folder to share</label><div class="path"><input id="folder" readonly placeholder="Choose the folder to share"><button id="choose">Browse</button></div>
 <h2><b>2</b> Choose access</h2>
+<div id="shareRecipes" class="recipe-bar" role="group" aria-label="Quick share recipes">
+  <small>Quick recipes:</small>
+  <button type="button" data-recipe="send">Quick send (2h read-only)</button>
+  <button type="button" data-recipe="inbox">Collect files (drop inbox)</button>
+  <button type="button" data-recipe="sync">Sync with another PC</button>
+</div>
 <label class="check"><input type="checkbox" id="tailscale">Reachable from my Tailscale devices</label>
 <small>Off: only this computer can open the share, which is handy for a first try.</small>
 <small id="firewall" hidden>Windows may ask whether Jalantol can use the network. Choose <strong>Allow</strong> for private networks, or your other devices cannot connect.</small>

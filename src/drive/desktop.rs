@@ -28,6 +28,10 @@ pub fn gpu_busy(limit: u8) -> bool {
     if limit == 0 {
         return false;
     }
+    static MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if MISSING.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, u8)>> = std::sync::Mutex::new(None);
     let max_util = {
         let guard = CACHE.lock().unwrap();
@@ -37,20 +41,24 @@ pub fn gpu_busy(limit: u8) -> bool {
             return util >= limit;
         }
         drop(guard);
-        let util = command("nvidia-smi")
+        let util = match command("nvidia-smi")
             .args([
                 "--query-gpu=utilization.gpu",
                 "--format=csv,noheader,nounits",
             ])
             .output()
-            .ok()
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter_map(|v| v.trim().parse::<u8>().ok())
-                    .max()
-            })
-            .unwrap_or(0);
+        {
+            Ok(o) => String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|v| v.trim().parse::<u8>().ok())
+                .max()
+                .unwrap_or(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                MISSING.store(true, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+            Err(_) => 0,
+        };
         *CACHE.lock().unwrap() = Some((std::time::Instant::now(), util));
         util
     };
@@ -60,32 +68,40 @@ pub fn gpu_busy(limit: u8) -> bool {
 /// folder names never become part of a script. `warn` shows a warning icon.
 fn notify(text: &str, warn: bool) {
     #[cfg(target_os = "macos")]
-    let _ = command("osascript")
-        .env("JT_NOTE", text)
-        .args([
-            "-e",
-            // A warning also plays the alert sound.
-            if warn {
-                r#"display notification (system attribute "JT_NOTE") with title "Jalantol" sound name "Basso""#
-            } else {
-                r#"display notification (system attribute "JT_NOTE") with title "Jalantol""#
-            },
-        ])
-        .status();
+    reap(
+        command("osascript")
+            .env("JT_NOTE", text)
+            .args([
+                "-e",
+                // A warning also plays the alert sound.
+                if warn {
+                    r#"display notification (system attribute "JT_NOTE") with title "Jalantol" sound name "Basso""#
+                } else {
+                    r#"display notification (system attribute "JT_NOTE") with title "Jalantol""#
+                },
+            ])
+            .spawn(),
+    );
     #[cfg(target_os = "linux")]
-    let _ = command("notify-send")
-        .args(if warn {
-            ["-u", "critical"]
-        } else {
-            ["-u", "normal"]
-        })
-        .args(["Jalantol", text])
-        .status();
+    reap(
+        command("notify-send")
+            .args(if warn {
+                ["-u", "critical"]
+            } else {
+                ["-u", "normal"]
+            })
+            .args(["Jalantol", text])
+            .spawn(),
+    );
     #[cfg(windows)]
     {
+        static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
         let text = text.to_owned();
         let icon = if warn { "Warning" } else { "Information" };
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("notify".into())
             .spawn(move || {
                 let _ = command("powershell.exe")
@@ -98,7 +114,11 @@ fn notify(text: &str, warn: bool) {
                         r#"Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::($env:JT_ICON); $n.Visible=$true; $n.ShowBalloonTip(8000,'Jalantol',$env:JT_NOTE,$(if($env:JT_ICON -eq 'Warning'){2}else{1})); Start-Sleep 9; $n.Dispose()"#,
                     ])
                     .status();
+                IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
             });
+        if spawned.is_err() {
+            IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let _ = (text, warn);

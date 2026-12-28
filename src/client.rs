@@ -951,18 +951,33 @@ impl Peer {
             );
             return Ok(());
         }
+        let show_mtime = sort == "modified";
         let (mut files_n, mut dirs_n, mut total_bytes) = (0usize, 0usize, 0u64);
         for e in list.entries {
+            let mtime_col = if show_mtime {
+                let ts = e
+                    .modified
+                    .and_then(|s| chrono::DateTime::from_timestamp(s as i64, 0))
+                    .map(|dt| {
+                        dt.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "                ".into());
+                format!("{ts}  ")
+            } else {
+                String::new()
+            };
             if e.dir {
                 dirs_n += 1;
-                println!("{:>12}  {}/", "<DIR>", e.path)
+                println!("{:>12}  {mtime_col}{}/", "<DIR>", e.path)
             } else {
                 files_n += 1;
                 total_bytes = total_bytes.saturating_add(e.size);
                 if human {
-                    println!("{:>12}  {}", size(e.size), e.path)
+                    println!("{:>12}  {mtime_col}{}", size(e.size), e.path)
                 } else {
-                    println!("{:>12}  {}", e.size, e.path)
+                    println!("{:>12}  {mtime_col}{}", e.size, e.path)
                 }
             }
         }
@@ -1172,6 +1187,7 @@ impl Peer {
         } else {
             None
         };
+        let started = Instant::now();
         self.download_with_progress(
             path,
             &dest,
@@ -1182,7 +1198,20 @@ impl Peer {
             &cache,
             show_progress,
         )?;
-        println!("Saved {}", dest.display());
+        let elapsed = started.elapsed().as_secs_f64();
+        let bytes = size.or_else(|| dest.metadata().ok().map(|m| m.len()));
+        if let Some(b) = bytes.filter(|&b| b > 0 && elapsed >= 0.05) {
+            let rate = (b as f64 / elapsed.max(0.001)) as u64;
+            println!(
+                "Saved {} ({} in {:.1} s, {}/s)",
+                dest.display(),
+                crate::client::size(b),
+                elapsed,
+                crate::client::size(rate),
+            );
+        } else {
+            println!("Saved {}", dest.display());
+        }
         Ok(())
     }
 
@@ -1671,8 +1700,21 @@ impl Peer {
             println!("Unchanged {path}");
             return Ok(());
         }
+        let started = Instant::now();
+        let file_len = file.metadata().ok().map(|m| m.len());
         self.upload_with_progress(file, path, &hash, old.as_deref(), show)?;
-        println!("Sent {path}");
+        let elapsed = started.elapsed().as_secs_f64();
+        if let Some(b) = file_len.filter(|&b| b > 0 && elapsed >= 0.05) {
+            let rate = (b as f64 / elapsed.max(0.001)) as u64;
+            println!(
+                "Sent {path} ({} in {:.1} s, {}/s)",
+                size(b),
+                elapsed,
+                size(rate),
+            );
+        } else {
+            println!("Sent {path}");
+        }
         Ok(())
     }
 
@@ -2415,10 +2457,18 @@ impl Peer {
                         )
                     } else {
                         if !json_out {
+                            let lmeta = local_meta.get(path).copied();
+                            let rmeta = remote_meta.get(path).copied();
+                            let newer =
+                                match (lmeta.and_then(|(_, t)| t), rmeta.and_then(|(_, t)| t)) {
+                                    (Some(lt), Some(rt)) if lt > rt => " · local newer",
+                                    (Some(lt), Some(rt)) if rt > lt => " · remote newer",
+                                    _ => "",
+                                };
                             println!(
-                                "CONFLICT  {path}  (local: {} · remote: {}; both versions kept)",
-                                fmt_meta(local_meta.get(path).copied()),
-                                fmt_meta(remote_meta.get(path).copied()),
+                                "CONFLICT  {path}  (local: {} · remote: {}{newer}; both versions kept)",
+                                fmt_meta(lmeta),
+                                fmt_meta(rmeta),
                             );
                         }
                         conflicts += 1;
@@ -2547,6 +2597,16 @@ impl Peer {
                 let _ = files::empty_trash_ambient(root, files::TRASH_DAYS);
             }
         }
+        let send_bytes: u64 = jobs
+            .iter()
+            .filter(|j| j.push)
+            .map(|j| j.size)
+            .fold(0u64, u64::saturating_add);
+        let receive_bytes: u64 = jobs
+            .iter()
+            .filter(|j| !j.push)
+            .map(|j| j.size)
+            .fold(0u64, u64::saturating_add);
         if json_out {
             let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before_moved);
             println!(
@@ -2556,6 +2616,8 @@ impl Peer {
                     "dry_run": dry,
                     "sent": sent,
                     "received": received,
+                    "send_bytes": send_bytes,
+                    "receive_bytes": receive_bytes,
                     "deleted": deletions.len(),
                     "conflicts": conflict_paths,
                     "failures": failures,
@@ -2582,6 +2644,12 @@ impl Peer {
             if !failures.is_empty() {
                 summary += &format!(", {} failed", failures.len());
             }
+            if dry && send_bytes.saturating_add(receive_bytes) > 0 {
+                summary += &format!(
+                    " ({} total)",
+                    size(send_bytes.saturating_add(receive_bytes))
+                );
+            }
             println!("{summary}");
         }
         allowed?;
@@ -2591,8 +2659,18 @@ impl Peer {
             count(failures.len(), "failed transfer", "failed transfers")
         );
         if !dry && conflicts > 0 {
+            let example = conflict_paths
+                .first()
+                .map(|p| {
+                    if conflicts == 1 {
+                        format!("--keep-local \"{p}\" or --keep-remote \"{p}\"")
+                    } else {
+                        format!("--keep-local \"{p}\" / --keep-remote \"{p}\" (or \".\" for all)")
+                    }
+                })
+                .unwrap_or_else(|| "--keep-local PATH or --keep-remote PATH".into());
             return Err(Conflicts(format!(
-                "{} to resolve: make both versions the same, keep both under different names, or choose one with --keep-local PATH or --keep-remote PATH, then sync again",
+                "{} to resolve: make both versions the same, keep both under different names, or choose one with {example}, then sync again",
                 count(conflicts, "conflict", "conflicts")
             ))
             .into());
@@ -2809,6 +2887,7 @@ impl Peer {
         } else {
             self.run(root, &jobs, cache, json_out, |_| {})
         };
+        let total_bytes: u64 = jobs.iter().map(|j| j.size).fold(0u64, u64::saturating_add);
         if json_out {
             let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before_moved);
             println!(
@@ -2817,6 +2896,7 @@ impl Peer {
                     "mode": if push { "push" } else { "pull" },
                     "dry_run": dry_run,
                     "copied": if dry_run { jobs.len() } else { jobs.len() - failures.len() },
+                    "total_bytes": total_bytes,
                     "identical": same,
                     "skipped": skipped,
                     "failures": failures,
@@ -2834,6 +2914,9 @@ impl Peer {
             summary += &format!(", {same} identical, {skipped} skipped");
             if !failures.is_empty() {
                 summary += &format!(", {} failed", failures.len());
+            }
+            if dry_run && total_bytes > 0 {
+                summary += &format!(" ({} total)", size(total_bytes));
             }
             println!("{summary}");
             if skipped > 0 && !replace {

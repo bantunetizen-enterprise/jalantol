@@ -11,7 +11,8 @@ let lastPickIdx = -1, kbIdx = -1;
 let lastListEtag = { query: '', etag: '' };
 let lastRenderedQuery = '';
 const waveCache = new Map();
-let sseAbort = null;
+let sseAbort = null, dirtyWhileHidden = false, arrivedPath = '', arrivedTimer = null;
+const prefersReducedMotion = () => !!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
 const canRecordVoice = () => !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
 const WAVE_MAX_BYTES = 4 * 1024 * 1024;
@@ -132,15 +133,28 @@ function startShareEvents() {
             try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
             if (ev.kind === 'upload' || ev.kind === 'trash' || ev.kind === 'refresh') {
               lastListEtag = { query: '', etag: '' };
+              if (document.hidden) {
+                dirtyWhileHidden = true;
+                if (ev.kind === 'upload' && ev.path) arrivedPath = ev.path;
+                continue;
+              }
               const busyUi = el('upload')?.disabled || listing?.drop_only
                 || el('previewModal')?.open || el('noteModal')?.open || el('voiceModal')?.open
                 || picked.size > 0 || document.activeElement === el('filter');
               if (ev.kind === 'upload' && ev.path) {
+                arrivedPath = ev.path;
+                clearTimeout(arrivedTimer);
+                arrivedTimer = setTimeout(() => { arrivedPath = ''; }, 6000);
                 flashStatus(
                   busyUi
                     ? 'New file arrived: ' + ev.path.split('/').pop() + ' — click Refresh to update.'
-                    : 'New file arrived: ' + ev.path.split('/').pop(),
-                  4500,
+                    : 'New file arrived: ' + ev.path.split('/').pop() + ' — click to preview',
+                  5500,
+                  () => {
+                    const hit = listing?.entries?.find(e => e.path === ev.path);
+                    const k = hit && previewKind(hit);
+                    if (hit && k) openPreview(hit, k);
+                  },
                 );
               }
               if (!busyUi) {
@@ -196,11 +210,18 @@ function updateModeText() {
   }
   el('mode').textContent = parts.join(' · ');
 }
-function flashStatus(text, ms = 3500) {
+function flashStatus(text, ms = 3500, onClick = null) {
   clearTimeout(statusTimer);
-  el('status').textContent = text;
+  const node = el('status');
+  node.textContent = text;
+  node.classList.toggle('clickable', !!onClick);
+  node.onclick = onClick ? () => { node.onclick = null; node.classList.remove('clickable'); onClick(); } : null;
   statusTimer = setTimeout(() => {
-    if (el('status').textContent === text) el('status').textContent = '';
+    if (node.textContent === text) {
+      node.textContent = '';
+      node.onclick = null;
+      node.classList.remove('clickable');
+    }
   }, ms);
 }
 const dates = new Intl.DateTimeFormat(undefined, {dateStyle:'medium',timeStyle:'short'});
@@ -826,8 +847,10 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
   const cacheKey = `${filePath}:${fileSize}`;
   const canvas = document.createElement('canvas');
   canvas.className = 'audio-wave';
-  canvas.width = 540;
-  canvas.height = 58;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = 540, cssH = 58;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
   canvas.tabIndex = 0;
   canvas.setAttribute('role', 'slider');
   canvas.setAttribute('aria-label', 'Audio seek bar');
@@ -838,12 +861,13 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
   canvas.hidden = true;
   container.append(canvas);
   const g = canvas.getContext('2d');
+  g.scale(dpr, dpr);
   let peaks = waveCache.get(cacheKey) || null;
   let lastDrawPx = -1, lastTheme = null, cachedAccent = '#096848', cachedTrack = '#cdd7d2';
   const renderWave = (force = false) => {
     if (!peaks || !canvas.isConnected) return;
     const pct = audioEl.duration ? Math.min(1, Math.max(0, audioEl.currentTime / audioEl.duration)) : 0;
-    const px = Math.round(pct * canvas.width);
+    const px = Math.round(pct * cssW);
     const theme = themeKey();
     if (!force && px === lastDrawPx && theme === lastTheme) return;
     lastDrawPx = px;
@@ -854,13 +878,13 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
       cachedTrack = cs.getPropertyValue('--line').trim() || '#cdd7d2';
     }
     canvas.hidden = false;
-    g.clearRect(0, 0, canvas.width, canvas.height);
+    g.clearRect(0, 0, cssW, cssH);
     canvas.setAttribute('aria-valuenow', String(Math.round(pct * 100)));
-    const w = canvas.width / peaks.length;
+    const w = cssW / peaks.length;
     for (let i = 0; i < peaks.length; i++) {
-      const h = Math.max(4, peaks[i] * (canvas.height - 8));
+      const h = Math.max(4, peaks[i] * (cssH - 8));
       g.fillStyle = (i / peaks.length) <= pct ? cachedAccent : cachedTrack;
-      g.fillRect(i * w + 1, (canvas.height - h) / 2, Math.max(2, w - 2), h);
+      g.fillRect(i * w + 1, (cssH - h) / 2, Math.max(2, w - 2), h);
     }
   };
   canvas.addEventListener('pointerdown', e => {
@@ -946,12 +970,17 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
 }
 function attachAudioVisualizer(audioEl, container) {
   if (!window.AudioContext) return null;
+  const reduced = prefersReducedMotion();
   const canvas = document.createElement('canvas');
   canvas.className = 'audio-viz';
-  canvas.width = 480;
-  canvas.height = 48;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = 480, cssH = 48;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  if (reduced) canvas.hidden = true;
   container.append(canvas);
   const g = canvas.getContext('2d');
+  g.scale(dpr, dpr);
   let vizTheme = null, accent = '#096848';
   let ctx = null, analyser = null, data = null, hp = null, presence = null, comp = null, raf = 0, alive = true, boostWanted = false;
   const applyBoost = () => {
@@ -986,34 +1015,35 @@ function attachAudioVisualizer(audioEl, container) {
     } catch { ctx = null; }
   };
   const paintBars = () => {
-    if (!data) return;
+    if (!data || reduced) return;
     const curTheme = themeKey();
     if (curTheme !== vizTheme) {
       vizTheme = curTheme;
       accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
     }
-    g.clearRect(0, 0, canvas.width, canvas.height);
+    g.clearRect(0, 0, cssW, cssH);
     const bars = 40, step = Math.max(1, Math.floor(data.length / bars));
-    const w = canvas.width / bars;
+    const w = cssW / bars;
     g.fillStyle = accent;
     for (let i = 0; i < bars; i++) {
       const v = data[i * step] / 255;
-      const h = Math.max(3, v * (canvas.height - 6));
-      g.fillRect(i * w + 2, (canvas.height - h) / 2, Math.max(2, w - 4), h);
+      const h = Math.max(3, v * (cssH - 6));
+      g.fillRect(i * w + 2, (cssH - h) / 2, Math.max(2, w - 4), h);
     }
   };
   const drawFrame = () => {
-    if (!alive || !analyser || !data || audioEl.paused || document.hidden) { raf = 0; return; }
+    if (reduced || !alive || !analyser || !data || audioEl.paused || document.hidden) { raf = 0; return; }
     analyser.getByteFrequencyData(data);
     paintBars();
     raf = requestAnimationFrame(drawFrame);
   };
   audioEl.addEventListener('play', () => {
     if (!alive) return;
+    if (reduced && !boostWanted) return;
     ensureChain();
     if (!ctx) return;
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-    if (!raf) raf = requestAnimationFrame(drawFrame);
+    if (!reduced && !raf) raf = requestAnimationFrame(drawFrame);
   });
   const onVis = () => {
     if (alive && analyser && !audioEl.paused && !document.hidden && !raf) {
@@ -1268,6 +1298,13 @@ async function createGuestLink(file, fileName, maxDownloads = null, replacePrev 
     copyBtn.type = 'button';
     copyBtn.textContent = 'Copy link';
     copyBtn.onclick = async () => { await copyText(link); flashStatus('Link copied.'); };
+    if (typeof navigator.share === 'function') {
+      const shareBtn = document.createElement('button');
+      shareBtn.type = 'button';
+      shareBtn.textContent = 'Share…';
+      shareBtn.onclick = () => navigator.share({ title: fileName, url: link }).catch(() => {});
+      acts.append(shareBtn);
+    }
     const onceBtn = document.createElement('button');
     onceBtn.type = 'button';
     onceBtn.textContent = maxDownloads === 1 ? 'Multi-use (1h)' : '1-time link';
@@ -1474,7 +1511,7 @@ function renderMarkdownDom(text) {
   return wrap;
 }
 function attachFindInPre(pre, rawText, actions) {
-  let currentText = rawText;
+  let currentText = rawText, currentLower = rawText.toLowerCase();
   const bar = document.createElement('span');
   bar.className = 'find-bar';
   const input = document.createElement('input');
@@ -1496,6 +1533,7 @@ function attachFindInPre(pre, rawText, actions) {
     count.textContent = `${curIdx + 1}/${marks.length}`;
   };
   const apply = () => {
+    if (!pre.isConnected) return;
     const q = input.value;
     marks = []; curIdx = -1;
     if (!q || q.length < 1) {
@@ -1504,10 +1542,10 @@ function attachFindInPre(pre, rawText, actions) {
       prevBtn.hidden = nextBtn.hidden = true;
       return;
     }
-    const lower = currentText.toLowerCase(), ql = q.toLowerCase();
+    const ql = q.toLowerCase();
     const frag = document.createDocumentFragment();
     let pos = 0, idx, found = 0;
-    while ((idx = lower.indexOf(ql, pos)) !== -1 && found < 500) {
+    while ((idx = currentLower.indexOf(ql, pos)) !== -1 && found < 500) {
       if (idx > pos) frag.append(currentText.slice(pos, idx));
       const m = document.createElement('mark');
       m.className = 'hit';
@@ -1524,7 +1562,7 @@ function attachFindInPre(pre, rawText, actions) {
     else count.textContent = '0/0';
   };
   let findTimer;
-  input.oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(apply, 120); };
+  input.oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(apply, currentText.length > 100000 ? 220 : 120); };
   input.onkeydown = e => {
     if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); jump(e.shiftKey ? -1 : 1); }
   };
@@ -1535,7 +1573,7 @@ function attachFindInPre(pre, rawText, actions) {
   return {
     bar,
     reset: () => { clearTimeout(findTimer); input.value = ''; apply(); },
-    setText: (nextText) => { clearTimeout(findTimer); currentText = nextText; apply(); },
+    setText: (nextText) => { clearTimeout(findTimer); currentText = nextText; currentLower = nextText.toLowerCase(); apply(); },
   };
 }
     if (kind === 'text') {
@@ -1568,19 +1606,19 @@ function attachFindInPre(pre, rawText, actions) {
           const hr = document.createElement('tr');
           const tbody = document.createElement('tbody');
           const colCount = Math.max(...csvRows.map(r => r.length));
-          let dataRows = csvRows.slice(1);
+          let rowItems = csvRows.slice(1).map(row => {
+            const tr = document.createElement('tr');
+            for (let c = 0; c < colCount; c++) {
+              const td = document.createElement('td');
+              td.textContent = row[c] ?? '';
+              tr.append(td);
+            }
+            return { row, tr };
+          });
           let sortCol = -1, sortAsc = true;
           const renderBody = () => {
             const frag = document.createDocumentFragment();
-            for (const row of dataRows) {
-              const tr = document.createElement('tr');
-              for (let c = 0; c < colCount; c++) {
-                const td = document.createElement('td');
-                td.textContent = row[c] ?? '';
-                tr.append(td);
-              }
-              frag.append(tr);
-            }
+            for (const item of rowItems) frag.append(item.tr);
             tbody.replaceChildren(frag);
           };
           const headers = csvRows[0].map((h, colIdx) => {
@@ -1591,8 +1629,8 @@ function attachFindInPre(pre, rawText, actions) {
             th.onclick = () => {
               sortAsc = sortCol === colIdx ? !sortAsc : true;
               sortCol = colIdx;
-              dataRows = dataRows.slice().sort((a, b) => {
-                const va = (a[colIdx] ?? '').trim(), vb = (b[colIdx] ?? '').trim();
+              rowItems = rowItems.slice().sort((x, y) => {
+                const va = (x.row[colIdx] ?? '').trim(), vb = (y.row[colIdx] ?? '').trim();
                 const na = Number(va), nb = Number(vb);
                 const cmp = (va !== '' && vb !== '' && !Number.isNaN(na) && !Number.isNaN(nb))
                   ? na - nb
@@ -1702,12 +1740,19 @@ function attachFindInPre(pre, rawText, actions) {
         const audio = document.createElement('audio');
         audio.src = previewUrl;
         audio.controls = true;
-        el('previewBody').replaceChildren(audio);
+        audio.addEventListener('play', () => { try { el('miniAudio')?.pause(); } catch {} });
+        const box = document.createElement('div');
+        box.append(audio);
+        el('previewBody').replaceChildren(box);
+        box.append(buildMediaControls(audio, fileName, null, false, file.path));
+        attachMediaSession(fileName, audio);
       } else if (kind === 'video') {
         const video = document.createElement('video');
         video.src = previewUrl;
         video.controls = true;
-        el('previewBody').replaceChildren(video);
+        video.addEventListener('play', () => { try { el('miniAudio')?.pause(); } catch {} });
+        el('previewBody').replaceChildren(video, buildMediaControls(video, fileName, null, false, file.path));
+        attachMediaSession(fileName, video);
       } else {
         renderImagePreview(el('previewBody'), previewUrl, file);
         if (slideshowActive) scheduleNextSlide(seq);
@@ -1762,18 +1807,21 @@ function renderCategories() {
     }
   }
   const present = Object.entries(counts).filter(([, c]) => c > 0);
-  if (present.length < 2) {
+  const audioFiles = listing.entries.filter(f => !f.dir && previewKind(f) === 'audio');
+  if (present.length < 2 && audioFiles.length < 2) {
     catFilter = 'all';
     bar.hidden = true;
     return;
   }
   if (catFilter !== 'all' && !counts[catFilter]) catFilter = 'all';
   const labels = { images: 'Images', docs: 'Docs', media: 'Media', other: 'Other' };
-  const pills = [
-    ['all', 'All (' + listing.entries.length + ')'],
-    ...present.map(([k, c]) => [k, `${labels[k]} (${c} · ${size(bytes[k])})`]),
-  ];
-  bar.replaceChildren(...pills.map(([id, text]) => {
+  const pills = present.length >= 2
+    ? [
+        ['all', 'All (' + listing.entries.length + ')'],
+        ...present.map(([k, c]) => [k, `${labels[k]} (${c} · ${size(bytes[k])})`]),
+      ]
+    : [];
+  const nodes = pills.map(([id, text]) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'cat-pill' + (catFilter === id ? ' active' : '');
@@ -1781,15 +1829,52 @@ function renderCategories() {
     b.setAttribute('aria-pressed', String(catFilter === id));
     b.onclick = () => { catFilter = id; draw(); };
     return b;
-  }));
-  bar.hidden = false;
+  });
+  if (audioFiles.length >= 2 && el('miniPlayer') && el('miniAudio')) {
+    const playAll = document.createElement('button');
+    playAll.type = 'button';
+    playAll.className = 'cat-pill play-all';
+    playAll.textContent = `▶ Play audio (${audioFiles.length})`;
+    playAll.title = 'Queue all audio tracks in the bottom mini-player';
+    playAll.onclick = async () => {
+      miniQueue = audioFiles.map(f => f.path);
+      const first = audioFiles[0];
+      const url = await issueMediaUrl(first.path).catch(() => null);
+      if (url) startMiniTrack(first.path, first.path.split('/').pop(), url, 0, el('miniAudio')?.playbackRate || 1, true);
+    };
+    nodes.push(playAll);
+  }
+  bar.replaceChildren(...nodes);
+  bar.hidden = !nodes.length;
 }
 let thumbObserver = null, thumbAbort = null;
 const thumbQueue = [];
 const activeThumbImgs = new Set();
+const thumbBlobUrls = new Set();
 let thumbActive = 0;
 const THUMB_MAX = 4;
 const THUMB_MAX_BYTES = 8 * 1024 * 1024;
+const THUMB_DOWNSCALE_MIN = 128 * 1024;
+async function downscaleThumb(url, signal) {
+  if (typeof createImageBitmap !== 'function') return url;
+  const res = await fetch(url, { signal });
+  if (!res.ok || signal?.aborted) return url;
+  const blob = await res.blob();
+  if (signal?.aborted) return url;
+  const bmp = await createImageBitmap(blob, { resizeWidth: 360, resizeQuality: 'medium' });
+  try {
+    const c = document.createElement('canvas');
+    c.width = bmp.width; c.height = bmp.height;
+    c.getContext('2d').drawImage(bmp, 0, 0);
+    const small = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.82));
+    if (!small || signal?.aborted) return url;
+    const objUrl = URL.createObjectURL(small);
+    thumbBlobUrls.add(objUrl);
+    return objUrl;
+  } finally {
+    bmp.close?.();
+  }
+}
 function pumpThumbs() {
   while (thumbActive < THUMB_MAX && thumbQueue.length) {
     const job = thumbQueue.shift();
@@ -1797,8 +1882,12 @@ function pumpThumbs() {
     const ctrl = thumbAbort;
     thumbActive++;
     issueMediaUrl(job.path, ctrl?.signal)
-      .then(url => {
+      .then(async url => {
         if (!url || !job.img.isConnected || ctrl?.signal.aborted) return;
+        const srcUrl = job.size >= THUMB_DOWNSCALE_MIN
+          ? await downscaleThumb(url, ctrl?.signal).catch(() => url)
+          : url;
+        if (!job.img.isConnected || ctrl?.signal.aborted) return;
         return new Promise(done => {
           let settled = false;
           const finish = () => {
@@ -1817,7 +1906,7 @@ function pumpThumbs() {
           ctrl?.signal.addEventListener('abort', onAbort, { once: true });
           job.img.addEventListener('load', finish, { once: true });
           job.img.addEventListener('error', finish, { once: true });
-          job.img.src = url;
+          job.img.src = srcUrl;
         });
       })
       .catch(() => {})
@@ -1829,6 +1918,8 @@ function resetThumbQueue() {
   thumbAbort = new AbortController();
   for (const img of activeThumbImgs) img.removeAttribute('src');
   activeThumbImgs.clear();
+  for (const u of thumbBlobUrls) URL.revokeObjectURL(u);
+  thumbBlobUrls.clear();
   thumbObserver?.disconnect();
   thumbObserver = null;
   thumbQueue.length = 0;
@@ -1838,7 +1929,7 @@ function clearThumbs() {
   ticketCache.clear();
   ticketPending.clear();
 }
-function observeThumb(img, path) {
+function observeThumb(img, path, fileSize = 0) {
   img.onerror = () => { ticketCache.delete(path); };
   if (!thumbObserver && window.IntersectionObserver) {
     thumbObserver = new IntersectionObserver(entries => {
@@ -1846,15 +1937,17 @@ function observeThumb(img, path) {
         if (!e.isIntersecting) continue;
         thumbObserver.unobserve(e.target);
         const p = e.target.dataset.thumb;
+        const sz = Number(e.target.dataset.thumbSize || 0);
         if (!p || !key) continue;
-        thumbQueue.push({ img: e.target, path: p });
+        thumbQueue.push({ img: e.target, path: p, size: sz });
       }
       pumpThumbs();
     }, { rootMargin: '200px' });
   }
   img.dataset.thumb = path;
+  img.dataset.thumbSize = String(fileSize || 0);
   if (thumbObserver) thumbObserver.observe(img);
-  else { thumbQueue.push({ img, path }); pumpThumbs(); }
+  else { thumbQueue.push({ img, path, size: fileSize || 0 }); pumpThumbs(); }
 }
 function renderCompBar() {
   const bar = el('compBar');
@@ -1930,7 +2023,7 @@ function draw() {
     // Search results from subfolders show where they are.
     const name = current ? file.path.slice(current.length + 1) : file.path;
     const item = document.createElement('div');
-    item.className = 'item';
+    item.className = 'item' + (arrivedPath && file.path === arrivedPath ? ' just-arrived' : '');
     item.dataset.dir = file.dir ? '1' : '0';
     if (file.dir && listing.write) bindDropTarget(item, file.path);
     const pick = document.createElement('input');
@@ -1971,9 +2064,10 @@ function draw() {
       bytes.textContent = size(file.size);
       row.append(bytes);
     }
-    row.title = file.dir ? 'Open folder' : 'Download file';
+    const kind = file.dir ? null : previewKind(file);
+    row.title = file.dir ? 'Open folder' : kind ? 'Preview file' : 'Download file';
     row.append(icon(file.dir ? 'arrow' : 'down'));
-    row.onclick = () => file.dir ? browse(file.path) : download(file.path);
+    row.onclick = () => file.dir ? browse(file.path) : kind ? openPreview(file, kind) : download(file.path);
     if (grid) {
       const top = document.createElement('div');
       top.className = 'tile-top';
@@ -1981,13 +2075,12 @@ function draw() {
       const thumb = document.createElement('button');
       thumb.type = 'button';
       thumb.className = 'tile-thumb';
-      const kind = previewKind(file);
-      if (!file.dir && kind === 'image' && !/\.svg$/i.test(file.path) && file.size <= THUMB_MAX_BYTES) {
+      if (!file.dir && kind === 'image' && !/\.svg$/i.test(file.path) && file.size <= THUMB_MAX_BYTES && !navigator.connection?.saveData) {
         const img = document.createElement('img');
         img.alt = name;
         img.loading = 'lazy';
         img.decoding = 'async';
-        observeThumb(img, file.path);
+        observeThumb(img, file.path, file.size);
         thumb.append(img);
         thumb.onclick = () => openPreview(file, 'image');
       } else {
@@ -2011,17 +2104,14 @@ function draw() {
       zipBtn.title = 'Download folder as ZIP';
       zipBtn.onclick = () => downloadZipPaths([file.path]);
       item.append(zipBtn);
-    } else {
-      const kind = previewKind(file);
-      if (kind) {
-        const pv = document.createElement('button');
-        pv.type = 'button';
-        pv.className = 'row-action';
-        pv.textContent = 'Preview';
-        pv.title = 'Preview file';
-        pv.onclick = () => openPreview(file, kind);
-        item.append(pv);
-      }
+    } else if (kind) {
+      const dl = document.createElement('button');
+      dl.type = 'button';
+      dl.className = 'row-action';
+      dl.textContent = 'Download';
+      dl.title = 'Download file';
+      dl.onclick = () => download(file.path);
+      item.append(dl);
     }
     rows.append(item);
   });
@@ -2144,7 +2234,15 @@ addEventListener('hashchange', () => { if (key) load(folderFromAddress()); });
 
 async function load(path, silent = false) {
   const seq = ++request;
-  if (current !== path) { page = 0; el('filter').value = ''; picked.clear(); }
+  if (current !== path) {
+    page = 0; el('filter').value = ''; picked.clear();
+    if (!el('upload')?.disabled && !resolvingConflict && !bulkResolving) {
+      el('transfers').hidden = true;
+      el('failures').replaceChildren();
+      el('retry').hidden = true;
+      el('retry').onclick = null;
+    }
+  }
   current = path;
   if (!silent) el('status').textContent = 'Loading folder…';
   try {
@@ -2202,6 +2300,20 @@ async function load(path, silent = false) {
   }
 }
 
+if (el('pasteKey') && navigator.clipboard?.readText) {
+  el('pasteKey').hidden = false;
+  el('pasteKey').onclick = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        el('key').value = sanitizeKey(text);
+        el('key').focus();
+      }
+    } catch {
+      flashStatus('Clipboard paste not allowed — press Ctrl+V instead.', 3000);
+    }
+  };
+}
 if (el('toggleKey')) {
   el('toggleKey').onclick = () => {
     const input = el('key');
@@ -2377,25 +2489,30 @@ async function beginVoiceCapture() {
   let recordStream = voiceStream;
   if (window.AudioContext) {
     try {
-      voiceCtx = new AudioContext();
-      if (voiceCtx.state === 'suspended') {
-        await voiceCtx.resume().catch(() => {});
+      const localStream = voiceStream;
+      const localCtx = voiceCtx = new AudioContext();
+      if (localCtx.state === 'suspended') {
+        await localCtx.resume().catch(() => {});
       }
-      if (voiceCtx.state !== 'running') {
-        voiceCtx.close().catch(() => {});
+      if (!key || voiceCancelled || voiceStream !== localStream || voiceCtx !== localCtx) {
+        localCtx.close().catch(() => {});
+        return;
+      }
+      if (localCtx.state !== 'running') {
+        localCtx.close().catch(() => {});
         voiceCtx = null;
-        recordStream = voiceStream;
+        recordStream = localStream;
       } else {
-        const src = voiceCtx.createMediaStreamSource(voiceStream);
-        const hp = voiceCtx.createBiquadFilter();
+        const src = localCtx.createMediaStreamSource(localStream);
+        const hp = localCtx.createBiquadFilter();
         hp.type = 'highpass';
         hp.frequency.value = 80;
-        const comp = voiceCtx.createDynamicsCompressor();
+        const comp = localCtx.createDynamicsCompressor();
         comp.threshold.value = -24;
         comp.ratio.value = 4;
-        const analyser = voiceCtx.createAnalyser();
+        const analyser = localCtx.createAnalyser();
         analyser.fftSize = 64;
-        const dest = voiceCtx.createMediaStreamDestination();
+        const dest = localCtx.createMediaStreamDestination();
         src.connect(hp).connect(comp);
         comp.connect(analyser);
         comp.connect(dest);
@@ -2407,8 +2524,13 @@ async function beginVoiceCapture() {
           let silentSince = Date.now(), silentWarned = false;
           const normalHint = 'Noise-filtered Opus audio (80 Hz cut + auto level)';
           const drawMeter = () => {
-            if (!voiceCtx) return;
-            if (!document.hidden && voiceRec?.state === 'recording') {
+            if (!voiceCtx || voiceCtx !== localCtx) { voiceRaf = 0; return; }
+            if (document.hidden || voiceRec?.state === 'paused') {
+              silentSince = Date.now();
+              voiceRaf = 0;
+              return;
+            }
+            if (voiceRec?.state === 'recording') {
               analyser.getByteFrequencyData(data);
               let peak = 0;
               for (let i = 0; i < data.length; i++) if (data[i] > peak) peak = data[i];
@@ -2429,11 +2551,19 @@ async function beginVoiceCapture() {
                 const h = Math.max(4, (data[i % data.length] / 255) * (canvas.height - 6));
                 g.fillRect(i * w + 3, (canvas.height - h) / 2, Math.max(3, w - 6), h);
               }
-            } else if (voiceRec?.state === 'paused') {
-              silentSince = Date.now();
             }
             voiceRaf = requestAnimationFrame(drawMeter);
           };
+          const kickMeter = () => {
+            if (voiceCtx === localCtx && !document.hidden && voiceRec?.state === 'recording' && !voiceRaf) {
+              voiceRaf = requestAnimationFrame(drawMeter);
+            }
+          };
+          document.addEventListener('visibilitychange', kickMeter);
+          localCtx.addEventListener?.('statechange', () => {
+            if (localCtx.state === 'closed') document.removeEventListener('visibilitychange', kickMeter);
+          });
+          canvas._kickMeter = kickMeter;
           voiceRaf = requestAnimationFrame(drawMeter);
         }
       }
@@ -2442,6 +2572,7 @@ async function beginVoiceCapture() {
       recordStream = voiceStream;
     }
   }
+  if (!key || voiceCancelled || !recordStream) return;
   try {
     voiceRec = new MediaRecorder(recordStream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined);
   } catch {
@@ -2491,6 +2622,7 @@ if (el('recordVoice') && el('voiceModal')) {
         try { voiceRec.resume(); } catch {}
         el('voicePause').textContent = 'Pause';
         if (el('voiceDot')) el('voiceDot').classList.remove('paused');
+        el('voiceMeter')?._kickMeter?.();
       }
     };
   }
@@ -3098,25 +3230,48 @@ addEventListener('keydown', event => {
     if (node && (activeEl === document.body || node.contains(activeEl))) {
       event.preventDefault();
       if (node.dataset.dir === '1') node.querySelector('.row')?.click();
-      else (node.querySelector('.row-action') || node.querySelector('.row'))?.click();
+      else node.querySelector('.row')?.click();
     }
+  } else if (event.key === '?' && !typing) {
+    event.preventDefault();
+    if (el('helpModal') && !el('helpModal').open) el('helpModal').showModal();
   } else if (event.key === 'Backspace' && !typing && current) {
     event.preventDefault();
     const parts = current.split('/');
     parts.pop();
     browse(parts.join('/'));
   } else if (event.key === 'Escape') {
-    if (el('noteModal')?.open) el('noteModal').close();
+    if (el('helpModal')?.open) el('helpModal').close();
+    else if (el('noteModal')?.open) el('noteModal').close();
     else if (picked.size) clearSelection();
   }
 });
+if (el('helpBtn') && el('helpModal')) {
+  el('helpBtn').onclick = () => { if (!el('helpModal').open) el('helpModal').showModal(); };
+  el('helpClose').onclick = () => el('helpModal').close();
+  el('helpModal').addEventListener('click', e => { if (e.target === el('helpModal')) el('helpModal').close(); });
+}
 
 // Lock the share tab automatically after 30 minutes of wall-clock inactivity
-// (enforced even across OS sleep or background tab timer throttling).
+// (paused while uploads are actively running or audio/video is playing).
 const IDLE_MS = 30 * 60 * 1000;
 let idleTimer = null, lastActivity = Date.now();
+function isSessionBusy() {
+  if (activeXhrs.size > 0 || resolvingConflict || bulkResolving) return true;
+  const mini = el('miniAudio');
+  if (mini && !mini.paused && !mini.ended) return true;
+  const media = el('previewBody')?.querySelector('audio,video');
+  return !!(media && !media.paused && !media.ended);
+}
 function lockIfIdle() {
-  if (key && Date.now() - lastActivity >= IDLE_MS) {
+  if (!key) return false;
+  if (isSessionBusy()) {
+    lastActivity = Date.now();
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(lockIfIdle, IDLE_MS);
+    return false;
+  }
+  if (Date.now() - lastActivity >= IDLE_MS) {
     forget();
     el('error').textContent = 'Session locked after 30 minutes of inactivity.';
     return true;
@@ -3130,6 +3285,13 @@ function bumpIdle() {
   if (key) idleTimer = setTimeout(lockIfIdle, IDLE_MS);
 }
 for (const ev of ['pointerdown', 'keydown']) addEventListener(ev, bumpIdle, {passive: true});
-document.addEventListener('visibilitychange', () => { if (!document.hidden) lockIfIdle(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    if (!lockIfIdle() && dirtyWhileHidden && key) {
+      dirtyWhileHidden = false;
+      load(current, true);
+    }
+  }
+});
 
 if (key) { bumpIdle(); load(folderFromAddress()); }

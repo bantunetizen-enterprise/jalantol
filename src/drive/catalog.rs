@@ -543,83 +543,107 @@ impl Hub {
             .find(|p| !p.exists())
             .context("no kit name left")?;
         let mut tmp = files::stage(&out)?;
-        let newest: i64;
-        tmp.write_all(b"JTK1")?;
-        tmp.write_all(tag.as_bytes())?;
-        {
-            let mut buf = BufWriter::new(&mut tmp);
-            let mut i = 0u64;
-            let mut record = |value: Value| -> Result<()> {
-                let data =
-                    auth::seal(key, &serde_json::to_vec(&value)?, &format!("kit/{tag}/{i}"))?;
-                ensure!(data.len() <= 1048576, "record too large");
-                buf.write_all(&(data.len() as u32).to_be_bytes())?;
-                buf.write_all(&data)?;
-                i += 1;
-                Ok(())
+        let mut pinned_new = false;
+        let write_result = (|| -> Result<(i64, String)> {
+            tmp.write_all(b"JTK1")?;
+            tmp.write_all(tag.as_bytes())?;
+            let (newest_snap, previous) = {
+                let mut buf = BufWriter::new(&mut tmp);
+                let mut i = 0u64;
+                let mut record = |value: Value| -> Result<()> {
+                    let data =
+                        auth::seal(key, &serde_json::to_vec(&value)?, &format!("kit/{tag}/{i}"))?;
+                    ensure!(data.len() <= 1048576, "record too large");
+                    buf.write_all(&(data.len() as u32).to_be_bytes())?;
+                    buf.write_all(&data)?;
+                    i += 1;
+                    Ok(())
+                };
+                record(
+                    json!({"format":1,"device":self.device,"at":now(),"account":self.identify()}),
+                )?;
+                // One read snapshot for the whole export, so uploads go on meanwhile
+                // and every job, member and root it lists agree. Pin the new kit's
+                // objects before opening the snapshot, but defer evicting older kit
+                // pins until `files::commit` succeeds so a failed export never unpins
+                // the previous valid kit.
+                let reader = self.reader()?;
+                let snapshot;
+                let previous;
+                {
+                    let mut db = self.db();
+                    let tx =
+                        db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    previous = tx
+                        .query_row("SELECT v FROM meta WHERE k='kit_last'", [], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .optional()?
+                        .unwrap_or_default();
+                    tx.execute("INSERT INTO pinned SELECT j_remote,?,NULL FROM jobs WHERE state IN ('done','restoring') AND j_remote!='' ON CONFLICT(remote) DO UPDATE SET kit=excluded.kit,expires=NULL",[&tag])?;
+                    snapshot = reader.unchecked_transaction()?;
+                    snapshot.query_row("SELECT count(*) FROM meta", [], |_| Ok(()))?;
+                    tx.commit()?;
+                    pinned_new = true;
+                }
+                let db = &snapshot;
+                let newest_snap =
+                    db.query_row("SELECT coalesce(max(id),0) FROM ready_snapshots", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?;
+                let mut stmt=db.prepare("SELECT id,data,finished,id IN(SELECT job FROM invalid) FROM jobs WHERE state IN ('done','restoring') ORDER BY id")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let mut job: Job = serde_json::from_str(&r.get::<_, String>(1)?)?;
+                    job.session.clear();
+                    record(
+                        json!({"id":r.get::<_,i64>(0)?,"job":job,"at":r.get::<_,i64>(2)?,"invalid":r.get::<_,bool>(3)?}),
+                    )?;
+                }
+                let mut stmt=db.prepare("SELECT snap,job,at,source,dest FROM members JOIN ready_snapshots snapshots ON snapshots.id=snap JOIN jobs ON jobs.id=job ORDER BY snap,job")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    record(
+                        json!({"snap":r.get::<_,i64>(0)?,"job_id":r.get::<_,i64>(1)?,"at":r.get::<_,i64>(2)?,"source":r.get::<_,String>(3)?,"dest":r.get::<_,String>(4)?}),
+                    )?;
+                }
+                // Each snapshot's membership root, so a restore can check the member
+                // list above against what was sealed.
+                let mut stmt = db.prepare(
+                    "SELECT id,root FROM ready_snapshots WHERE root IS NOT NULL ORDER BY id",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    record(json!({"snapshot":r.get::<_,i64>(0)?,"root":r.get::<_,String>(1)?}))?;
+                }
+                record(json!({"end":true}))?;
+                buf.flush()?;
+                (newest_snap, previous)
             };
-            record(json!({"format":1,"device":self.device,"at":now(),"account":self.identify()}))?;
-            // One read snapshot for the whole export, so uploads go on meanwhile
-            // and every job, member and root it lists agree. It opens while the
-            // pin transaction holds the write lock, after the pins and before the
-            // commit: it sees exactly the jobs the pins were taken from, so every
-            // listed object is pinned. Dropping the transaction ends the snapshot.
-            let reader = self.reader()?;
-            let snapshot;
-            {
+            files::commit(tmp, &out, None)?;
+            Ok((newest_snap, previous))
+        })();
+        let newest = match write_result {
+            Ok((snap, previous)) => {
+                // Now that the kit file is durable on disk, advance `kit_last`
+                // and release pins from kits older than the newest two.
                 let mut db = self.db();
-                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                // Pins are leases held by the newest two kits. Older kits, and pins
-                // from before leases existed, release their objects to retention.
-                let previous = tx
-                    .query_row("SELECT v FROM meta WHERE k='kit_last'", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .optional()?
-                    .unwrap_or_default();
-                tx.execute("INSERT INTO pinned SELECT j_remote,?,NULL FROM jobs WHERE state IN ('done','restoring') AND j_remote!='' ON CONFLICT(remote) DO UPDATE SET kit=excluded.kit,expires=NULL",[&tag])?;
+                let tx = db.transaction()?;
                 tx.execute(
                     "DELETE FROM pinned WHERE kit IS NOT NULL AND kit NOT IN (?,?)",
                     params![tag, previous],
                 )?;
                 tx.execute("INSERT OR REPLACE INTO meta VALUES('kit_last',?)", [&tag])?;
-                snapshot = reader.unchecked_transaction()?;
-                snapshot.query_row("SELECT count(*) FROM meta", [], |_| Ok(()))?;
                 tx.commit()?;
+                snap
             }
-            let db = &snapshot;
-            newest = db.query_row("SELECT coalesce(max(id),0) FROM ready_snapshots", [], |r| {
-                r.get::<_, i64>(0)
-            })?;
-            let mut stmt=db.prepare("SELECT id,data,finished,id IN(SELECT job FROM invalid) FROM jobs WHERE state IN ('done','restoring') ORDER BY id")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let mut job: Job = serde_json::from_str(&r.get::<_, String>(1)?)?;
-                job.session.clear();
-                record(
-                    json!({"id":r.get::<_,i64>(0)?,"job":job,"at":r.get::<_,i64>(2)?,"invalid":r.get::<_,bool>(3)?}),
-                )?;
+            Err(e) => {
+                if pinned_new {
+                    let _ = self.db().execute("DELETE FROM pinned WHERE kit=?", [&tag]);
+                }
+                return Err(e);
             }
-            let mut stmt=db.prepare("SELECT snap,job,at,source,dest FROM members JOIN ready_snapshots snapshots ON snapshots.id=snap JOIN jobs ON jobs.id=job ORDER BY snap,job")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                record(
-                    json!({"snap":r.get::<_,i64>(0)?,"job_id":r.get::<_,i64>(1)?,"at":r.get::<_,i64>(2)?,"source":r.get::<_,String>(3)?,"dest":r.get::<_,String>(4)?}),
-                )?;
-            }
-            // Each snapshot's membership root, so a restore can check the member
-            // list above against what was sealed.
-            let mut stmt = db.prepare(
-                "SELECT id,root FROM ready_snapshots WHERE root IS NOT NULL ORDER BY id",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                record(json!({"snapshot":r.get::<_,i64>(0)?,"root":r.get::<_,String>(1)?}))?;
-            }
-            record(json!({"end":true}))?;
-            buf.flush()?;
-        }
-        files::commit(tmp, &out, None)?;
+        };
         // Rotate older local kits for this device (keep the newest 2, matching
         // Drive kit retention so hourly `autokit` never fills `restore_dir`).
         let prefix = format!("jalantol-{}-", self.device);
@@ -821,12 +845,31 @@ pub fn restore_kit(
     google: &google::Google,
     pick: Selection,
 ) -> Result<()> {
+    restore_kit_resumable(input, output, key, backup, google, pick, false)
+}
+
+pub fn restore_kit_resumable(
+    input: &Path,
+    output: &Path,
+    key: &[u8; 32],
+    backup: Option<&[u8; 32]>,
+    google: &google::Google,
+    pick: Selection,
+    resume: bool,
+) -> Result<()> {
     let Selection {
         snapshot,
         path,
         version,
     } = pick;
-    ensure!(!output.try_exists()?, "choose a new output folder");
+    if resume {
+        ensure!(
+            !output.try_exists()? || output.is_dir(),
+            "choose a folder to resume into"
+        );
+    } else {
+        ensure!(!output.try_exists()?, "choose a new output folder");
+    }
     ensure!(
         version.is_some() != (snapshot.is_some() || path.is_some()),
         "select one version, one snapshot or one path"
@@ -920,34 +963,98 @@ pub fn restore_kit(
         google.account()?["user"]["permissionId"] == account.context("no account id")?,
         "sign into the original Google account"
     );
-    let mut stmt = db.prepare("SELECT data FROM selected JOIN copies USING(id) ORDER BY id")?;
-    let mut rows = stmt.query([])?;
-    fs::create_dir(output)?;
-    let root = output.canonicalize()?;
-    space(&root, total)?;
-    // A progress line on stderr every few seconds: the desktop app shows it.
-    let (mut done, mut bytes, mut shown) = (0u64, 0u64, std::time::Instant::now());
-    while let Some(r) = rows.next()? {
-        let j: Job = serde_json::from_str(&r.get::<_, String>(0)?)?;
-        let path = files::resolve(&root, &j.path)?;
-        let mut tmp = files::stage(&path)?;
-        ensure!(
-            tmp.path().canonicalize()?.starts_with(&root),
-            "unsafe restore folder"
-        );
-        j.download(google, backup, &mut tmp)?;
-        files::resolve(&root, &j.path)?;
-        files::commit(tmp, &path, None)?;
-        done += 1;
-        bytes += j.size;
-        if shown.elapsed() >= std::time::Duration::from_secs(2) || done == n {
-            shown = std::time::Instant::now();
-            eprintln!(
-                "Restored {done} of {n} files ({} of {})",
-                crate::client::size(bytes),
-                crate::client::size(total)
-            );
+    let jobs: Vec<Job> = {
+        let mut stmt = db.prepare("SELECT data FROM selected JOIN copies USING(id) ORDER BY id")?;
+        let mut rows = stmt.query([])?;
+        let mut list = Vec::with_capacity(n as usize);
+        while let Some(r) = rows.next()? {
+            list.push(serde_json::from_str(&r.get::<_, String>(0)?)?);
         }
+        list
+    };
+    drop(db);
+    drop(file);
+    if !output.try_exists()? {
+        fs::create_dir(output)?;
+    }
+    let root = output.canonicalize()?;
+    let mut todo = Vec::with_capacity(jobs.len());
+    let (mut skipped_n, mut skipped_bytes, mut needed_bytes) = (0u64, 0u64, 0u64);
+    for j in jobs {
+        if resume {
+            let dest = files::resolve(&root, &j.path)?;
+            if dest.is_file()
+                && dest.metadata().is_ok_and(|m| m.len() == j.size)
+                && files::hash(&dest).ok().as_deref() == Some(j.hash.as_str())
+            {
+                skipped_n += 1;
+                skipped_bytes = skipped_bytes.saturating_add(j.size);
+                continue;
+            }
+        }
+        needed_bytes = needed_bytes.saturating_add(j.size);
+        todo.push(j);
+    }
+    space(&root, needed_bytes)?;
+    if todo.is_empty() {
+        println!("Restored and verified {n} files");
+        return Ok(());
+    }
+    // Download up to 4 files in parallel (mirroring `restore-drive`) while
+    // keeping stderr progress clean for the desktop app.
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let progress = Mutex::new((skipped_n, skipped_bytes, std::time::Instant::now()));
+    let workers = todo.len().min(4);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while !failed.load(std::sync::atomic::Ordering::Acquire) {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(j) = todo.get(i) else { break };
+                    let res = (|| -> Result<()> {
+                        let dest = files::resolve(&root, &j.path)?;
+                        let mut tmp = files::stage(&dest)?;
+                        ensure!(
+                            tmp.path().canonicalize()?.starts_with(&root),
+                            "unsafe restore folder"
+                        );
+                        j.download(google, backup, &mut tmp)?;
+                        files::resolve(&root, &j.path)?;
+                        files::commit(tmp, &dest, None)?;
+                        Ok(())
+                    })();
+                    match res {
+                        Ok(()) => {
+                            let mut p = progress.lock().unwrap();
+                            p.0 += 1;
+                            p.1 = p.1.saturating_add(j.size);
+                            if p.2.elapsed() >= std::time::Duration::from_secs(2) || p.0 == n {
+                                p.2 = std::time::Instant::now();
+                                eprintln!(
+                                    "Restored {} of {n} files ({} of {})",
+                                    p.0,
+                                    crate::client::size(p.1),
+                                    crate::client::size(total)
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
     }
     println!("Restored and verified {n} files");
     Ok(())
