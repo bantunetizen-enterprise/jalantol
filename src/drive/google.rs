@@ -30,6 +30,8 @@ pub struct Google {
     creating: Mutex<()>,
     /// Pre-generated file IDs, so most uploads skip the generateIds round trip.
     ids: Mutex<Vec<String>>,
+    /// Serializes `files/generateIds` refills so concurrent workers never stampede.
+    fetching_ids: Mutex<()>,
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -97,6 +99,7 @@ impl Google {
             folders: Mutex::default(),
             creating: Mutex::default(),
             ids: Mutex::default(),
+            fetching_ids: Mutex::default(),
         })
     }
     /// A client for a local fake Drive: unit tests, and end-to-end tests of
@@ -115,6 +118,7 @@ impl Google {
             folders: Mutex::default(),
             creating: Mutex::default(),
             ids: Mutex::default(),
+            fetching_ids: Mutex::default(),
         }
     }
     /// The fake Drive's address, so a documentation fixture can point the CLI
@@ -213,6 +217,10 @@ impl Google {
     }
     /// A fresh Drive file ID. IDs are fetched 32 at a time and handed out in order.
     pub fn id(&self) -> Result<String> {
+        if let Some(id) = self.ids.lock().unwrap().pop() {
+            return Ok(id);
+        }
+        let _fetching = self.fetching_ids.lock().unwrap();
         if let Some(id) = self.ids.lock().unwrap().pop() {
             return Ok(id);
         }

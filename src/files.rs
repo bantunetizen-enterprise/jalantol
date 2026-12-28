@@ -880,7 +880,16 @@ pub fn list_cached(
     write: bool,
     cache: Option<&HashCache>,
 ) -> Result<Listing> {
-    list_from_filtered(&Source::Ambient, root, sub, recursive, write, cache, None)
+    list_from_filtered(
+        &Source::Ambient,
+        root,
+        sub,
+        recursive,
+        write,
+        cache,
+        None,
+        true,
+    )
 }
 
 /// Like [`list_cached`], skipping any directory or file matching `ignore`
@@ -893,7 +902,16 @@ pub fn list_cached_filtered(
     cache: Option<&HashCache>,
     ignore: Option<&IgnoreRules>,
 ) -> Result<Listing> {
-    list_from_filtered(&Source::Ambient, root, sub, recursive, write, cache, ignore)
+    list_from_filtered(
+        &Source::Ambient,
+        root,
+        sub,
+        recursive,
+        write,
+        cache,
+        ignore,
+        true,
+    )
 }
 
 /// [`list_cached`] reading through `source`; `root` names the listed folder.
@@ -905,9 +923,21 @@ pub fn list_from(
     write: bool,
     cache: Option<&HashCache>,
 ) -> Result<Listing> {
-    list_from_filtered(source, root, sub, recursive, write, cache, None)
+    list_from_filtered(source, root, sub, recursive, write, cache, None, true)
 }
 
+/// Like [`list_from`] without computing SHA-256 digests on recursive walks (used by `jalantol ls -r`).
+pub fn list_from_unhashed(
+    source: &Source,
+    root: &Path,
+    sub: &str,
+    recursive: bool,
+    write: bool,
+) -> Result<Listing> {
+    list_from_filtered(source, root, sub, recursive, write, None, None, false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn list_from_filtered(
     source: &Source,
     root: &Path,
@@ -916,6 +946,7 @@ fn list_from_filtered(
     write: bool,
     cache: Option<&HashCache>,
     ignore: Option<&IgnoreRules>,
+    compute_hashes: bool,
 ) -> Result<Listing> {
     let mut entries = vec![];
     let mut skipped = 0;
@@ -966,7 +997,7 @@ fn list_from_filtered(
                 folders.push(path);
                 continue;
             }
-            let hash = if recursive {
+            let hash = if recursive && compute_hashes {
                 let hit = cache.and_then(|c| c.get(&path, &m.stamp));
                 if hit.is_none() {
                     misses.push((entries.len(), path.clone()));
@@ -1366,12 +1397,6 @@ impl Staged {
             .expect("staging file is open until commit")
     }
 
-    pub fn reopen(&self) -> io::Result<File> {
-        let mut options = cap_std::fs::OpenOptions::new();
-        options.read(true).write(true);
-        Ok(self.dir.open_with(&self.name, &options)?.into_std())
-    }
-
     pub fn hash(&self) -> Result<String> {
         hash_file(&mut self.dir.open(&self.name)?.into_std())
     }
@@ -1445,6 +1470,11 @@ impl Anchor {
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         Ok(self.dir.open_with(name, &options)?.into_std())
+    }
+
+    /// Removes a sibling staging/part file confined to this anchor's directory.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        self.dir.remove_file(name)
     }
 
     pub fn stage(&self) -> io::Result<Staged> {

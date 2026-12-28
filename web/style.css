@@ -55,6 +55,18 @@ button{touch-action:manipulation}
 .cat-pill.play-all{border-color:var(--accent);color:var(--accent)}
 .item.just-arrived{animation:jtArrive 5s ease-out}
 @keyframes jtArrive{0%,35%{background:var(--soft)}100%{background:transparent}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+.opt-photos{display:inline-flex;align-items:center;gap:8px;margin-top:8px;font-size:var(--text-sm);color:var(--hint);cursor:pointer;user-select:none}
+.opt-photos[hidden]{display:none}
+.opt-photos input{width:16px;height:16px;margin:0}
+.wave-wrap{position:relative;width:100%}
+.wave-tip{position:absolute;top:-22px;transform:translateX(-50%);padding:2px 6px;border-radius:4px;background:var(--ink);color:var(--card);font:11px var(--mono);pointer-events:none;white-space:nowrap}
+.img-strip{display:flex;gap:6px;overflow-x:auto;padding:8px 2px 2px;justify-content:center;flex-wrap:nowrap;max-width:100%}
+.img-strip button{flex:none;padding:4px 9px;min-height:28px;font-size:12px;border-radius:99px;border:1px solid var(--line);background:var(--paper);color:var(--hint);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.img-strip button.active{background:var(--accent);border-color:var(--accent);color:var(--card);font-weight:600}
+#phoneQrModal{width:min(92vw,380px);padding:0;border:1px solid var(--line);border-radius:var(--radius-l);background:var(--card);box-shadow:var(--shadow)}
+#phoneQrModal::backdrop{background:rgba(15,23,20,.45)}
+.phone-qr-body{align-items:center;text-align:center}
 #status.clickable{cursor:pointer;text-decoration:underline;color:var(--accent)}
 .tiny-link{padding:3px 9px;min-height:28px;font-size:12px;border-radius:99px;color:var(--hint)}
 .help-grid div{display:flex;align-items:center;gap:10px;font-size:13px}

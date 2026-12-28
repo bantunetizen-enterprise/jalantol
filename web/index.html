@@ -25,6 +25,7 @@
   <div class="head-actions">
     <button type="button" id="themeBtn" title="Switch theme (Auto / Dark / Light)" aria-label="Switch theme">Theme</button>
     <button type="button" id="compactBtn" title="Toggle compact layout" aria-pressed="false">Compact</button>
+    <button type="button" id="phoneQrBtn" title="Open this folder on your phone (QR)" hidden>Phone QR</button>
     <button id="leave" hidden>Disconnect</button>
   </div>
 </header>
@@ -93,6 +94,7 @@
       <input id="dropPrefix" type="text" maxlength="64" autocomplete="off" placeholder="e.g. Alex — saves files into Alex/">
     </div>
     <div id="drop" role="button" tabindex="0" hidden>Drop files or folders here, click to browse, or press Ctrl+V to paste</div>
+    <label class="opt-photos" id="optPhotosWrap" hidden><input type="checkbox" id="optPhotos"> Optimize photos &amp; strip GPS before upload (≤1920 px)</label>
     <div id="transfers" class="card" hidden>
       <div class="bar">
         <strong id="progressLabel" role="status"></strong>
@@ -177,6 +179,16 @@
     </div>
     <div id="guestQrBox" class="guest-qr" hidden></div>
     <div id="previewBody"></div>
+  </dialog>
+  <dialog id="phoneQrModal" aria-labelledby="phoneQrTitle">
+    <div class="bar preview-head">
+      <strong id="phoneQrTitle">Open this folder on your phone</strong>
+      <button type="button" id="phoneQrClose">Close</button>
+    </div>
+    <div class="note-body phone-qr-body">
+      <div id="phoneQrSvg" class="qr-svg" aria-label="QR code for current folder URL"></div>
+      <small>Scan to open this exact folder on another Tailscale device. Your access key is never included in the QR code.</small>
+    </div>
   </dialog>
   <dialog id="helpModal" aria-labelledby="helpTitle">
     <div class="bar preview-head">

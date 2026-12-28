@@ -408,7 +408,16 @@ fn probe_addr(ip: std::net::Ipv4Addr, port: u16) -> Option<(String, bool)> {
 
 /// Last error line recorded in a service log, if any.
 fn last_log_error(log: &Path) -> Option<String> {
-    let text = fs::read_to_string(log).ok()?;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    let tail = len.min(64 * 1024);
+    if len > tail {
+        let _ = f.seek(SeekFrom::Start(len - tail));
+    }
+    let mut buf = Vec::with_capacity(tail as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
     text.lines()
         .rev()
         .map(str::trim)
@@ -746,6 +755,8 @@ pub fn install(
     let folder = PathBuf::from(crate::server::shown(&folder));
     let f = files(name)?;
     fs::create_dir_all(f.key.parent().unwrap())?;
+    let had_about = f.about.exists();
+    let had_key = f.key.exists();
     let (key, fresh) = match read_key_file(&f.key) {
         Some(key) if !rotate => (key, false),
         _ => (new_key()?, true),
@@ -759,10 +770,21 @@ pub fn install(
     };
     fs::write(&f.about, serde_json::to_vec_pretty(&about)?)?;
     let args = serve_args(&about, &f.key, &f.log);
-    let shown = if cfg!(windows) {
-        windows_install(name, &exe, &args, &folder)?
+    let shown = match if cfg!(windows) {
+        windows_install(name, &exe, &args, &folder)
     } else {
-        mac_install(name, &exe, &args)?
+        mac_install(name, &exe, &args)
+    } {
+        Ok(shown) => shown,
+        Err(e) => {
+            if !had_about {
+                let _ = fs::remove_file(&f.about);
+            }
+            if !had_key {
+                let _ = fs::remove_file(&f.key);
+            }
+            return Err(e);
+        }
     };
     println!("Sharing {} as {shown}", folder.display());
     if cfg!(windows) {
@@ -867,6 +889,81 @@ pub fn status(name: &str, show_key: bool, json_out: bool) -> Result<()> {
         None => println!("Access key: missing from {}", f.key.display()),
     }
     println!("Log: {}", f.log.display());
+    Ok(())
+}
+
+/// Shows the newest log lines for a share service.
+pub fn logs(name: &str, lines: usize) -> Result<()> {
+    supported()?;
+    check_name(name)?;
+    let n = lines.clamp(1, 5000);
+    if cfg!(target_os = "linux") {
+        let p = paths(name)?;
+        ensure!(p.unit.exists(), "no service named {name}");
+        let service = format!("jalantol-{name}");
+        let count = n.to_string();
+        let out = crate::child::command("journalctl")
+            .args(["--user", "-u", &service, "-n", &count, "--no-pager"])
+            .output()
+            .context("could not run journalctl")?;
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            bail!("journalctl failed: {}", err.trim());
+        }
+        return Ok(());
+    }
+    let f = files(name)?;
+    ensure!(f.about.exists(), "no service named {name}");
+    if !f.log.exists() {
+        println!("No log entries yet ({}).", f.log.display());
+        return Ok(());
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(&f.log)?;
+    let len = file.metadata()?.len();
+    let tail = len.min(256 * 1024);
+    if len > tail {
+        let _ = file.seek(SeekFrom::Start(len - tail));
+    }
+    let mut buf = Vec::with_capacity(tail as usize);
+    file.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(n);
+    for line in &all[start..] {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// Restarts an installed share service without changing its settings or access key.
+pub fn restart(name: &str) -> Result<()> {
+    supported()?;
+    check_name(name)?;
+    if cfg!(target_os = "linux") {
+        let p = paths(name)?;
+        ensure!(p.unit.exists(), "no service named {name}");
+        let service = format!("jalantol-{name}");
+        run("systemctl", &["--user", "restart", &service])?;
+        println!("Restarted {service}.service.");
+        return Ok(());
+    }
+    let f = files(name)?;
+    ensure!(f.about.exists(), "no service named {name}");
+    if cfg!(windows) {
+        let task = task_name(name);
+        let _ = crate::schedule::schtasks(&["/End", "/TN", &task]);
+        stop_windows_share(&f.key);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        crate::schedule::schtasks(&["/Run", "/TN", &task])?;
+        println!("Restarted {task}.");
+    } else {
+        let lbl = label(name);
+        let target = format!("{}/{lbl}", crate::schedule::unix::domain());
+        crate::schedule::unix::run("launchctl", &["kickstart", "-k", &target])?;
+        println!("Restarted {lbl}.");
+    }
     Ok(())
 }
 

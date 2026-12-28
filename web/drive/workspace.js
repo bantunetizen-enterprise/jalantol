@@ -691,18 +691,19 @@ function kitAge(d) {
   return '<small class="' + (!k.at || n ? "warn" : "") + '" title="' + esc(k.file || "") + '">' + esc(text) + "</small>";
 }
 // Waits for the test restore just started on `device` and says how it went.
-let proofSeq = 0;
+const proofSeqByDevice = new Map();
 async function awaitProof(device, since) {
-  const seq = ++proofSeq;
+  const seq = (proofSeqByDevice.get(device) || 0) + 1;
+  proofSeqByDevice.set(device, seq);
   // Every 2 s for two minutes, then every 10 s for up to half an hour: a
   // large file over a slow link still gets its answer.
   for (let i = 0; i < 230; i++) {
     await sleep(i < 60 ? 2000 : 10000, eventsAbort?.signal);
-    if (seq !== proofSeq || !owner || leaving) return;
+    if (eventsAbort?.signal.aborted || proofSeqByDevice.get(device) !== seq || !owner || leaving) return;
     await visible(eventsAbort?.signal);
-    if (seq !== proofSeq || !owner || leaving) return;
+    if (eventsAbort?.signal.aborted || proofSeqByDevice.get(device) !== seq || !owner || leaving) return;
     await refreshSoon();
-    if (seq !== proofSeq || !owner || leaving) return;
+    if (eventsAbort?.signal.aborted || proofSeqByDevice.get(device) !== seq || !owner || leaving) return;
     const x = devices.find((x) => x.device === device),
       p = x?.proven ?? x?.info?.proven;
     if (p?.at >= since && p.test !== false)
@@ -737,7 +738,7 @@ async function downloadKit(file) {
 }
 const logEntries = (items) =>
   items.map((e) =>
-    keyed(e.key || (e.at + "|" + (e.op || "") + "|" + e.detail), entry(e.op || "Notification", date(e.at) + " · " + e.detail)),
+    keyed(e.key || (e.at + "|" + (e.op || "") + "|" + e.detail), entry(e.op || "Notification", (e._date || date(e.at)) + " · " + e.detail)),
   );
 function logs() {
   const isWarnText = (op, detail) =>
@@ -771,20 +772,27 @@ function logs() {
           ],
     ),
   ];
-  return items
-    .filter(
-      (e) =>
-        e.at > Number(sessionStorage.jtClear || 0) &&
-        (!onlyWarnLogs || e.warn || isWarnText(e.op, e.detail)) &&
-        [date(e.at), e.op, e.detail].join(" ").toLowerCase().includes(logFilter.toLowerCase()),
-    )
-    .sort((a, b) => b.at - a.at);
+  const minAt = Number(sessionStorage.jtClear || 0);
+  const q = logFilter.toLowerCase();
+  const out = [];
+  for (const e of items) {
+    if (e.at <= minAt) continue;
+    if (onlyWarnLogs && !e.warn && !isWarnText(e.op, e.detail)) continue;
+    const dStr = date(e.at);
+    if (q && ![dStr, e.op, e.detail].join(" ").toLowerCase().includes(q)) continue;
+    out.push({ ...e, _date: dStr });
+  }
+  return out.sort((a, b) => b.at - a.at);
 }
+let logSearchTimer = null;
 $("logSearch").addEventListener("input", (e) => {
   logFilter = e.target.value;
-  const items = logs();
-  $("number").textContent = items.length;
-  patch($("rows"), logEntries(items).join("") || '<p class="empty">Nothing here yet.</p>');
+  clearTimeout(logSearchTimer);
+  logSearchTimer = setTimeout(() => {
+    const items = logs();
+    $("number").textContent = items.length;
+    patch($("rows"), logEntries(items).join("") || '<p class="empty">Nothing here yet.</p>');
+  }, 120);
 });
 
 // Thumbnails: an LRU of data URLs larger than a page, loaded only for tiles

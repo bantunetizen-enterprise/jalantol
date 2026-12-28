@@ -57,6 +57,7 @@
 <p id="safetyBanner" class="warn-note" hidden></p>
 <div id="bulkConflicts" class="bulk-conflicts" hidden></div>
 <ul id="conflicts" aria-label="Conflicts"></ul>
+<div id="previewBuckets" class="preview-buckets" hidden></div>
 <pre id="output" tabindex="0" aria-label="Sync output"></pre>
 </div>
 <div id="locked" hidden>
@@ -83,10 +84,14 @@
     <div><strong>This computer</strong><pre id="compareLocal"></pre></div>
     <div><strong>Share</strong><pre id="compareRemote"></pre></div>
   </div>
+  <div id="compareImgs" class="cmp-imgs" hidden>
+    <figure><figcaption>This computer</figcaption><img id="compareLocalImg" alt="Local version"></figure>
+    <figure><figcaption>Share</figcaption><img id="compareRemoteImg" alt="Share version"></figure>
+  </div>
   <div class="compare-actions">
     <button type="button" id="compareKeepBoth">Keep both</button>
     <button type="button" id="compareKeepLocal" class="primary">Keep mine</button>
     <button type="button" id="compareKeepRemote">Keep theirs</button>
   </div>
 </dialog>
-<script src="sound.js"></script><script src="sync.js"></script></body></html>
+<script src="theme.js"></script><script src="sound.js"></script><script src="sync.js"></script></body></html>

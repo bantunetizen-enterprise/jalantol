@@ -65,19 +65,26 @@ async function inspect(initial=false) {
   el("setup").hidden=!!state.port || !!state.locked;
   el("running").hidden=!state.port && !state.locked;
   if (el("fromKit")) el("fromKit").hidden = !!state.locked;
+  if (el("fromDrive")) el("fromDrive").hidden = !!state.locked;
   if (state.locked) {
     hideSecrets(true);
     client = "";
     if (el("vault")) el("vault").hidden = true;
-    for (const id of ["device","source","restore","peers","tlsDir","pairPeer","kit","kitInto","kitPath"]) {
+    for (const id of ["device","source","restore","peers","tlsDir","pairPeer","kit","kitInto","kitPath","driveDevice","driveBefore","driveInto"]) {
       if (el(id)) el(id).value = "";
     }
     if (el("resumeKit")) el("resumeKit").hidden = true;
+    if (el("resumeDriveRestore")) el("resumeDriveRestore").hidden = true;
     lastRestoreFolder = "";
+    lastDriveRestoreFolder = "";
     if (el("kitSnapshot")) el("kitSnapshot").replaceChildren();
     if (el("kitDevice")) { el("kitDevice").replaceChildren(); el("kitDevice").hidden = true; }
-    for (const id of ["kitResult","keyStatus","checks","message"]) {
+    if (el("driveTimelineOut")) { el("driveTimelineOut").textContent = ""; el("driveTimelineOut").hidden = true; }
+    for (const id of ["kitResult","kitProgress","folderWarn","missing","restoreFree","kitIntoFree","driveRestoreResult","keyStatus","checks","message"]) {
       if (el(id)) el(id).textContent = "";
+    }
+    for (const id of ["folderWarn","restoreFree","kitIntoFree"]) {
+      if (el(id)) el(id).hidden = true;
     }
     kitPath = "";
   } else if (!state.available) {
@@ -136,7 +143,7 @@ function hideSecrets(clearValues = false){
   clearCode();
   clearTimeout(genMaskTimer);
   genMaskTimer = null;
-  for(const id of ["backupKey","recoveryKey","pairKey","kitRecovery","kitBackup"]){
+  for(const id of ["backupKey","recoveryKey","pairKey","kitRecovery","kitBackup","driveBackup"]){
     const f=el(id);
     if(!f) continue;
     f.type="password";
@@ -147,7 +154,18 @@ el("codeSaved").onclick=()=>{clearCode();el("vault").hidden=true;};
 addEventListener("blur", () => hideSecrets(false));
 document.addEventListener("visibilitychange", () => { if (document.hidden) hideSecrets(false); });
 async function keyStatus(){
-  el("keyStatus").textContent=await invoke("keys_status").catch(e=>String(e));
+  const text = await invoke("keys_status").catch(e=>String(e));
+  if (state?.locked) return;
+  el("keyStatus").textContent = text;
+}
+async function updateDiskFree(folderPath, badgeId) {
+  const badge = el(badgeId);
+  if (!badge) return;
+  if (!folderPath) { badge.textContent = ""; badge.hidden = true; return; }
+  const free = await invoke("disk_free", { path: folderPath }).catch(() => null);
+  if (state?.locked || free == null) { badge.textContent = ""; badge.hidden = true; return; }
+  badge.textContent = "Available disk space here: " + fmtBytes(free);
+  badge.hidden = false;
 }
 function generateHexKey(){
   const bytes=new Uint8Array(32);
@@ -187,6 +205,8 @@ for(const [name,id,btn] of [["backup","backupKey","storeBackup"],["recovery","re
       if(!confirm(why.replace(/\.? ?(Add --replace|Check it in your password manager, or add --replace).*$/,".")+"\n\nStore this key anyway?"))return;
       done=await invoke("store_key",payload(true));
     }
+    clearTimeout(genMaskTimer);
+    genMaskTimer = null;
     el(id).value="";
     el(id).type="password";
     if(name==="pair")el("pairPeer").value="";
@@ -254,7 +274,7 @@ el("driveKit").onclick=()=>task("Looking for recovery kits on Drive…",async()=
 el("kitDevice").onchange=()=>{ if(!el("kitDevice").value) return; task("Downloading the recovery kit…",()=>fetchKit(el("kitDevice").value)); };
 el("chooseKitInto").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:"kit_out"});
-  if(path){el("kitInto").value=path;clearResumeFolder();}
+  if(path){el("kitInto").value=path;clearResumeFolder();updateDiskFree(path,"kitIntoFree");}
 });
 el("kitSnapshot")?.addEventListener("change", clearResumeFolder);
 el("kitPath")?.addEventListener("input", clearResumeFolder);
@@ -283,7 +303,7 @@ async function executeKitRestore(resumeFolder = null) {
   const stop=el("cancelKit");
   stop.hidden=false;stop.disabled=false;
   let active = true, pollBusy = false;
-  const timer=setInterval(async()=>{
+  const timer=activeRestoreTimer=setInterval(async()=>{
     if(pollBusy || document.hidden || !active) return;
     pollBusy = true;
     try {
@@ -309,6 +329,7 @@ async function executeKitRestore(resumeFolder = null) {
   }finally{
     active = false;
     clearInterval(timer);
+    if (activeRestoreTimer === timer) activeRestoreTimer = null;
     stop.hidden=true;
     el("kitProgress").textContent="";
     el("kitRecovery").value="";
@@ -352,6 +373,68 @@ if (el("copyReport")) {
     }
   };
 }
+let activeRestoreTimer = null, lastDriveRestoreFolder = "";
+if (el("testBackup")) {
+  el("testBackup").onclick = () => task("Checking backup key against this computer's backups…", async () => {
+    const res = await invoke("test_backup_key", { key: el("backupKey")?.value || "" });
+    el("message").textContent = res;
+  });
+}
+if (el("compactCatalog")) {
+  el("compactCatalog").onclick = () => task("Pausing agent, compacting & verifying catalog…", async () => {
+    const dev = state?.config?.device || el("device")?.value?.trim() || state?.device || "";
+    const res = await invoke("compact_catalog", { device: dev });
+    el("message").textContent = res || "Catalog compacted.";
+    await inspect();
+  });
+}
+if (el("chooseDriveInto")) {
+  el("chooseDriveInto").onclick = () => task("", async () => {
+    const path = await invoke("pick", { client: false, purpose: "kit_out" });
+    if (path) {
+      el("driveInto").value = path;
+      lastDriveRestoreFolder = "";
+      if (el("resumeDriveRestore")) el("resumeDriveRestore").hidden = true;
+    }
+  });
+}
+if (el("driveTimelineBtn")) {
+  el("driveTimelineBtn").onclick = () => task("Scanning Google Drive backup runs…", async () => {
+    const dev = el("driveDevice")?.value?.trim() || state?.config?.device || "";
+    if (!dev) throw Error("Enter the backed-up computer's device name first.");
+    const text = await invoke("drive_timeline", { device: dev });
+    if (el("driveTimelineOut")) {
+      el("driveTimelineOut").textContent = text || "No runs found.";
+      el("driveTimelineOut").hidden = false;
+    }
+  });
+}
+async function executeDriveRestore(resumeFolder = null) {
+  const dev = el("driveDevice")?.value?.trim() || "";
+  const into = el("driveInto")?.value || "";
+  if (!dev || !into) throw Error("Enter the device name and choose a destination folder first.");
+  try {
+    const before = el("driveBefore")?.value?.trim() || null;
+    const r = await invoke("restore_from_drive", {
+      device: dev, into, before, backup: el("driveBackup")?.value || "", resumeFolder,
+    });
+    lastDriveRestoreFolder = "";
+    if (el("resumeDriveRestore")) el("resumeDriveRestore").hidden = true;
+    if (el("driveRestoreResult")) el("driveRestoreResult").textContent = r.summary + " · " + r.folder;
+  } catch (err) {
+    const m = String(err).match(/are in (.+)\.$/);
+    if (m && m[1]) {
+      lastDriveRestoreFolder = m[1];
+      if (el("resumeDriveRestore")) el("resumeDriveRestore").hidden = false;
+      if (el("driveRestoreResult")) el("driveRestoreResult").textContent = "Partial files kept in " + m[1] + ". Click Resume to continue.";
+    }
+    throw err;
+  } finally {
+    if (el("driveBackup")) el("driveBackup").value = "";
+  }
+}
+if (el("runDriveRestore")) el("runDriveRestore").onclick = () => task("Restoring files directly from Google Drive…", () => executeDriveRestore(null));
+if (el("resumeDriveRestore")) el("resumeDriveRestore").onclick = () => task("Resuming direct Drive restore…", () => executeDriveRestore(lastDriveRestoreFolder || null));
 let disposed = false;
 const unlisteners = [];
 const trackUnlisten = p => {
@@ -365,7 +448,9 @@ const trackUnlisten = p => {
 };
 addEventListener("pagehide", () => {
   disposed = true;
-  hideSecrets(false);
+  clearInterval(activeRestoreTimer);
+  activeRestoreTimer = null;
+  hideSecrets(true);
   while (unlisteners.length) {
     try { unlisteners.pop()(); } catch {}
   }
@@ -377,7 +462,10 @@ trackUnlisten(window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({pay
 }));
 for(const k of ["source","restore"]) el(k==="source"?"chooseSource":"chooseRestore").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:k});
-  if(path)el(k).value=path;
+  if(path){
+    el(k).value=path;
+    if(k==="restore") updateDiskFree(path,"restoreFree");
+  }
 });
 async function start(){
   const tlsDir=el("tlsDir").value.trim();
@@ -429,6 +517,10 @@ trackUnlisten(window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload })
   paintNavBadges(payload);
   if (payload?.locked) {
     hideSecrets(true);
+    if (el("setup")) el("setup").hidden = true;
+    if (el("fromKit")) el("fromKit").hidden = true;
+    if (el("fromDrive")) el("fromDrive").hidden = true;
+    for (const id of ["kitProgress","kitResult","folderWarn","missing"]) { if (el(id)) el(id).textContent = ""; }
     if (!busy) inspect().catch(() => {});
   }
 }));

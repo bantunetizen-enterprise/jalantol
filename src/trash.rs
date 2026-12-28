@@ -185,6 +185,7 @@ pub fn restore_many(folder: &Path, day: Option<&str>) -> Result<()> {
     });
     let mut restored = 0usize;
     let mut skipped = 0usize;
+    let mut synced_dirs = std::collections::HashSet::new();
     for (d, rel, _) in matching {
         let target = numbered_original(rel)
             .filter(|original| present.contains(&(d.as_str(), original.as_str())))
@@ -199,7 +200,11 @@ pub fn restore_many(folder: &Path, day: Option<&str>) -> Result<()> {
         }
         let from = root.join(TRASH).join(d).join(rel);
         fs::rename(&from, &to)?;
-        files::sync_parent(&to)?;
+        if let Some(parent) = to.parent()
+            && synced_dirs.insert(parent.to_path_buf())
+        {
+            files::sync_parent(&to)?;
+        }
         prune_empty_trash_parents(&root.join(TRASH), &from);
         restored += 1;
     }

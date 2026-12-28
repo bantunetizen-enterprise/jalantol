@@ -784,6 +784,12 @@ impl Hub {
     }
     fn init(&self) -> Result<()> {
         let db = self.db();
+        // Set `auto_vacuum=INCREMENTAL` BEFORE `journal_mode=WAL` writes page 1 on a
+        // new database, otherwise SQLite silently ignores incremental vacuum until VACUUM.
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version == 0 {
+            db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+        }
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         schema::migrate(&db)?;
         let key_id = if self.encrypted {

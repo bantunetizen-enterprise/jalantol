@@ -660,26 +660,34 @@ struct Job {
     size: u64,
 }
 
+/// Normalize beginner-typed remote paths (trim leading/trailing `/` and convert `\` -> `/`).
+fn normalize_remote(raw: &str) -> String {
+    raw.replace('\\', "/").trim_matches('/').to_owned()
+}
+
 /// Original spellings of path prefixes that differ only by case or Unicode
 /// normalization from another prefix in `paths`.
 fn colliding<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
-    let mut groups: HashMap<String, HashSet<&str>> = HashMap::new();
+    let mut first: HashMap<String, &str> = HashMap::new();
+    let mut out: HashSet<String> = HashSet::new();
     for path in paths {
         let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
         for end in ends {
             let prefix = &path[..end];
-            groups
-                .entry(files::fold(prefix))
-                .or_default()
-                .insert(prefix);
+            let folded = files::fold(prefix);
+            match first.get(&folded) {
+                Some(&seen) if seen != prefix => {
+                    out.insert(seen.to_owned());
+                    out.insert(prefix.to_owned());
+                }
+                Some(_) => {}
+                None => {
+                    first.insert(folded, prefix);
+                }
+            }
         }
     }
-    groups
-        .into_values()
-        .filter(|g| g.len() > 1)
-        .flatten()
-        .map(str::to_owned)
-        .collect()
+    out
 }
 
 fn collides(path: &str, colliding: &HashSet<String>) -> bool {
@@ -910,9 +918,37 @@ impl Peer {
         human: bool,
         recursive: bool,
         sort: &str,
+        search: Option<&str>,
         json: bool,
     ) -> Result<()> {
-        let mut list = self.list(path, recursive)?;
+        let path = normalize_remote(path);
+        let mut list = if let Some(q) = search.map(str::trim).filter(|q| !q.is_empty()) {
+            let req = self
+                .client
+                .get(format!("{}/list", self.url))
+                .bearer_auth(&self.token)
+                .query(&[
+                    ("path", path.as_str()),
+                    ("q", q),
+                    ("deep", "true"),
+                    ("limit", "500"),
+                ]);
+            let response = checked(req)?;
+            self.learn(&response);
+            response.json::<Listing>()?
+        } else if recursive {
+            let req = self
+                .client
+                .get(format!("{}/list", self.url))
+                .bearer_auth(&self.token)
+                .query(&[("path", path.as_str())])
+                .query(&[("recursive", true), ("hashes", false)]);
+            let response = checked(req)?;
+            self.learn(&response);
+            response.json::<Listing>()?
+        } else {
+            self.list(&path, false)?
+        };
         match sort {
             "size" => list.entries.sort_by(|a, b| {
                 b.dir
@@ -1097,6 +1133,8 @@ impl Peer {
 
     pub fn get(&self, path: &str, output: Option<PathBuf>, replace: bool) -> Result<()> {
         use std::io::IsTerminal;
+        let path = normalize_remote(path);
+        let path = path.as_str();
         files::validate(path)?;
         if output.as_deref() == Some(Path::new("-")) {
             let mut response = retrying(|| Ok(self.get_file(path)))?;
@@ -1527,7 +1565,6 @@ impl Peer {
                 let chunk = &remote.chunks[i];
                 if let Some(mine) = reusable(chunk) {
                     files::read_at_into(&mut source, mine.offset, mine.len, &mut chunk_buf)?;
-                    ensure!(sha256(&chunk_buf) == chunk.hash, CommitError::Changed);
                     whole.update(&chunk_buf);
                     out.write_all(&chunk_buf)?;
                     reused += chunk.len;
@@ -1677,7 +1714,8 @@ impl Peer {
             .file_name()
             .and_then(|n| n.to_str())
             .context("invalid filename")?;
-        let path = remote.as_deref().unwrap_or(name);
+        let remote_norm = remote.as_deref().map(normalize_remote);
+        let path = remote_norm.as_deref().unwrap_or(name);
         files::validate(path)?;
         let show = io::stderr().is_terminal();
         let checking = format!("Hashing {path}…");
@@ -1702,7 +1740,14 @@ impl Peer {
         }
         let started = Instant::now();
         let file_len = file.metadata().ok().map(|m| m.len());
-        self.upload_with_progress(file, path, &hash, old.as_deref(), show)?;
+        if let Err(e) = self.upload_with_progress(file, path, &hash, old.as_deref(), show) {
+            if !replace && e.to_string().contains("already exists") {
+                return Err(anyhow!(
+                    "{e} (add --replace to update it, or specify a different remote name)"
+                ));
+            }
+            return Err(e);
+        }
         let elapsed = started.elapsed().as_secs_f64();
         if let Some(b) = file_len.filter(|&b| b > 0 && elapsed >= 0.05) {
             let rate = (b as f64 / elapsed.max(0.001)) as u64;
@@ -1977,7 +2022,8 @@ impl Peer {
             }
             let input = File::open(file)?;
             let len = input.metadata()?.len();
-            let buffered = io::BufReader::with_capacity(256 * 1024, input);
+            let cap = (len.min(256 * 1024) as usize).max(4096);
+            let buffered = io::BufReader::with_capacity(cap, input);
             Ok(req.header("content-length", len).body(Body::sized(
                 SendProgress::new(buffered, len, 0, progress, self.limiter.clone()),
                 len,
@@ -2012,7 +2058,8 @@ impl Peer {
             let mut input = File::open(file)?;
             input.seek(SeekFrom::Start(offset))?;
             let len = size - offset;
-            let buffered = io::BufReader::with_capacity(256 * 1024, input.take(len));
+            let cap = (len.min(256 * 1024) as usize).max(4096);
+            let buffered = io::BufReader::with_capacity(cap, input.take(len));
             let mut req = self
                 .uploader
                 .put(format!("{}/file", self.url))
@@ -2136,19 +2183,19 @@ impl Peer {
         let (began, before) = (Instant::now(), MOVED.load(Ordering::Relaxed));
         let total: u64 = jobs.iter().map(|j| j.size).sum();
         let finished = AtomicUsize::new(0);
-        let over = AtomicBool::new(false);
+        let over = (Mutex::new(false), std::sync::Condvar::new());
         // An older host accepts only WORKERS uploads at once.
         let many_uploads = jobs.iter().any(|j| j.push) && self.features().small;
         let (small, rest): (Vec<&Job>, Vec<&Job>) = jobs
             .iter()
             .partition(|j| (!j.push || many_uploads) && j.size < files::SMALL);
         std::thread::scope(|outer| {
-            // Ends the progress thread however the workers finish: a panic
-            // in one must not leave this scope waiting for it forever.
-            struct Over<'a>(&'a AtomicBool);
+            // Ends the progress thread immediately when workers finish (0 ms exit tail).
+            struct Over<'a>(&'a (Mutex<bool>, std::sync::Condvar));
             impl Drop for Over<'_> {
                 fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
+                    *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    self.0.1.notify_all();
                 }
             }
             let _over = Over(&over);
@@ -2156,13 +2203,16 @@ impl Peer {
             // long transfer never looks hung and Desktop can plot speed.
             if (total >= PROGRESS_MIN || jobs.len() >= 5) && !crate::runlog::quiet() {
                 outer.spawn(|| {
-                    let mut last = Instant::now();
-                    while !over.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(200));
-                        if last.elapsed() < PROGRESS_EVERY || over.load(Ordering::Acquire) {
-                            continue;
+                    let (lock, cv) = &over;
+                    let mut done_flag = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*done_flag {
+                        let (g, _) = cv
+                            .wait_timeout(done_flag, PROGRESS_EVERY)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        done_flag = g;
+                        if *done_flag {
+                            break;
                         }
-                        last = Instant::now();
                         let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before);
                         let secs = began.elapsed().as_secs_f64().max(0.001);
                         let rate = moved as f64 / secs;
@@ -2651,6 +2701,13 @@ impl Peer {
                 );
             }
             println!("{summary}");
+            if dry && conflicts > 0 {
+                let example = conflict_paths
+                    .first()
+                    .map(|p| format!("--keep-local \"{p}\" or --keep-remote \"{p}\""))
+                    .unwrap_or_else(|| "--keep-local PATH or --keep-remote PATH".into());
+                println!("Resolve conflicts when ready by re-running with {example}");
+            }
         }
         allowed?;
         ensure!(

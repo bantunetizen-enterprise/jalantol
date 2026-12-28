@@ -121,7 +121,7 @@ fn number(v: &Value) -> Option<u64> {
     v.as_str().and_then(|n| n.parse().ok())
 }
 
-fn scan(google: &google::Google, pick: &Pick) -> Result<Inventory> {
+fn scan(google: &google::Google, pick: &Pick, keep_all: bool) -> Result<Inventory> {
     let mut top = format!("Jalantol/{}", pick.device);
     if let Some(d) = pick.dest {
         ensure!(
@@ -257,7 +257,9 @@ fn scan(google: &google::Google, pick: &Pick) -> Result<Inventory> {
             if let Some(tag) = props["path"].as_str() {
                 found.moved = tag != hex::encode(Sha256::digest(&found.rel));
             }
-            inv.all.push((found.created, found.run, found.rel.clone()));
+            if keep_all {
+                inv.all.push((found.created, found.run, found.rel.clone()));
+            }
             if pick.before.is_some_and(|b| found.created >= b) {
                 inv.later += 1;
                 continue;
@@ -288,7 +290,7 @@ fn date(t: &DateTime<Utc>) -> String {
 
 /// `--list`: what a restore would bring back, without downloading anything.
 pub fn list(google: &google::Google, pick: &Pick) -> Result<String> {
-    let inv = scan(google, pick)?;
+    let inv = scan(google, pick, false)?;
     ensure!(
         !inv.newest.is_empty(),
         "no Jalantol backups found under {}",
@@ -366,6 +368,7 @@ pub fn timeline(google: &google::Google, pick: &Pick) -> Result<String> {
             dest: pick.dest,
             before: None,
         },
+        true,
     )?;
     ensure!(
         !inv.all.is_empty(),
@@ -522,7 +525,7 @@ pub fn compare(
 ) -> Result<String> {
     ensure!(folder.is_dir(), "{} is not a folder", folder.display());
     let root = folder.canonicalize()?;
-    let inv = scan(google, pick)?;
+    let inv = scan(google, pick, false)?;
     ensure!(
         !inv.newest.is_empty(),
         "no Jalantol backups found under {}",
@@ -670,7 +673,7 @@ pub fn restore_drive(
         );
         ensure!(output.is_dir(), "{} is not a folder", output.display());
     }
-    let inv = scan(google, pick)?;
+    let inv = scan(google, pick, false)?;
     ensure!(
         !inv.newest.is_empty(),
         "no Jalantol backups found under {}",

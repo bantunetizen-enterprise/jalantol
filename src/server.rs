@@ -691,6 +691,8 @@ struct Params {
     inline: Option<String>,
     /// Bypass server HashCache to re-hash files from disk (used by `jalantol verify`).
     fresh: bool,
+    /// When `false`, skip computing SHA-256 digests on recursive listings (`jalantol ls -r`).
+    hashes: Option<bool>,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -846,10 +848,12 @@ async fn list(
         let cache = (!q.fresh).then_some(&s.cache);
         let listing = if q.tree {
             files::tree(&source, &s.root, &q.path, s.write, cache)
+        } else if q.hashes == Some(false) {
+            files::list_from_unhashed(&source, &s.root, &q.path, q.recursive, s.write)
         } else {
             files::list_from(&source, &s.root, &q.path, q.recursive, s.write, cache)
         };
-        if !q.fresh && heavy && q.path.is_empty() {
+        if !q.fresh && heavy && q.path.is_empty() && q.hashes != Some(false) {
             let _ = s.cache.save();
         }
         listing
@@ -870,7 +874,7 @@ async fn list(
             return Ok(Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, tag)
-                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::CACHE_CONTROL, "private, no-cache")
                 .body(Body::empty())
                 .unwrap());
         }
@@ -878,8 +882,10 @@ async fn list(
         if let Ok(hv) = HeaderValue::from_str(&tag) {
             resp.headers_mut().insert(header::ETAG, hv);
         }
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        );
         return Ok(resp);
     }
     Ok(Json(page).into_response())
@@ -1866,6 +1872,16 @@ async fn upload(
         let _live = files::Live::new(&part);
         let (target, name) = (at.clone(), part.clone());
         let file = blocking(move || {
+            // Do not create a 0-byte `.part` file when `offset > 0` and no part exists.
+            if offset > 0 {
+                let have = target.metadata(&name).map(|m| m.len()).unwrap_or(0);
+                if have < offset {
+                    return Err((
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "Upload offset is ahead of the host",
+                    ));
+                }
+            }
             let file = target.part(&name).map_err(|_| IO_ERROR)?;
             let have = file.metadata().map_err(|_| IO_ERROR)?.len();
             if have < offset {
@@ -1882,14 +1898,25 @@ async fn upload(
         file.seek(SeekFrom::Start(offset))
             .await
             .map_err(|_| IO_ERROR)?;
-        let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, file);
+        let cap = (size.min(1 << 20) as usize).max(4096);
+        let mut writer = tokio::io::BufWriter::with_capacity(cap, file);
         // Hash inline on fresh (`offset == 0`) uploads to skip a full post-write re-read.
         let mut inline_hash = (offset == 0).then(Sha256::new);
         let received = incoming.copy(size, &mut writer, inline_hash.as_mut()).await;
-        // Keep what arrived, so the client can continue from here.
+        // Keep what arrived, so the client can continue from here; unlink empty fresh parts.
         let flushed = writer.flush().await;
         let _ = writer.get_ref().sync_data().await;
         drop(writer);
+        if received.is_err() && offset == 0 {
+            let (target, name) = (at.clone(), part.clone());
+            let _ = blocking(move || {
+                if target.metadata(&name).is_ok_and(|m| m.len() == 0) {
+                    let _ = target.remove(&name);
+                }
+                Ok(())
+            })
+            .await;
+        }
         received?;
         flushed.map_err(|_| IO_ERROR)?;
         incoming.finish().await?;
@@ -1926,12 +1953,15 @@ async fn upload(
     let at = prepare(&s, &q, size).await?;
     let tmp = blocking(move || {
         let tmp = at.stage().map_err(|_| IO_ERROR)?;
-        let _ = fs2::FileExt::allocate(tmp.as_file(), size);
+        if size >= crate::files::SMALL {
+            let _ = fs2::FileExt::allocate(tmp.as_file(), size);
+        }
         Ok(tmp)
     })
     .await?;
-    let file = tokio::fs::File::from_std(tmp.reopen().map_err(|_| IO_ERROR)?);
-    let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, file);
+    let file = tokio::fs::File::from_std(tmp.as_file().try_clone().map_err(|_| IO_ERROR)?);
+    let cap = (size.min(1 << 20) as usize).max(4096);
+    let mut writer = tokio::io::BufWriter::with_capacity(cap, file);
     let mut digest = Sha256::new();
     let mut count = 0;
     while let Some(chunk) = incoming.next().await? {
@@ -2110,8 +2140,9 @@ async fn delta(
         return Err(bad);
     }
     let mut source = tokio::fs::File::from_std(old_file);
-    let file = tokio::fs::File::from_std(tmp.reopen().map_err(|_| IO_ERROR)?);
-    let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, file);
+    let file = tokio::fs::File::from_std(tmp.as_file().try_clone().map_err(|_| IO_ERROR)?);
+    let cap = (size.min(1 << 20) as usize).max(4096);
+    let mut writer = tokio::io::BufWriter::with_capacity(cap, file);
     let mut digest = Sha256::new();
     let mut copy_buf = vec![0u8; 256 * 1024];
     for op in recipe.ops {

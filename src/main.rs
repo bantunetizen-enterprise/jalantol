@@ -30,7 +30,7 @@ use std::{
 #[command(
     version,
     about,
-    after_help = "HOST is a Tailscale device name, Tailscale IPv4 or 127.0.0.1, optionally followed by :PORT (default 7433). Clients read JALANTOL_TOKEN, then a key stored with `jalantol key save HOST`, or prompt for the access key."
+    after_help = "HOST is a Tailscale device name, Tailscale IPv4 or 127.0.0.1, optionally followed by :PORT (default 7433). Clients read JALANTOL_TOKEN, then a key stored with `jalantol key save HOST`, or prompt for the access key.\n\nExamples:\n  jalantol serve ./Projects --tailscale --write      Share a folder over Tailscale\n  jalantol ls spark --human --search report          Search remote files instantly\n  jalantol get spark report.pdf                      Download a file from a peer\n  jalantol sync spark ./Projects --two-way           Sync both directions safely"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -148,6 +148,9 @@ enum Action {
         /// Sort order: name, size, or modified.
         #[arg(long, default_value = "name", value_parser = ["name", "size", "modified"])]
         sort: String,
+        /// Search filenames recursively on the host without hashing files.
+        #[arg(short = 's', long, value_name = "QUERY")]
+        search: Option<String>,
         /// Print as JSON (for scripts).
         #[arg(long)]
         json: bool,
@@ -311,7 +314,12 @@ enum KeyAction {
         offline: bool,
     },
     /// Say whether a key is stored for a share, with its fingerprint.
-    Status { host: String },
+    Status {
+        host: String,
+        /// Verify the stored key against the live share.
+        #[arg(long)]
+        check: bool,
+    },
     /// Remove the stored key for a share.
     Forget { host: String },
     /// List the shares with a stored key, where each is kept, and fingerprints.
@@ -397,6 +405,19 @@ enum ServiceAction {
         /// Print as JSON (for scripts and the desktop app).
         #[arg(long)]
         json: bool,
+    },
+    /// Show the newest log lines of a share service.
+    Logs {
+        #[arg(long, default_value = "share")]
+        name: String,
+        /// Number of recent lines to display.
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
+    /// Restart an installed share service without changing its settings or key.
+    Restart {
+        #[arg(long, default_value = "share")]
+        name: String,
     },
     /// Stop the service and remove it (and its key unless --keep-key).
     Uninstall {
@@ -494,12 +515,19 @@ fn server_key(file: Option<&std::path::Path>) -> Result<(String, Option<String>)
 /// Strips accidental `"Access key:"` labels, quotes, and surrounding whitespace
 /// from a pasted share key.
 fn sanitize_key(raw: &str) -> String {
-    let s = raw.trim();
-    let s = s
-        .strip_prefix("Access key:")
-        .or_else(|| s.strip_prefix("access key:"))
-        .unwrap_or(s)
-        .trim();
+    let mut s = raw.trim();
+    for prefix in [
+        "Access key:",
+        "access key:",
+        "JALANTOL_TOKEN=",
+        "jalantol_token=",
+        "Bearer ",
+        "bearer ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
     s.trim_matches(|c| c == '"' || c == '\'').trim().to_owned()
 }
 
@@ -634,6 +662,8 @@ fn run(action: Action) -> Result<()> {
                 json,
             } => service::status(&name, show_key, json),
             ServiceAction::List { json } => service::list(json),
+            ServiceAction::Logs { name, lines } => service::logs(&name, lines),
+            ServiceAction::Restart { name } => service::restart(&name),
             ServiceAction::Uninstall { name, keep_key } => service::uninstall(&name, keep_key),
         },
         #[cfg(feature = "drive")]
@@ -824,8 +854,9 @@ fn run(action: Action) -> Result<()> {
             human,
             recursive,
             sort,
+            search,
             json,
-        } => Peer::new(host)?.ls(&path, human, recursive, &sort, json),
+        } => Peer::new(host)?.ls(&path, human, recursive, &sort, search.as_deref(), json),
         Action::Get {
             host,
             path,
@@ -1156,9 +1187,9 @@ fn key_command(action: KeyAction) -> Result<()> {
             }
             return Ok(());
         }
-        KeyAction::Save { host, .. } | KeyAction::Status { host } | KeyAction::Forget { host } => {
-            (host.clone(), devices::resolve(host)?)
-        }
+        KeyAction::Save { host, .. }
+        | KeyAction::Status { host, .. }
+        | KeyAction::Forget { host } => (host.clone(), devices::resolve(host)?),
     };
     match action {
         KeyAction::Save { offline, .. } => {
@@ -1184,12 +1215,25 @@ fn key_command(action: KeyAction) -> Result<()> {
             );
             println!("ls, get, send and sync use it when JALANTOL_TOKEN is not set.");
         }
-        KeyAction::Status { .. } => match keystore::find(&addr) {
-            Some(stored) => println!(
-                "A key for {addr} is stored in {} (fingerprint {}).",
-                stored.place,
-                keystore::fingerprint(&stored.key)
-            ),
+        KeyAction::Status { check, .. } => match keystore::find(&addr) {
+            Some(stored) => {
+                println!(
+                    "A key for {addr} is stored in {} (fingerprint {}).",
+                    stored.place,
+                    keystore::fingerprint(&stored.key)
+                );
+                if check {
+                    match client::Peer::with_key(&host, stored.key.clone())?.check() {
+                        Ok(()) => println!("Verified: {addr} accepted this key."),
+                        Err(e) if client::unauthorized(&e) => {
+                            return Err(e.context(format!(
+                                "{addr} refused the stored key; update it with `jalantol key save {host}`"
+                            )));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             None => println!("No key is stored for {addr}."),
         },
         KeyAction::List { .. } => unreachable!("handled above"),
@@ -1324,12 +1368,29 @@ fn doctor(json: bool, check: bool) -> Result<()> {
     let failing_schedules: Vec<serde_json::Value> = tasks
         .iter()
         .filter_map(|job| {
-            let last = runlog::last_outcome(&job.log)?;
-            (!last.starts_with("ok")).then(|| {
+            let mut problems = Vec::new();
+            if !job.folder.is_dir() {
+                problems.push(format!("folder missing ({})", job.folder.display()));
+            }
+            if devices::resolve(&job.host)
+                .ok()
+                .is_some_and(|addr| keystore::lookup(&addr).is_none())
+            {
+                problems.push(format!(
+                    "no stored key (run `jalantol key save {}`)",
+                    job.host
+                ));
+            }
+            if let Some(last) = runlog::last_outcome(&job.log)
+                && !last.starts_with("ok")
+            {
+                problems.push(last);
+            }
+            (!problems.is_empty()).then(|| {
                 serde_json::json!({
                     "name": schedule::shown_name(&job.name),
                     "host": job.host,
-                    "last_sync": last,
+                    "last_sync": problems.join("; "),
                 })
             })
         })

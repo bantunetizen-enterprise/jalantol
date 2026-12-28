@@ -33,6 +33,7 @@ function options() {
 function updateSyncExplain() {
   const box = el("syncExplain");
   if (!box) return;
+  if (!el("locked").hidden) { box.textContent = ""; return; }
   const m = mode();
   const host = normalizeHost(el("host").value) || "the share";
   const folder = el("folder").value ? (el("folder").value.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || el("folder").value) : "your folder";
@@ -102,6 +103,53 @@ function renderChips(outText, conflictsCount, dry = false) {
   }));
   box.hidden = !chips.length;
 }
+function renderPreviewBuckets(outText, dry) {
+  const box = el("previewBuckets");
+  if (!box) return;
+  if (!dry || !outText) {
+    box.replaceChildren();
+    box.hidden = true;
+    return;
+  }
+  const buckets = {
+    receive: { title: "Receiving to this computer", items: [] },
+    send: { title: "Sending to the share", items: [] },
+    delta: { title: "Fast delta updates", items: [] },
+    trash: { title: "Moving to .jalantol-trash", items: [] },
+    conflict: { title: "Conflicts (both versions kept)", items: [] },
+  };
+  for (const raw of outText.split(/\r?\n/)) {
+    const l = raw.trim();
+    if (/^(GET|COPY)\s+/.test(l)) buckets.receive.items.push(l.replace(/^(GET|COPY)\s+/, ""));
+    else if (/^SEND\s+/.test(l)) buckets.send.items.push(l.replace(/^SEND\s+/, ""));
+    else if (/^DELTA\s+/.test(l)) buckets.delta.items.push(l.replace(/^DELTA\s+/, ""));
+    else if (/^(DELETE|TRASH)\s+/.test(l)) buckets.trash.items.push(l.replace(/^(DELETE|TRASH)\s+/, ""));
+    else if (/^CONFLICT\s+/.test(l)) buckets.conflict.items.push(l.replace(/^CONFLICT\s+/, ""));
+  }
+  const nodes = [];
+  for (const b of Object.values(buckets)) {
+    if (!b.items.length) continue;
+    const det = document.createElement("details");
+    det.open = b.items.length <= 12;
+    const sum = document.createElement("summary");
+    sum.textContent = `${b.title} (${b.items.length})`;
+    const ul = document.createElement("ul");
+    for (const item of b.items.slice(0, 200)) {
+      const li = document.createElement("li");
+      li.textContent = item;
+      ul.append(li);
+    }
+    if (b.items.length > 200) {
+      const more = document.createElement("li");
+      more.textContent = `… and ${b.items.length - 200} more`;
+      ul.append(more);
+    }
+    det.append(sum, ul);
+    nodes.push(det);
+  }
+  box.replaceChildren(...nodes);
+  box.hidden = !nodes.length;
+}
 function show(title, result, banner = "", dry = false, showChips = false) {
   hasResult = true;
   el("result").hidden = false;
@@ -112,8 +160,13 @@ function show(title, result, banner = "", dry = false, showChips = false) {
   }
   const combined = [result.out, result.err].filter(t => t && t.trim()).join("\n").trim() || "Nothing to report.";
   el("output").textContent = combined;
-  if (showChips) renderChips(result.out, (result.conflicts || []).length, dry);
-  else if (el("syncChips")) { el("syncChips").replaceChildren(); el("syncChips").hidden = true; }
+  if (showChips) {
+    renderChips(result.out, (result.conflicts || []).length, dry);
+    renderPreviewBuckets(result.out, dry);
+  } else {
+    if (el("syncChips")) { el("syncChips").replaceChildren(); el("syncChips").hidden = true; }
+    renderPreviewBuckets("", false);
+  }
   const bulk = el("bulkConflicts");
   const conflictList = result.conflicts || [];
   if (bulk) {
@@ -271,6 +324,12 @@ async function refresh() {
     if (el("conflicts")) el("conflicts").replaceChildren();
     if (el("bulkConflicts")) { el("bulkConflicts").replaceChildren(); el("bulkConflicts").hidden = true; }
     if (el("syncChips")) { el("syncChips").replaceChildren(); el("syncChips").hidden = true; }
+    if (el("previewBuckets")) { el("previewBuckets").replaceChildren(); el("previewBuckets").hidden = true; }
+    if (el("syncExplain")) el("syncExplain").textContent = "";
+    if (el("missing")) el("missing").textContent = "";
+    syncRateSamples = [];
+    if (el("syncSpark")) { el("syncSpark").replaceChildren(); el("syncSpark").hidden = true; }
+    committed = null;
     if (el("trashList")) el("trashList").replaceChildren();
     if (el("trashActions")) el("trashActions").replaceChildren();
     if (el("progress")) el("progress").textContent = "";
@@ -405,39 +464,55 @@ function fmtSize(n) {
 function computeLineDiff(aText, bText) {
   const a = (aText || "").split(/\r?\n/);
   const b = (bText || "").split(/\r?\n/);
-  // Cap LCS DP matrix at 300x300 lines to keep UI instant; fall back to index compare past that.
-  if (a.length <= 300 && b.length <= 300) {
-    const m = a.length, n = b.length;
+  // Trim common prefix & suffix before applying the 300x300 LCS cap so large files
+  // with localized edits still get accurate LCS alignment.
+  let pre = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (pre < minLen && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < minLen - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  const aMid = a.slice(pre, a.length - suf);
+  const bMid = b.slice(pre, b.length - suf);
+  const left = [], right = [];
+  for (let i = 0; i < pre; i++) {
+    left.push({ kind: "same", num: i + 1, text: a[i] });
+    right.push({ kind: "same", num: i + 1, text: b[i] });
+  }
+  if (aMid.length <= 300 && bMid.length <= 300) {
+    const m = aMid.length, n = bMid.length;
     const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
     for (let i = m - 1; i >= 0; i--) {
       for (let j = n - 1; j >= 0; j--) {
-        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+        dp[i][j] = aMid[i] === bMid[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
       }
     }
-    const left = [], right = [];
     let i = 0, j = 0;
     while (i < m || j < n) {
-      if (i < m && j < n && a[i] === b[j]) {
-        left.push({ kind: "same", num: i + 1, text: a[i] });
-        right.push({ kind: "same", num: j + 1, text: b[j] });
+      if (i < m && j < n && aMid[i] === bMid[j]) {
+        left.push({ kind: "same", num: pre + i + 1, text: aMid[i] });
+        right.push({ kind: "same", num: pre + j + 1, text: bMid[j] });
         i++; j++;
       } else if (j < n && (i === m || dp[i][j + 1] >= dp[i + 1][j])) {
         left.push({ kind: "gap", num: "", text: "" });
-        right.push({ kind: "add", num: j + 1, text: b[j] });
+        right.push({ kind: "add", num: pre + j + 1, text: bMid[j] });
         j++;
       } else {
-        left.push({ kind: "del", num: i + 1, text: a[i] });
+        left.push({ kind: "del", num: pre + i + 1, text: aMid[i] });
         right.push({ kind: "gap", num: "", text: "" });
         i++;
       }
     }
-    return { left, right };
+  } else {
+    const max = Math.max(aMid.length, bMid.length);
+    for (let i = 0; i < max; i++) {
+      const same = aMid[i] === bMid[i];
+      left.push({ kind: same ? "same" : aMid[i] === undefined ? "gap" : "del", num: aMid[i] === undefined ? "" : pre + i + 1, text: aMid[i] ?? "" });
+      right.push({ kind: same ? "same" : bMid[i] === undefined ? "gap" : "add", num: bMid[i] === undefined ? "" : pre + i + 1, text: bMid[i] ?? "" });
+    }
   }
-  const max = Math.max(a.length, b.length), left = [], right = [];
-  for (let i = 0; i < max; i++) {
-    const same = a[i] === b[i];
-    left.push({ kind: same ? "same" : a[i] === undefined ? "gap" : "del", num: a[i] === undefined ? "" : i + 1, text: a[i] ?? "" });
-    right.push({ kind: same ? "same" : b[i] === undefined ? "gap" : "add", num: b[i] === undefined ? "" : i + 1, text: b[i] ?? "" });
+  for (let i = 0; i < suf; i++) {
+    left.push({ kind: "same", num: a.length - suf + i + 1, text: a[a.length - suf + i] });
+    right.push({ kind: "same", num: b.length - suf + i + 1, text: b[b.length - suf + i] });
   }
   return { left, right };
 }
@@ -519,7 +594,7 @@ async function openCompare(path) {
     const left = document.createElement("div");
     left.textContent = `This computer: ${fmtSize(info.local_size)}${localTime}`;
     const right = document.createElement("div");
-    right.textContent = `Share: ${fmtSize(info.remote_size)}${remoteTime}` + (info.text_preview ? "" : " (binary or >256 KB — preview skipped)");
+    right.textContent = `Share: ${fmtSize(info.remote_size)}${remoteTime}` + (info.text_preview || info.image_preview ? "" : " (binary or >256 KB — preview skipped)");
     if (info.local_modified && info.remote_modified && info.local_modified !== info.remote_modified) {
       const diffSec = info.local_modified - info.remote_modified;
       (diffSec > 0 ? left : right).append(mkBadge(`Newer · ${fmtAhead(diffSec)}`));
@@ -593,6 +668,18 @@ async function openCompare(path) {
       if (diffBar) diffBar.hidden = true;
       grid.hidden = true;
     }
+    const imgsBox = el("compareImgs");
+    if (imgsBox) {
+      if (info.image_preview && info.local_image && info.remote_image) {
+        if (el("compareLocalImg")) el("compareLocalImg").src = info.local_image;
+        if (el("compareRemoteImg")) el("compareRemoteImg").src = info.remote_image;
+        imgsBox.hidden = false;
+      } else {
+        if (el("compareLocalImg")) el("compareLocalImg").removeAttribute("src");
+        if (el("compareRemoteImg")) el("compareRemoteImg").removeAttribute("src");
+        imgsBox.hidden = true;
+      }
+    }
     const resolve = (side) => {
       dlg.close();
       task(`Keeping ${side === "local" ? "this computer's" : "the share's"} version…`, async () => {
@@ -634,8 +721,9 @@ async function openCompare(path) {
 }
 async function loadSyncPresets() {
   const bar = el("syncPresets");
-  if (!bar) return;
+  if (!bar || !el("locked").hidden) return;
   const list = await invoke("sync_presets").catch(() => []);
+  if (!el("locked").hidden) return;
   if (!Array.isArray(list) || list.length < 2) {
     bar.replaceChildren();
     bar.hidden = true;
@@ -719,10 +807,23 @@ function clearCompareModal() {
   if (el("compareMeta")) el("compareMeta").replaceChildren();
   if (el("compareDiffPos")) el("compareDiffPos").textContent = "";
   if (el("compareOnlyDiff")) el("compareOnlyDiff").onchange = null;
+  if (el("compareLocalImg")) el("compareLocalImg").removeAttribute("src");
+  if (el("compareRemoteImg")) el("compareRemoteImg").removeAttribute("src");
+  if (el("compareImgs")) el("compareImgs").hidden = true;
   for (const id of ["compareKeepBoth", "compareKeepLocal", "compareKeepRemote", "comparePrevDiff", "compareNextDiff"]) {
     if (el(id)) el(id).onclick = null;
   }
 }
+el("compareModal")?.addEventListener("keydown", e => {
+  if (!el("compareModal")?.open) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA") return;
+  if (e.key === "ArrowUp" && el("comparePrevDiff") && !el("comparePrevDiff").disabled) { e.preventDefault(); el("comparePrevDiff").click(); }
+  else if (e.key === "ArrowDown" && el("compareNextDiff") && !el("compareNextDiff").disabled) { e.preventDefault(); el("compareNextDiff").click(); }
+  else if (e.key === "1" && el("compareKeepLocal")) { e.preventDefault(); el("compareKeepLocal").click(); }
+  else if (e.key === "2" && el("compareKeepRemote")) { e.preventDefault(); el("compareKeepRemote").click(); }
+  else if ((e.key === "b" || e.key === "B") && el("compareKeepBoth")) { e.preventDefault(); el("compareKeepBoth").click(); }
+});
 el("compareModal")?.addEventListener("close", () => {
   if (!el("compareModal")?.open) clearCompareModal();
 });
@@ -743,6 +844,7 @@ addEventListener("pagehide", () => {
   disposed = true;
   unwatch();
   hideSyncKey();
+  if (el("key")) el("key").value = "";
   clearCompareModal();
   while (unlisteners.length) {
     try { unlisteners.pop()(); } catch {}
@@ -894,7 +996,7 @@ function loadTailscaleDevices() {
   if (!dl || loadingDevices) return;
   loadingDevices = true;
   invoke("tailscale_devices").then(list => {
-    if (!Array.isArray(list)) return;
+    if (!Array.isArray(list) || !el("locked").hidden) return;
     const valid = list.filter(d => d && d.name && d.ip);
     const counts = new Map();
     for (const d of valid) {

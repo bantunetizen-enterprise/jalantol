@@ -223,7 +223,7 @@ pub(super) fn generate(path: &Path, ip: IpAddr, valid_days: Option<u32>) -> Resu
         .create(path)
         .context("Use a new private identity directory")?;
     #[cfg(windows)]
-    crate::service::restrict_windows_acl(path);
+    crate::service::restrict_windows_acl(path)?;
     fs::create_dir(path.join("peers"))?;
     let key_pem = zeroize::Zeroizing::new(key.serialize_pem());
     write_private_new(&path.join("key.pem"), key_pem.as_bytes())?;

@@ -461,6 +461,23 @@ impl Hub {
                     .unwrap()
                     .remove(&(source.clone(), dest.clone()));
                 self.release(&source, &dest)?;
+                let still_scheduled: bool = self
+                    .db()
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM schedules WHERE source=? AND dest=?)",
+                        params![source, dest],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if !still_scheduled {
+                    let pair_key = json!([source, dest]);
+                    for prefix in ["audit:", "walk:audit:", "guard_mode:"] {
+                        let _ = self.db().execute(
+                            "DELETE FROM meta WHERE k=?",
+                            [format!("{prefix}{pair_key}")],
+                        );
+                    }
+                }
             }
         } else {
             self.db()
@@ -804,6 +821,7 @@ impl Hub {
             thread::sleep(Duration::from_millis(200));
         }
         self.flush_log();
+        self.readers.clear();
         let _ = self.db().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     pub fn work(&self) -> Result<bool> {
@@ -1012,8 +1030,17 @@ impl Hub {
                     return;
                 };
                 if w.watch(&h.root, notify::RecursiveMode::Recursive).is_err() {
-                    h.log("watch", "Using five minute scans");
-                    return;
+                    h.log("watch", "Using five minute scans (retrying watcher)");
+                    for _ in 0..12 {
+                        if h.runtime
+                            .stopping
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        thread::sleep(Duration::from_secs(5));
+                    }
+                    continue;
                 }
                 loop {
                     match rx.recv_timeout(Duration::from_secs(5)) {
@@ -1187,6 +1214,10 @@ impl Hub {
                             .and_then(|s| s.parse::<i64>().ok())
                             .unwrap_or(0)
                             < now() - 30 * 86400
+                        && !h
+                            .runtime
+                            .audit_active
+                            .swap(true, std::sync::atomic::Ordering::AcqRel)
                     {
                         next_audit = now() + 3600;
                         let audit = h.clone();
@@ -1194,6 +1225,10 @@ impl Hub {
                             if let Err(e) = audit.audit() {
                                 audit.log("audit failed", &e.to_string());
                             }
+                            audit
+                                .runtime
+                                .audit_active
+                                .store(false, std::sync::atomic::Ordering::Release);
                         });
                     }
                     if p.monthly {

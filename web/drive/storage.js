@@ -17,7 +17,8 @@ let cachedAnalysis, cachedView, cachedPanel, inventoryVersion = 0, storageAbort 
 function dropStorageCache(){
   storageAbort?.abort();
   storageAbort=null;
-  cachedAnalysis=cachedView=cachedPanel=undefined;
+  cachedBase=cachedAnalysis=cachedView=cachedPanel=undefined;
+  storageQuery="";
   if(!analyzing)inventory=null;
 }
 const storageLimit = 100000;
@@ -114,31 +115,41 @@ function rectangles(items,x=0,y=0,w=100,h=100){
   return w*2>h ? [...rectangles(a,x,y,w*ratio,h),...rectangles(b,x+w*ratio,y,w*(1-ratio),h)]
     : [...rectangles(a,x,y,w,h*ratio),...rectangles(b,x,y+h*ratio,w,h*(1-ratio))];
 }
-function storageAnalysis(p){
-  const key=[inventoryVersion,groupBy,p.keep_models,p.archive_days].join("/");
-  if(cachedAnalysis?.files===inventory && cachedAnalysis.key===key)return cachedAnalysis;
-  // Sort positions, not copies of 100k rows.
+let cachedBase = null, storageQuery = "";
+function storageBase(p){
+  const key=[inventoryVersion,p.keep_models,p.archive_days].join("/");
+  if(cachedBase?.files===inventory && cachedBase.key===key)return cachedBase;
+  // Sort positions once per inventory/policy change — never re-sorted on groupBy switch.
   const order=Uint32Array.from(inventory.keys()).sort((a,b)=>inventory[b].size-inventory[a].size);
-  const grouped=new Map(), byKey=new Map();
-  for(const f of inventory){
-    const name=groupName(f);
-    grouped.set(name,(grouped.get(name)||0)+f.size);
-    if(f.key!=null)byKey.set(String(f.key),f);
-  }
-  const groups=Array.from(grouped,([name,size])=>({name,size})).filter(g=>g.size).sort((a,b)=>b.size-a.size);
+  const byKey=new Map();
+  for(const f of inventory)if(f.key!=null)byKey.set(String(f.key),f);
   const s=storageStats(inventory,p);
   let localBytes=0;
   for(const f of inventory)if(f.device===overview.devices[0] && s.eligible(f))localBytes+=f.size;
+  return cachedBase={files:inventory,key,order,byKey,localBytes,s};
+}
+function storageAnalysis(p){
+  const key=[inventoryVersion,groupBy,p.keep_models,p.archive_days].join("/");
+  if(cachedAnalysis?.files===inventory && cachedAnalysis.key===key)return cachedAnalysis;
+  const base=storageBase(p);
+  const grouped=new Map();
+  for(const f of inventory){
+    const name=groupName(f);
+    grouped.set(name,(grouped.get(name)||0)+f.size);
+  }
+  const groups=Array.from(grouped,([name,size])=>({name,size})).filter(g=>g.size).sort((a,b)=>b.size-a.size);
   cachedView=undefined;
-  return cachedAnalysis={files:inventory,key,order,groups,byKey,localBytes,s};
+  return cachedAnalysis={files:inventory,key,order:base.order,groups,byKey:base.byKey,localBytes:base.localBytes,s:base.s};
 }
 function storageFiltered(a,p){
-  const key=[a.key,storageView,selectedGroup,Math.floor(Date.now()/3.6e6)].join("\0");
+  const q=storageQuery.trim().toLowerCase();
+  const key=[a.key,storageView,selectedGroup,q,Math.floor(Date.now()/3.6e6)].join("\0");
   if(cachedView?.analysis===a && cachedView.key===key)return cachedView.rows;
   const {s,order}=a, now=Date.now()/1000, rows=[];
   for(const i of order){
     const f=inventory[i];
     if(selectedGroup && groupName(f)!==selectedGroup)continue;
+    if(q && !(f.path||"").toLowerCase().includes(q) && !(f.device||"").toLowerCase().includes(q) && !(f.dest||"").toLowerCase().includes(q))continue;
     if(storageView==="Duplicates" && !(s.hashes.get(f.hash).length>1))continue;
     if(storageView==="Older files" && !(f.modified>0 && now-f.modified>=p.archive_days*86400))continue;
     if(storageView==="Checkpoints" && !modelFile(f))continue;
@@ -152,7 +163,7 @@ function storageFiltered(a,p){
 function storagePanel(){
   if(!analyzing && Date.now()-lastScan>15*60*1000)queueMicrotask(analyzeStorage);
   const p=prefs();
-  const panelKey=[inventoryVersion,inventory?.length||0,analyzing,storageError,storageView,groupBy,selectedGroup,storagePage,p.archive_days,p.keep_models,Math.floor(Date.now()/3.6e6)].join("\0");
+  const panelKey=[inventoryVersion,inventory?.length||0,analyzing,storageError,storageView,groupBy,selectedGroup,storageQuery,storagePage,p.archive_days,p.keep_models,Math.floor(Date.now()/3.6e6)].join("\0");
   if(cachedPanel?.key===panelKey && cachedPanel.files===inventory)return cachedPanel.html;
   const controls='<div class="st-row"><h3>Storage manager</h3>'+storageButton("analyze",analyzing?"Analyzing…":"Analyze storage",analyzing?"disabled":"")+storageButton("policy","Retention settings")+'</div>';
   if(!inventory?.length){
@@ -166,6 +177,8 @@ function storagePanel(){
   if(groups.length>11)show.push({name:"Other groups",size:groups.slice(11).reduce((n,g)=>n+g.size,0),other:true});
   const map=rectangles(show).map(({name,size,x,y,w,h,other},i)=>
     '<button type="button" title="'+esc(name+' · '+bytes(size))+'" data-storage="group" data-group="'+esc(name)+'" style="left:'+x+'%;top:'+y+'%;width:'+w+'%;height:'+h+'%;background:var(--tile'+(i%6)+')" '+(other?"disabled":"")+'><span>'+esc(name)+'<br>'+bytes(size)+'</span></button>').join("");
+  const totalMapBytes=show.reduce((n,g)=>n+g.size,0)||1;
+  const legend=show.map((g,i)=>'<span><i style="background:var(--tile'+(i%6)+')"></i>'+esc(g.name)+' '+Math.round((g.size/totalMapBytes)*100)+'%</span>').join("");
   const chip=(kind,name,on)=>storageButton(kind,name,'data-name="'+esc(name)+'" aria-pressed="'+on+'"');
   const stat=(title,n)=>'<div><small>'+title+'</small><strong>'+bytes(n)+'</strong></div>';
   const views=["Largest","Duplicates","Older files","Checkpoints","Review","Archived"];
@@ -184,9 +197,10 @@ function storagePanel(){
   const html='<section class="entry st">'+controls+'<small>'+esc(storageError|| (inventory.length+" latest verified paths · "+new Date(lastScan).toLocaleTimeString()))+'</small>'+
     '<div class="st-stats">'+stat("Logical size",s.logical)+stat("Shared references save",s.logical-s.unique)+stat("Duplicate objects",s.redundant)+stat("Local archive candidates",localBytes)+'</div>'+
     '<div class="st-row"><h3>Usage by '+groupBy.toLowerCase()+'</h3>'+["Folder","Device","Type"].map(n=>chip("groupBy",n,n===groupBy)).join("")+'</div>'+
-    (map?'<div class="st-map">'+map+'</div>':"")+
+    (map?'<div class="st-map">'+map+'</div><div class="st-legend">'+legend+'</div>':"")+
     '<small>Latest managed paths by original size. Google quota also includes history, encryption and other services.</small>'+
     '<div class="st-row">'+views.map(n=>chip("view",n,n===storageView)).join("")+'</div>'+
+    '<input type="search" id="stSearch" class="st-search" placeholder="Filter paths, devices, or extensions…" value="'+esc(storageQuery)+'" aria-label="Filter storage paths">'+
     '<p>'+filtered.length+' paths '+(selectedGroup?storageButton("clear","× "+selectedGroup):"")+'</p>'+
     '<small>Review after '+p.archive_days+' days without modification. Keep the latest '+p.keep_models+' checkpoints per folder and all model shards. Review runs automatically. Moving files to trash requires confirmation on their source computer.</small>'+
     '<div class="st-files">'+(rows||'<p>No files in this view.</p>')+'</div>'+
@@ -212,6 +226,19 @@ async function compareCopies(f){
     }catch{if(!ctl.signal.aborted && target.isConnected)target.textContent="Preview unavailable";}
   });
 }
+let stSearchTimer = null;
+$("rows").addEventListener("input", e => {
+  if (e.target?.id !== "stSearch") return;
+  storageQuery = e.target.value;
+  storagePage = 0;
+  clearTimeout(stSearchTimer);
+  stSearchTimer = setTimeout(() => {
+    const pos = e.target.selectionStart;
+    render();
+    const next = $("stSearch");
+    if (next) { next.focus(); if (pos != null) next.setSelectionRange(pos, pos); }
+  }, 150);
+});
 $("rows").addEventListener("click",run(async e=>{
   const b=e.target.closest("[data-storage]");
   if(!b)return;

@@ -32,11 +32,12 @@
 <label for="device">Device name</label><input id="device" maxlength="32" autocomplete="off">
 <label for="source">Backup source</label><div class="path"><input id="source" readonly placeholder="Choose the folder you want to back up"><button id="chooseSource">Browse</button></div>
 <label for="restore">Restore destination</label><div class="path"><input id="restore" readonly placeholder="Choose a separate folder"><button id="chooseRestore">Browse</button></div>
+<small id="restoreFree" class="disk-badge" hidden></small>
 <small id="folderWarn" class="warn-note" hidden aria-live="polite"></small>
 <details id="advancedOptions"><summary>Encryption and paired devices</summary>
 <label class="check"><input type="checkbox" id="encrypt">Encrypt uploads with the configured backup key</label>
 <small id="keyStatus">Checking stored keys…</small>
-<label for="backupKey">Backup key</label><div class="path"><input id="backupKey" type="password" autocomplete="off" spellcheck="false" placeholder="64 characters from jalantol drive keygen"><button id="genBackup" type="button" title="Generate a random 256-bit key">Generate</button><button id="storeBackup">Store</button></div>
+<label for="backupKey">Backup key</label><div class="path"><input id="backupKey" type="password" autocomplete="off" spellcheck="false" placeholder="64 characters from jalantol drive keygen"><button id="genBackup" type="button" title="Generate a random 256-bit key">Generate</button><button id="testBackup" type="button" title="Verify whether this key matches this device's encrypted backups">Test</button><button id="storeBackup">Store</button></div>
 <label for="recoveryKey">Recovery key</label><div class="path"><input id="recoveryKey" type="password" autocomplete="off" spellcheck="false" placeholder="A second, different key for recovery kits"><button id="genRecovery" type="button" title="Generate a random 256-bit key">Generate</button><button id="storeRecovery">Store</button></div>
 <label for="pairKey">Pairing key</label><div class="path"><input id="pairPeer" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Peer (optional)" style="flex:0 0 142px;min-width:0"><input id="pairKey" type="password" autocomplete="off" spellcheck="false" placeholder="Shared or per-peer pairing key"><button id="genPair" type="button" title="Generate a random 256-bit key">Generate</button><button id="storePair">Store</button><button id="forgetPair">Forget</button></div>
 <small>Stored keys are sealed in this computer's vault, so backups and paired agents also run when Jalantol starts at sign-in. Keep copies in your password manager: without the backup key, encrypted backups cannot be opened. Keys set in the environment take precedence.</small>
@@ -49,7 +50,7 @@
 <small id="missing" aria-live="polite"></small>
 <small>New uploads require a preview. Existing schedules resume when the agent starts.</small>
 </div>
-<div id="running" hidden><h2>Drive agent</h2><p id="agentStatus"></p><button class="primary" id="open">Open dashboard →</button>
+<div id="running" hidden><h2>Drive agent</h2><p id="agentStatus"></p><div class="row"><button class="primary" id="open">Open dashboard →</button><button id="compactCatalog" type="button" title="Pause agent, compact & verify SQLite catalog, then restart">Compact catalog</button></div>
 <label class="check"><input type="checkbox" id="launch">Launch Jalantol when I sign in</label></div>
 <details id="fromKit"><summary>Restore from a recovery kit (new computer)</summary>
 <p>Recover files from a <code>.jtkit</code> file, for example after a laptop was lost. Connect the same Google account in step 1 first. If the lost computer kept its kit on Drive, select Find on Drive.</p>
@@ -61,9 +62,20 @@
 <label for="kitPath">Restore just 1 file (optional relative path)</label><input id="kitPath" type="text" autocomplete="off" spellcheck="false" placeholder="Leave empty for the whole snapshot, e.g. Work/Report.pdf">
 <label for="kitBackup">Backup key</label><input id="kitBackup" type="password" autocomplete="off" spellcheck="false" placeholder="For encrypted backups · empty uses the stored key">
 <label for="kitInto">Restore into</label><div class="path"><input id="kitInto" readonly placeholder="Choose a folder; a new one is made inside"><button id="chooseKitInto">Browse</button></div>
+<small id="kitIntoFree" class="disk-badge" hidden></small>
 <button class="primary" id="runKit" disabled>Restore snapshot</button>
 <button id="resumeKit" type="button" hidden>Resume interrupted restore</button>
 <small id="kitProgress" aria-live="polite"></small><button id="cancelKit" hidden>Stop restore</button>
 <small id="kitResult" aria-live="polite"></small></details>
+<details id="fromDrive"><summary>Restore directly from Google Drive (no kit needed)</summary>
+<p>Lost your computer without a recovery kit? Connect the same Google account in step 1, enter the old computer's device name, and restore directly from Drive.</p>
+<label for="driveDevice">Device name on Drive</label><div class="path"><input id="driveDevice" maxlength="32" autocomplete="off" spellcheck="false" placeholder="e.g. my-laptop"><button id="driveTimelineBtn" type="button">Find backup runs</button></div>
+<pre id="driveTimelineOut" hidden style="max-height:140px;overflow:auto;font-size:12px;margin:6px 0"></pre>
+<label for="driveBefore">Point-in-time cutoff (optional, from timeline above)</label><input id="driveBefore" type="text" autocomplete="off" spellcheck="false" placeholder="Leave empty for latest, or paste --before timestamp">
+<label for="driveBackup">Backup key (if backups were encrypted)</label><input id="driveBackup" type="password" autocomplete="off" spellcheck="false" placeholder="Leave empty if unencrypted or stored in vault">
+<label for="driveInto">Restore into</label><div class="path"><input id="driveInto" readonly placeholder="Choose a folder; a new one is made inside"><button id="chooseDriveInto" type="button">Browse</button></div>
+<button class="primary" id="runDriveRestore" type="button">Restore from Drive</button>
+<button id="resumeDriveRestore" type="button" hidden>Resume interrupted restore</button>
+<small id="driveRestoreResult" aria-live="polite"></small></details>
 <p id="message" role="status" aria-live="polite"></p></section></main>
-<script src="setup.js"></script></body></html>
+<script src="theme.js"></script><script src="setup.js"></script></body></html>

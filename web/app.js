@@ -178,9 +178,21 @@ addEventListener('pagehide', () => {
   stopVoiceRecording(true);
   clearPreviewMedia();
   clearMiniSleep();
+  clearTimeout(idleTimer); idleTimer = null;
+  clearTimeout(typing); typing = null;
+  clearTimeout(statusTimer); statusTimer = null;
+  clearTimeout(arrivedTimer); arrivedTimer = null;
+  clearTimeout(hashWorkerIdle); hashWorkerIdle = null;
+  clearInterval(countdownTimer); countdownTimer = null;
   const mini = el('miniAudio');
   if (mini && miniCurrentPath) saveAudioPosition(miniCurrentPath, mini.currentTime, mini.duration);
   if (hashWorker) { hashWorker.terminate(); hashWorker = null; }
+});
+addEventListener('pageshow', e => {
+  if (e.persisted && key) {
+    bumpIdle();
+    startShareEvents();
+  }
 });
 const isTouchDevice = () =>
   !!(window.matchMedia?.('(pointer: coarse)')?.matches || navigator.maxTouchPoints > 0);
@@ -282,18 +294,25 @@ function forget() {
   typing = null;
   clearTimeout(statusTimer);
   statusTimer = null;
+  clearTimeout(arrivedTimer);
+  arrivedTimer = null;
+  arrivedPath = '';
+  dirtyWhileHidden = false;
   clearTimeout(hashWorkerIdle);
   hashWorkerIdle = null;
   clearInterval(countdownTimer);
   countdownTimer = null;
   catFilter = 'all';
   cancelled = true;
+  uploadAbort?.abort();
+  uploadAbort = null;
   voiceStarting = false;
   stopHashing?.();
   if (hashWorker) { hashWorker.terminate(); hashWorker = null; }
   stopShareEvents();
   lastListEtag = { query: '', etag: '' };
   lastRenderedQuery = '';
+  lastServerFilter = '';
   waveCache.clear();
   for (const x of activeXhrs) { try { x.abort(); } catch {} }
   activeXhrs.clear();
@@ -301,10 +320,20 @@ function forget() {
   closePreview();
   closeMiniPlayer();
   stopVoiceRecording(true);
+  if (el('voiceMeter')) {
+    const vc = el('voiceMeter');
+    vc.getContext('2d')?.clearRect(0, 0, vc.width, vc.height);
+  }
+  if (el('voiceTimer')) el('voiceTimer').textContent = '00:00';
+  if (el('voiceHint')) el('voiceHint').textContent = '';
   clearThumbs();
   try { sessionStorage.removeItem(POS_KEY); localStorage.removeItem(POS_KEY); } catch {}
   document.title = BASE_TITLE;
   if (el('noteModal')?.open) el('noteModal').close();
+  if (el('helpModal')?.open) el('helpModal').close();
+  if (el('phoneQrModal')?.open) el('phoneQrModal').close();
+  if (el('phoneQrBtn')) el('phoneQrBtn').hidden = true;
+  if (el('optPhotosWrap')) el('optPhotosWrap').hidden = true;
   picked.clear();
   sentThisSession.length = 0;
   sentTotal = 0;
@@ -805,6 +834,21 @@ function buildMediaControls(mediaEl, fileName, streamUrl, allowMini, filePath = 
     });
     grabBtn.title = 'Copy or save the current video frame as PNG';
     bar.append(grabBtn);
+    if (document.pictureInPictureEnabled && !mediaEl.disablePictureInPicture) {
+      const pipBtn = mk('PiP', async () => {
+        try {
+          if (document.pictureInPictureElement === mediaEl) {
+            await document.exitPictureInPicture();
+          } else {
+            await mediaEl.requestPictureInPicture();
+          }
+        } catch {
+          flashStatus('Picture-in-Picture is not available for this video.', 3000);
+        }
+      });
+      pipBtn.title = 'Pop video out into Picture-in-Picture';
+      bar.append(pipBtn);
+    }
   }
   if (allowMini && streamUrl && el('miniPlayer') && el('miniAudio')) {
     bar.append(mk('Play in bar', () => {
@@ -857,9 +901,15 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
   canvas.setAttribute('aria-valuemin', '0');
   canvas.setAttribute('aria-valuemax', '100');
   canvas.setAttribute('aria-valuenow', '0');
-  canvas.title = 'Click or use Left/Right arrows to seek';
+  canvas.title = 'Click, drag, or use Left/Right arrows to seek';
   canvas.hidden = true;
-  container.append(canvas);
+  const waveWrap = document.createElement('div');
+  waveWrap.className = 'wave-wrap';
+  const waveTip = document.createElement('span');
+  waveTip.className = 'wave-tip';
+  waveTip.hidden = true;
+  waveWrap.append(canvas, waveTip);
+  container.append(waveWrap);
   const g = canvas.getContext('2d');
   g.scale(dpr, dpr);
   let peaks = waveCache.get(cacheKey) || null;
@@ -887,13 +937,36 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
       g.fillRect(i * w + 1, (cssH - h) / 2, Math.max(2, w - 2), h);
     }
   };
-  canvas.addEventListener('pointerdown', e => {
+  const seekAt = e => {
     if (!audioEl.duration) return;
     const rect = canvas.getBoundingClientRect();
     const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     audioEl.currentTime = frac * audioEl.duration;
     renderWave(true);
+    waveTip.textContent = fmtClock(frac * audioEl.duration);
+    waveTip.style.left = `${Math.round(frac * 100)}%`;
+    waveTip.hidden = false;
+  };
+  let scrubbing = false;
+  canvas.addEventListener('pointerdown', e => {
+    if (!audioEl.duration) return;
+    scrubbing = true;
+    canvas.setPointerCapture?.(e.pointerId);
+    seekAt(e);
   });
+  canvas.addEventListener('pointermove', e => {
+    if (!audioEl.duration) return;
+    const rect = canvas.getBoundingClientRect();
+    const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    waveTip.textContent = fmtClock(frac * audioEl.duration);
+    waveTip.style.left = `${Math.round(frac * 100)}%`;
+    waveTip.hidden = false;
+    if (scrubbing) seekAt(e);
+  });
+  const endScrub = () => { scrubbing = false; };
+  canvas.addEventListener('pointerup', endScrub);
+  canvas.addEventListener('pointercancel', endScrub);
+  canvas.addEventListener('pointerleave', () => { if (!scrubbing) waveTip.hidden = true; });
   canvas.addEventListener('keydown', e => {
     if (!audioEl.duration) return;
     if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); audioEl.currentTime = Math.max(0, audioEl.currentTime - 5); renderWave(true); }
@@ -930,16 +1003,16 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
         signal?.addEventListener('abort', finish, { once: true });
       });
     }
-    if (signal?.aborted || !canvas.isConnected) { canvas.remove(); return; }
+    if (signal?.aborted || !canvas.isConnected) { waveWrap.remove(); return; }
     try {
       const res = await fetch(streamUrl, { signal });
-      if (!res.ok || signal?.aborted) { canvas.remove(); return; }
+      if (!res.ok || signal?.aborted) { waveWrap.remove(); return; }
       const arr = await res.arrayBuffer();
-      if (signal?.aborted) { canvas.remove(); return; }
+      if (signal?.aborted) { waveWrap.remove(); return; }
       const tmpCtx = new AudioContext();
       try {
         const decoded = await tmpCtx.decodeAudioData(arr);
-        if (signal?.aborted || !canvas.isConnected) { canvas.remove(); return; }
+        if (signal?.aborted || !canvas.isConnected) { waveWrap.remove(); return; }
         const ch = decoded.getChannelData(0);
         const bars = 120, step = Math.max(1, Math.floor(ch.length / bars));
         const raw = new Float32Array(bars);
@@ -1082,9 +1155,14 @@ if (el('previewModal')) {
 }
 function visibleEntries() {
   const entries = listing?.entries || [];
-  return catFilter === 'all'
+  let out = catFilter === 'all'
     ? entries
     : entries.filter(f => !f.dir && fileCategory(f) === catFilter);
+  const term = el('filter')?.value?.trim().toLowerCase() || '';
+  if (term && listing && listing.total <= perPage && !el('deep')?.checked && !lastServerFilter) {
+    out = out.filter(f => f.path.toLowerCase().includes(term));
+  }
+  return out;
 }
 function previewableList() {
   return visibleEntries().map(f => ({file: f, kind: previewKind(f)})).filter(x => x.kind);
@@ -1226,7 +1304,32 @@ function renderImagePreview(container, src, file) {
   }
   stage.append(img);
   meta.append(info, actions);
-  container.replaceChildren(meta, stage);
+  const nodes = [meta, stage];
+  if (galleryImgs.length > 1) {
+    const curPos = galleryImgs.findIndex(x => x.file.path === file.path);
+    const startIdx = Math.max(0, Math.min(galleryImgs.length - 20, curPos - 9));
+    const slice = galleryImgs.slice(startIdx, startIdx + 20);
+    const strip = document.createElement('div');
+    strip.className = 'img-strip';
+    strip.setAttribute('aria-label', 'Album photos');
+    for (let i = 0; i < slice.length; i++) {
+      const entry = slice[i];
+      const idx = startIdx + i;
+      const b = document.createElement('button');
+      b.type = 'button';
+      const leaf = entry.file.path.split('/').pop();
+      b.textContent = `${idx + 1}. ${leaf}`;
+      b.title = leaf;
+      if (entry.file.path === file.path) {
+        b.className = 'active';
+        b.setAttribute('aria-current', 'true');
+      }
+      b.onclick = () => openPreview(entry.file, 'image');
+      strip.append(b);
+    }
+    nodes.push(strip);
+  }
+  container.replaceChildren(...nodes);
 }
 async function revokeGuestTicket(ticket) {
   if (!ticket || !key) return;
@@ -1851,10 +1954,28 @@ let thumbObserver = null, thumbAbort = null;
 const thumbQueue = [];
 const activeThumbImgs = new Set();
 const thumbBlobUrls = new Set();
+const thumbCache = new Map();
+const THUMB_CACHE_MAX = 120;
 let thumbActive = 0;
 const THUMB_MAX = 4;
 const THUMB_MAX_BYTES = 8 * 1024 * 1024;
 const THUMB_DOWNSCALE_MIN = 128 * 1024;
+function rememberThumb(cacheKey, objUrl) {
+  if (!cacheKey || !objUrl || !objUrl.startsWith('blob:')) return;
+  if (thumbCache.has(cacheKey)) {
+    const prev = thumbCache.get(cacheKey);
+    thumbCache.delete(cacheKey);
+    if (prev !== objUrl) URL.revokeObjectURL(prev);
+  }
+  thumbCache.set(cacheKey, objUrl);
+  thumbBlobUrls.delete(objUrl);
+  while (thumbCache.size > THUMB_CACHE_MAX) {
+    const oldest = thumbCache.keys().next().value;
+    const oldUrl = thumbCache.get(oldest);
+    thumbCache.delete(oldest);
+    if (oldUrl) URL.revokeObjectURL(oldUrl);
+  }
+}
 async function downscaleThumb(url, filePath, signal) {
   if (typeof createImageBitmap !== 'function') return url;
   const res = await fetch(url, { signal });
@@ -1906,6 +2027,9 @@ function pumpThumbs() {
         const srcUrl = job.size >= THUMB_DOWNSCALE_MIN && !/\.gif$/i.test(job.path)
           ? await downscaleThumb(url, job.path, ctrl?.signal).catch(() => url)
           : url;
+        if (srcUrl !== url && job.cacheKey && !ctrl?.signal.aborted) {
+          rememberThumb(job.cacheKey, srcUrl);
+        }
         if (!job.img.isConnected || ctrl?.signal.aborted) {
           if (srcUrl !== url && thumbBlobUrls.delete(srcUrl)) URL.revokeObjectURL(srcUrl);
           return;
@@ -1948,10 +2072,20 @@ function resetThumbQueue() {
 }
 function clearThumbs() {
   resetThumbQueue();
+  for (const u of thumbCache.values()) URL.revokeObjectURL(u);
+  thumbCache.clear();
   ticketCache.clear();
   ticketPending.clear();
 }
-function observeThumb(img, path, fileSize = 0) {
+function observeThumb(img, path, fileSize = 0, modified = 0) {
+  const cacheKey = `${path}:${fileSize || 0}:${modified || 0}`;
+  const hit = thumbCache.get(cacheKey);
+  if (hit) {
+    thumbCache.delete(cacheKey);
+    thumbCache.set(cacheKey, hit);
+    img.src = hit;
+    return;
+  }
   img.onerror = () => { ticketCache.delete(path); };
   if (!thumbObserver && window.IntersectionObserver) {
     thumbObserver = new IntersectionObserver(entries => {
@@ -1960,16 +2094,20 @@ function observeThumb(img, path, fileSize = 0) {
         thumbObserver.unobserve(e.target);
         const p = e.target.dataset.thumb;
         const sz = Number(e.target.dataset.thumbSize || 0);
+        const ck = e.target.dataset.thumbKey || '';
         if (!p || !key) continue;
-        thumbQueue.push({ img: e.target, path: p, size: sz });
+        const cached = ck ? thumbCache.get(ck) : null;
+        if (cached) { e.target.src = cached; continue; }
+        thumbQueue.push({ img: e.target, path: p, size: sz, cacheKey: ck });
       }
       pumpThumbs();
     }, { rootMargin: '200px' });
   }
   img.dataset.thumb = path;
   img.dataset.thumbSize = String(fileSize || 0);
+  img.dataset.thumbKey = cacheKey;
   if (thumbObserver) thumbObserver.observe(img);
-  else { thumbQueue.push({ img, path, size: fileSize || 0 }); pumpThumbs(); }
+  else { thumbQueue.push({ img, path, size: fileSize || 0, cacheKey }); pumpThumbs(); }
 }
 function renderCompBar() {
   const bar = el('compBar');
@@ -2102,7 +2240,7 @@ function draw() {
         img.alt = name;
         img.loading = 'lazy';
         img.decoding = 'async';
-        observeThumb(img, file.path, file.size);
+        observeThumb(img, file.path, file.size, file.modified);
         thumb.append(img);
         thumb.onclick = () => openPreview(file, 'image');
       } else {
@@ -2234,9 +2372,16 @@ el('all').onclick = () => {
 };
 el('zip').onclick = () => downloadZipPaths([...picked.keys()]);
 
-let typing;
+let typing, lastServerFilter = '';
 const restart = () => { page = 0; load(current); };
-el('filter').oninput = () => { clearTimeout(typing); typing = setTimeout(restart, 250); };
+el('filter').oninput = () => {
+  clearTimeout(typing);
+  if (listing && listing.total <= perPage && !el('deep')?.checked && !lastServerFilter) {
+    draw();
+    return;
+  }
+  typing = setTimeout(restart, 250);
+};
 el('sort').onchange = restart;
 el('deep').onchange = () => { if (el('filter').value.trim()) restart(); };
 el('next').onclick = async () => { page++; await load(current); el('filter').scrollIntoView(); };
@@ -2305,6 +2450,7 @@ async function load(path, silent = false) {
     sessionStorage.setItem('jtKey', key);
     bumpIdle();
     lastRenderedQuery = qKey;
+    lastServerFilter = el('filter').value.trim();
     render(data);
     startShareEvents();
     el('gate').hidden = true;
@@ -2316,6 +2462,8 @@ async function load(path, silent = false) {
   if (el('recordVoice')) el('recordVoice').disabled = false;
   hideKey();
     el('browser').hidden = el('leave').hidden = false;
+    if (el('phoneQrBtn')) el('phoneQrBtn').hidden = false;
+    if (el('optPhotosWrap')) el('optPhotosWrap').hidden = !data.write;
     if (!silent) el('status').textContent = '';
   } catch (error) {
     if (seq === request && !silent) el(el('gate').hidden ? 'status' : 'error').textContent = error.message;
@@ -2367,7 +2515,16 @@ if (el('subTarget')) {
     if (show) el('dropPrefix')?.focus();
   };
 }
-el('leave').onclick = () => { forget(); location.href = location.pathname; };
+el('leave').onclick = () => { forget(); location.replace(location.pathname); };
+if (el('phoneQrBtn') && el('phoneQrModal')) {
+  el('phoneQrBtn').onclick = () => {
+    const svg = typeof window.qrSvg === 'function' ? window.qrSvg(location.href, 'QR code for current folder URL') : '';
+    if (el('phoneQrSvg')) el('phoneQrSvg').innerHTML = svg || '<small>QR generator unavailable.</small>';
+    if (!el('phoneQrModal').open) el('phoneQrModal').showModal();
+  };
+  if (el('phoneQrClose')) el('phoneQrClose').onclick = () => el('phoneQrModal').close();
+  el('phoneQrModal').addEventListener('click', e => { if (e.target === el('phoneQrModal')) el('phoneQrModal').close(); });
+}
 el('reload').onclick = () => load(current);
 if (el('viewMode')) {
   el('viewMode').onclick = () => {
@@ -2773,7 +2930,7 @@ function duration(s) {
   return s >= 3600 ? Math.ceil(s / 3600) + ' h' : s >= 60 ? Math.ceil(s / 60) + ' min' : Math.ceil(s) + ' sec';
 }
 
-let active = null, cancelled = false;
+let active = null, cancelled = false, uploadAbort = null;
 const activeXhrs = new Set();
 const pause = (ms, signal) => new Promise(done => {
   const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); done(); }, ms);
@@ -2833,7 +2990,7 @@ async function sendFile(file, path, hash, sending, onAttempt, updateBar = true) 
       return;
     } catch (err) {
       if (!err.retry || attempt >= 3 || cancelled) throw err;
-      await pause(1000 * 2 ** attempt);
+      await pause(1000 * 2 ** attempt, uploadAbort?.signal);
     }
   }
 }
@@ -2914,16 +3071,49 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) 
     }
   }
 }
+async function optimizePhoto(file) {
+  if (!el('optPhotos')?.checked || typeof createImageBitmap !== 'function') return file;
+  if (file.size < 300 * 1024 || !/\.(jpe?g|png|webp)$/i.test(file.name || '')) return file;
+  let bmp = null;
+  try {
+    bmp = await createImageBitmap(file);
+    const maxDim = Math.max(bmp.width, bmp.height);
+    const scale = maxDim > 1920 ? 1920 / maxDim : 1;
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const ctx = c.getContext('2d');
+    if (!ctx) return file;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, w, h);
+    const mime = /\.png$/i.test(file.name) ? 'image/webp' : 'image/jpeg';
+    const blob = await new Promise(r => c.toBlob(r, mime, 0.85));
+    if (!blob || blob.size >= file.size) return file;
+    const out = new File([blob], file.name, { type: blob.type || mime, lastModified: file.lastModified });
+    if (file._rel) out._rel = file._rel;
+    return out;
+  } catch {
+    return file;
+  } finally {
+    bmp?.close?.();
+  }
+}
 async function upload(files, dir) {
   if (!listing?.write || el('upload').disabled || resolvingConflict || bulkResolving) return;
   if (!files.length) { flashStatus('No files found in the dropped selection.'); return; }
   const prefix = dropPrefix();
   if (prefix === null) return;
+  if (el('optPhotos')?.checked) {
+    el('transfers').hidden = false;
+    el('progressLabel').textContent = 'Optimizing photos & stripping GPS…';
+    files = await Promise.all(files.map(optimizePhoto));
+  }
   const failed = [], errors = [], conflicts = [];
   let sent = 0;
   const targetDir = prefix ? (dir ? dir + '/' + prefix : prefix) : dir;
   const totalBytes = files.reduce((n, f) => n + f.size, 0);
-  let waiting = totalBytes, doneBytes = 0;
+  let waiting = totalBytes, doneBytes = 0, lastTitleAt = 0;
   const batchStart = performance.now();
   const updateBatchBar = (extraBytes = 0) => {
     const moved = doneBytes + extraBytes;
@@ -2931,14 +3121,18 @@ async function upload(files, dir) {
       ? Math.min(1, moved / totalBytes)
       : Math.min(1, (sent + failed.length + conflicts.length) / files.length);
     el('progress').value = frac;
+    const nowMs = performance.now();
+    if (frac < 1 && nowMs - lastTitleAt < 200) return;
+    lastTitleAt = nowMs;
     document.title = `${Math.round(frac * 100)}% · Uploading · ${BASE_TITLE}`;
-    const secs = (performance.now() - batchStart) / 1000;
+    const secs = (nowMs - batchStart) / 1000;
     if (secs >= 0.5 && moved > 0) {
       const rate = moved / secs;
       el('rate').textContent = size(rate) + '/s · ' + duration(Math.max(0, totalBytes - moved) / rate) + ' left';
     }
   };
   cancelled = false;
+  uploadAbort = new AbortController();
   el('upload').disabled = true;
   if (el('takePhoto')) el('takePhoto').disabled = true;
   if (el('uploadFolder')) el('uploadFolder').disabled = true;
@@ -3135,6 +3329,7 @@ async function upload(files, dir) {
 }
 el('cancel').onclick = () => {
   cancelled = true;
+  uploadAbort?.abort();
   stopHashing?.();
   for (const x of activeXhrs) { try { x.abort(); } catch {} }
   activeXhrs.clear();

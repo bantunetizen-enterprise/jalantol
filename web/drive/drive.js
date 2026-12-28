@@ -753,18 +753,20 @@ $("reset").onclick = async () => {
   for (const id of ["quick", "bell", "collapse", "notice"]) {
     if ($(id)) $(id).hidden = true;
   }
-  for (const id of ["rows", "machines", "stats"]) {
+  for (const id of ["rows", "machines", "stats", "toolbar"]) {
     if ($(id)) $(id).replaceChildren();
   }
-  for (const id of ["who", "used", "error"]) {
+  for (const id of ["who", "used", "error", "notice", "capacity", "free", "roadState", "spent", "budget", "budgetNote", "speed", "online"]) {
     if ($(id)) $(id).textContent = "";
   }
+  if ($("notice")) $("notice").hidden = true;
+  if (Array.isArray(notices)) notices.length = 0;
   if ($("search")) $("search").value = "";
   if ($("logSearch")) $("logSearch").value = "";
   if (typeof clearThumbnails === "function") clearThumbnails();
   if (typeof dropStorageCache === "function") dropStorageCache();
   try { sessionStorage.removeItem("jtClear"); } catch {}
-  try { localStorage.removeItem("jtRecent"); } catch {}
+  try { localStorage.removeItem("jtRecent"); localStorage.removeItem("jtFav"); } catch {}
   try {
     await api("lock", {}, { timeout: 10000 });
   } catch {
@@ -799,9 +801,12 @@ $("pause").onclick = () =>
       report(e);
     }
   });
+let dialogSearchTimer = null;
 $("close").onclick = () => $("dialog").close();
 $("dialog").addEventListener("close", () => {
   if ($("dialog").open) return;
+  clearTimeout(dialogSearchTimer);
+  dialogSearchTimer = null;
   $("form").onclick = null;
   $("form").onsubmit = null;
   $("form").replaceChildren();
@@ -1069,8 +1074,10 @@ $("new").onclick = () => {
   $("sourceBack").onclick = () => browse(folder, Math.max(0, page - 250), $("filterSource").value);
   $("filterSource").oninput = () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      if ($("filterSource")) browse(folder, 0, $("filterSource").value);
+    clearTimeout(dialogSearchTimer);
+    const inputEl = $("filterSource");
+    searchTimer = dialogSearchTimer = setTimeout(() => {
+      if (inputEl.isConnected && $("dialog").open) browse(folder, 0, inputEl.value);
     }, 300);
   };
   for (const id of ["when", "time", "destination"]) $(id).oninput = reset;

@@ -63,6 +63,8 @@ impl Hub {
             p.log_mb * MIB,
             max_pages
         ))?;
+        self.readers
+            .set_cache_kb(-((p.metadata_mb as i64) * 64).max(2048));
         self.runtime
             .idle
             .store(p.idle_minutes * 60, std::sync::atomic::Ordering::Relaxed);
@@ -137,7 +139,12 @@ impl Hub {
             let name = e.file_name();
             let Some(name) = name.to_str() else { continue };
             let tmp = |prefix: &str| {
-                name.strip_prefix(prefix).is_some_and(|tail| {
+                let base = name
+                    .strip_suffix("-wal")
+                    .or_else(|| name.strip_suffix("-shm"))
+                    .or_else(|| name.strip_suffix("-journal"))
+                    .unwrap_or(name);
+                base.strip_prefix(prefix).is_some_and(|tail| {
                     tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
                 })
             };
@@ -326,7 +333,8 @@ impl Hub {
         members::collect(&tx)?;
         tx.commit()?;
         db.execute("DELETE FROM events WHERE id IN (SELECT id FROM (SELECT id,sum(length(CAST(detail AS BLOB))+length(op)+64) OVER(ORDER BY id DESC) AS used FROM events) WHERE used>?)",[p.log_mb*MIB])?;
-        db.execute_batch("DELETE FROM tickets WHERE day<date('now','-35 days'); DELETE FROM ledger WHERE day<date('now','-365 days'); DELETE FROM usage WHERE day<date('now','-365 days'); DELETE FROM quota WHERE day<date('now','-365 days'); PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);")?;
+        db.execute_batch("DELETE FROM outbox WHERE at<CAST(strftime('%s','now') AS INTEGER)-30*86400; DELETE FROM tickets WHERE day<date('now','-35 days'); DELETE FROM ledger WHERE day<date('now','-365 days'); DELETE FROM usage WHERE day<date('now','-365 days'); DELETE FROM quota WHERE day<date('now','-365 days'); PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let _ = db.execute_batch("INSERT INTO history_fts(history_fts) VALUES('optimize');");
         Ok(())
     }
     /// Full catalog check: structure plus SQLCipher's per-page authentication.
@@ -1189,6 +1197,7 @@ pub(super) fn vacuum_cli(dir: &std::path::Path, vault: &[u8; 32], device: &str) 
     let conn = catalog::open(dir, vault)?;
     catalog::integrity(&conn, true)?;
     members::collect(&conn)?;
+    let _ = conn.execute_batch("INSERT INTO history_fts(history_fts) VALUES('optimize');");
     conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     drop(conn);
     let after = fs::metadata(&cat).map(|m| m.len()).unwrap_or(0);

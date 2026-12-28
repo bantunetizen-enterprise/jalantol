@@ -232,6 +232,14 @@ pub fn save(host: &SocketAddrV4, key: &str) -> Result<String> {
         return Ok(file::place(&dir));
     }
     stored.map_err(|e| e.context("set JALANTOL_TOKEN instead"))?;
+    // If a Linux key-file mirror already exists (created for a logged-out
+    // scheduled sync), keep it updated on key rotation so timers don't 401.
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = file::dir()
+        && file::lookup(&dir, host).is_some()
+    {
+        let _ = file::save(&dir, host, key);
+    }
     remember(host, true);
     Ok(os_place().to_owned())
 }

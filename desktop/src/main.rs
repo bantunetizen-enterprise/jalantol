@@ -217,11 +217,25 @@ fn settings() -> Result<PathBuf> {
 /// Replaces a small settings file atomically, so a crash or full disk leaves
 /// either the old file or the new one, never a torn one.
 fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    let temp = path.with_extension("json.tmp");
-    let written = std::fs::File::create(&temp).and_then(|mut file| {
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts.open(&temp).and_then(|mut file| {
         file.write_all(bytes)?;
         file.sync_all()
     });
@@ -575,23 +589,31 @@ fn redact(line: &str) -> String {
         if tok.is_empty() {
             return;
         }
-        let hex_only: usize = tok.chars().filter(|c| c.is_ascii_hexdigit()).count();
+        // Preserve trailing sentence punctuation (e.g. a period after a 64-hex key)
+        // while redacting the token itself.
+        let core = tok.trim_end_matches(['.', ',', ';', ':']);
+        let suffix = &tok[core.len()..];
+        let hex_only: usize = core.chars().filter(|c| c.is_ascii_hexdigit()).count();
         let dash_grouped_hex =
-            hex_only >= 32 && tok.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+            hex_only >= 32 && core.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
         let oauth_prefix =
-            tok.starts_with("ya29.") || tok.starts_with("1//") || tok.starts_with("GOCSPX-");
-        let long_secret = tok.len() >= 32
-            && tok
+            core.starts_with("ya29.") || core.starts_with("1//") || core.starts_with("GOCSPX-");
+        let jwt_like = core.starts_with("eyJ")
+            && core.len() >= 36
+            && core.bytes().filter(|&b| b == b'.').count() == 2;
+        let long_secret = core.len() >= 32
+            && core
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            && tok.bytes().any(|b| b.is_ascii_uppercase())
-            && tok.bytes().any(|b| b.is_ascii_lowercase())
-            && tok.bytes().any(|b| b.is_ascii_digit());
-        if dash_grouped_hex || oauth_prefix || long_secret {
+            && core.bytes().any(|b| b.is_ascii_uppercase())
+            && core.bytes().any(|b| b.is_ascii_lowercase())
+            && core.bytes().any(|b| b.is_ascii_digit());
+        if dash_grouped_hex || oauth_prefix || jwt_like || long_secret {
             out.push_str("[redacted]");
+            out.push_str(suffix);
         } else if tok.contains('/') {
-            // Also catch path-embedded tickets like /g/<48hex> or /stream/<48hex>
-            // without mangling standard 32-hex UUID directory names.
+            // Also catch path-embedded tickets like /g/<48hex>, /stream/<48hex>,
+            // or embedded OAuth tokens without mangling standard 32-hex UUID folders.
             let mut prev = "";
             let mut first = true;
             for seg in tok.split('/') {
@@ -599,23 +621,31 @@ fn redact(line: &str) -> String {
                     out.push('/');
                 }
                 first = false;
+                let seg_core = seg.trim_end_matches(['.', ',', ';', ':']);
+                let seg_suffix = &seg[seg_core.len()..];
                 let ticket_ctx = matches!(prev, "g" | "stream");
-                let seg_hex = seg.chars().filter(|c| c.is_ascii_hexdigit()).count();
+                let seg_hex = seg_core.chars().filter(|c| c.is_ascii_hexdigit()).count();
                 let seg_secret = ((seg_hex >= if ticket_ctx { 32 } else { 40 })
-                    && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
-                    || (seg.len() >= 32
-                        && seg
+                    && seg_core.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+                    || seg_core.starts_with("ya29.")
+                    || seg_core.starts_with("GOCSPX-")
+                    || (seg_core.starts_with("eyJ")
+                        && seg_core.len() >= 36
+                        && seg_core.bytes().filter(|&b| b == b'.').count() == 2)
+                    || (seg_core.len() >= 32
+                        && seg_core
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                        && seg.bytes().any(|b| b.is_ascii_uppercase())
-                        && seg.bytes().any(|b| b.is_ascii_lowercase())
-                        && seg.bytes().any(|b| b.is_ascii_digit()));
+                        && seg_core.bytes().any(|b| b.is_ascii_uppercase())
+                        && seg_core.bytes().any(|b| b.is_ascii_lowercase())
+                        && seg_core.bytes().any(|b| b.is_ascii_digit()));
                 if seg_secret {
                     out.push_str("[redacted]");
+                    out.push_str(seg_suffix);
                 } else {
                     out.push_str(seg);
                 }
-                prev = seg;
+                prev = seg_core;
             }
         } else {
             out.push_str(tok);
@@ -1238,17 +1268,21 @@ fn run_capture(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(error)?;
+    job::assign(&child);
     if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
         let _ = pipe.write_all(text.as_bytes());
         let _ = pipe.write_all(b"\n");
     }
     // Keeps the first MiB of each stream and drains the rest, so a chatty
-    // helper never blocks on a full pipe. Each stderr line becomes progress.
+    // helper never blocks on a full pipe. Uses a bounded post-exit wait so a
+    // spawned browser inheriting pipes (e.g. `drive login`) never hangs us.
     let read = |pipe: Option<Box<dyn Read + Send>>, progress: Option<Shared>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let mut kept = Vec::new();
             let Some(pipe) = pipe else {
-                return String::new();
+                let _ = tx.send(String::new());
+                return;
             };
             let mut lines = std::io::BufReader::new(pipe);
             let mut line = Vec::new();
@@ -1269,8 +1303,9 @@ fn run_capture(
                 }
                 line.clear();
             }
-            String::from_utf8_lossy(&kept).into_owned()
-        })
+            let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+        });
+        rx
     };
     state.lock().unwrap().progress.clear();
     let out = read(
@@ -1288,11 +1323,12 @@ fn run_capture(
         Some(state.clone()),
     );
     let status = wait_helper(state, child, limit)?;
+    let drain_wait = Duration::from_secs(2);
     Ok(Output {
         ok: status.success(),
         code: status.code(),
-        out: out.join().unwrap_or_default(),
-        err: err.join().unwrap_or_default(),
+        out: out.recv_timeout(drain_wait).unwrap_or_default(),
+        err: err.recv_timeout(drain_wait).unwrap_or_default(),
     })
 }
 fn wait_helper(state: &Shared, mut child: Child, limit: Duration) -> Result<ExitStatus> {
@@ -1479,10 +1515,13 @@ fn launch(state: &Shared, config: Config, manual: bool) -> Result<()> {
             s.healthy_since = Some(Instant::now());
             s.config = Some(config.clone());
             // Starting the agent never unlocks: only `unlock`, with this
-            // computer's sign-in, does. The setup page starts it by itself.
-            if manual && !s.locked {
-                s.touch_input();
-                s.idle_seconds = 900;
+            // computer's sign-in, does. Always arm the inactivity timer when unlocked
+            // (including on auto-restart) so a restarted agent can never disable locking.
+            if !s.locked {
+                if manual || s.last_input.is_none() {
+                    s.touch_input();
+                }
+                s.idle_seconds = s.idle_seconds.max(900);
             }
             if manual && save(&settings()?, &serde_json::to_vec(&config).map_err(error)?).is_err() {
                 s.notice = "Running. Could not save folder preferences.".into();
@@ -2231,6 +2270,28 @@ async fn fetch_drive_kit(state: tauri::State<'_, Shared>, device: String) -> Res
         .collect();
     kits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     for (_, old) in kits.into_iter().skip(2) {
+        if old != output {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    // Also enforce a global cap (10 newest kits across all devices) so removed
+    // or renamed devices never accumulate downloaded kits forever.
+    let mut all_kits: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !name.ends_with(".jtkit") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            meta.is_file()
+                .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    all_kits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, old) in all_kits.into_iter().skip(10) {
         if old != output {
             let _ = std::fs::remove_file(old);
         }
@@ -3375,6 +3436,75 @@ async fn compare_conflict(
             None
         };
         let text_preview = local_text.is_some() && remote_text.is_some();
+        const MAX_IMG: u64 = 512 * 1024;
+        let img_mime = match rel
+            .rsplit('.')
+            .next()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("png") => Some("image/png"),
+            Some("jpg" | "jpeg") => Some("image/jpeg"),
+            Some("webp") => Some("image/webp"),
+            Some("gif") => Some("image/gif"),
+            _ => None,
+        };
+        let to_b64_url = |mime: &str, data: &[u8]| -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(mime.len() + 14 + data.len().div_ceil(3) * 4);
+            out.push_str("data:");
+            out.push_str(mime);
+            out.push_str(";base64,");
+            for chunk in data.chunks(3) {
+                let n = ((chunk[0] as u32) << 16)
+                    | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+                    | (*chunk.get(2).unwrap_or(&0) as u32);
+                out.push(TBL[((n >> 18) & 63) as usize] as char);
+                out.push(TBL[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TBL[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TBL[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let (local_image, remote_image) = if let Some(mime) = img_mime
+            && !text_preview
+            && local_size <= MAX_IMG
+            && remote_size.is_some_and(|s| s <= MAX_IMG)
+        {
+            let loc = std::fs::File::open(&local_real).ok().and_then(|f| {
+                let mut buf = Vec::new();
+                f.take(MAX_IMG + 1).read_to_end(&mut buf).ok()?;
+                (buf.len() as u64 <= MAX_IMG).then(|| to_b64_url(mime, &buf))
+            });
+            let rem = if loc.is_some() {
+                let mut get_cmd = executable()?;
+                get_cmd.args(["get", &host, "--", &rel, "-"]);
+                run_bounded_bytes(get_cmd, Duration::from_secs(15), MAX_IMG + 1)
+                    .ok()
+                    .and_then(|(ok, raw, _)| {
+                        (ok && raw.len() as u64 <= MAX_IMG).then(|| to_b64_url(mime, &raw))
+                    })
+            } else {
+                None
+            };
+            if loc.is_some() && rem.is_some() {
+                (loc, rem)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let image_preview = local_image.is_some() && remote_image.is_some();
         Ok(json!({
             "path": rel,
             "local_size": local_size,
@@ -3384,6 +3514,9 @@ async fn compare_conflict(
             "text_preview": text_preview,
             "local_text": if text_preview { local_text } else { None },
             "remote_text": if text_preview { remote_text } else { None },
+            "image_preview": image_preview,
+            "local_image": local_image,
+            "remote_image": remote_image,
         }))
     })
     .await
@@ -3602,9 +3735,234 @@ async fn sync_trash_restore(
     .map_err(error)?
 }
 
+/// Pauses supervision, compacts & verifies the device catalog offline, and restarts the agent.
+#[tauri::command]
+async fn compact_catalog(state: tauri::State<'_, Shared>, device: String) -> Result<String> {
+    unlocked(state.inner(), "compact the Drive catalog")?;
+    let dev = device.trim().to_owned();
+    if dev.is_empty() || !valid_device_name(&dev) {
+        return Err("Invalid device name.".into());
+    }
+    let shared = state.inner().clone();
+    let busy = claim(&shared, "catalog compaction", false)?;
+    let was_running = {
+        let mut s = shared.lock().unwrap();
+        let cfg = s.config.clone();
+        let running = s.running.take();
+        (running, cfg)
+    };
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        let (running, cfg) = was_running;
+        if let Some(mut r) = running {
+            r.stop(STOP_GRACE);
+        }
+        let mut cmd = agent()?;
+        cmd.args(["vacuum", "--device", &dev]);
+        let res = run_capture(&shared, cmd, None, Duration::from_secs(1800));
+        if let Some(cfg) = cfg {
+            let _ = launch(&shared, cfg, false);
+        }
+        res
+    })
+    .await
+    .map_err(error)??;
+    if !out.ok {
+        return Err(out.failure("Could not compact the catalog."));
+    }
+    Ok(out.out.trim().to_owned())
+}
+
+/// Returns free disk space (bytes) on the volume containing `path`, or None if unavailable.
+#[tauri::command]
+async fn disk_free(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<Option<u64>> {
+    unlocked(state.inner(), "check disk space")?;
+    if !path.is_absolute() || !path.is_dir() {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            let mut cmd = clean_command("powershell.exe");
+            cmd.env("JT_PATH", &path)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$r=[IO.Path]::GetPathRoot($env:JT_PATH);if($r){[IO.DriveInfo]::new($r).AvailableFreeSpace}",
+                ]);
+            run_bounded(cmd, Duration::from_secs(4))
+                .ok()
+                .filter(|o| o.ok)
+                .and_then(|o| o.out.trim().parse::<u64>().ok())
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = clean_command("df");
+            cmd.args(["-Pk", "--"]).arg(&path);
+            run_bounded(cmd, Duration::from_secs(4))
+                .ok()
+                .filter(|o| o.ok)
+                .and_then(|o| {
+                    o.out
+                        .lines()
+                        .nth(1)
+                        .and_then(|l| l.split_whitespace().nth(3))
+                        .and_then(|kb| kb.parse::<u64>().ok())
+                        .map(|kb| kb.saturating_mul(1024))
+                })
+        }
+    })
+    .await
+    .map_err(error)
+}
+
+/// Lists Drive backup runs for a device directly from Google Drive (no recovery kit needed).
+#[tauri::command]
+async fn drive_timeline(state: tauri::State<'_, Shared>, device: String) -> Result<String> {
+    unlocked(state.inner(), "inspect Drive backup timeline")?;
+    let dev = device.trim().to_owned();
+    if dev.is_empty() || !valid_device_name(&dev) {
+        return Err("Enter a valid device name.".into());
+    }
+    let shared = state.inner().clone();
+    let busy = claim(&shared, "Drive timeline", false)?;
+    let mut cmd = agent()?;
+    cmd.args(["restore-drive", "--device", &dev, "--timeline"]);
+    let o = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        run_capture(&shared, cmd, None, Duration::from_secs(600))
+    })
+    .await
+    .map_err(error)??;
+    if !o.ok {
+        return Err(o.failure("Could not read backup runs from Google Drive."));
+    }
+    Ok(o.out.trim().to_owned())
+}
+
+/// Restores backups directly from Google Drive without a `.jtkit` file.
+#[tauri::command]
+async fn restore_from_drive(
+    state: tauri::State<'_, Shared>,
+    device: String,
+    into: PathBuf,
+    before: Option<String>,
+    backup: String,
+    resume_folder: Option<PathBuf>,
+) -> Result<Value> {
+    unlocked(state.inner(), "restore directly from Google Drive")?;
+    let dev = device.trim().to_owned();
+    if dev.is_empty() || !valid_device_name(&dev) {
+        return Err("Enter a valid device name.".into());
+    }
+    if !into.is_absolute() || !into.is_dir() {
+        return Err("Choose an existing destination folder.".into());
+    }
+    let clean_before = before
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(b) = &clean_before
+        && (b.starts_with('-') || b.chars().any(char::is_control))
+    {
+        return Err(
+            "Enter a valid timestamp for --before (e.g. 2026-12-28T10:00:00+07:00).".into(),
+        );
+    }
+    let (output, resuming) = if let Some(prev) = resume_folder {
+        if !prev.is_absolute() || !prev.is_dir() || prev.parent() != Some(into.as_path()) {
+            return Err("Could not find the interrupted restore folder to resume.".into());
+        }
+        (prev, true)
+    } else {
+        let out = (1..1000)
+            .map(|n| {
+                into.join(if n == 1 {
+                    format!("Restored from Drive ({dev})")
+                } else {
+                    format!("Restored from Drive ({dev}) ({n})")
+                })
+            })
+            .find(|p| !p.exists())
+            .ok_or("Too many restored folders here")?;
+        (out, false)
+    };
+    let shared = state.inner().clone();
+    let busy = claim(&shared, "restore", false)?;
+    shared.lock().unwrap().cancelled = false;
+    let mut cmd = agent()?;
+    cmd.args(["restore-drive", "--device", &dev]).arg(&output);
+    if let Some(b) = &clean_before {
+        cmd.arg(format!("--before={b}"));
+    }
+    if resuming {
+        cmd.arg("--resume");
+    }
+    if !backup.trim().is_empty() {
+        cmd.env("JALANTOL_BACKUP_KEY", backup.trim());
+    }
+    let o = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        run_capture(&shared, cmd, None, Duration::from_secs(48 * 3600))
+    })
+    .await
+    .map_err(error)??;
+    if std::mem::take(&mut state.lock().unwrap().cancelled) {
+        if output.is_dir() {
+            sweep_staging(&output);
+            reveal(&output);
+        }
+        return Err(format!(
+            "Restore stopped. Files restored so far are in {}.",
+            output.display()
+        ));
+    }
+    if !o.ok {
+        let msg = o.failure(
+            "Direct Drive restore failed. Check the device name, key, and Google sign-in.",
+        );
+        if output.is_dir() {
+            sweep_staging(&output);
+            return Err(format!("{msg} Partial files are in {}.", output.display()));
+        }
+        return Err(msg);
+    }
+    reveal(&output);
+    Ok(json!({"folder": output, "summary": o.out.trim()}))
+}
+
+/// Verifies whether a pasted (or stored) backup key matches this computer's encrypted backups.
+#[tauri::command]
+async fn test_backup_key(state: tauri::State<'_, Shared>, key: String) -> Result<String> {
+    unlocked(state.inner(), "verify a backup key")?;
+    let clean = key.trim().to_owned();
+    let mut cmd = agent()?;
+    cmd.args(["keys", "list"]);
+    if !clean.is_empty() {
+        cmd.env("JALANTOL_BACKUP_KEY", &clean);
+    }
+    let o = tauri::async_runtime::spawn_blocking(move || run_bounded(cmd, Duration::from_secs(15)))
+        .await
+        .map_err(error)??;
+    if !o.ok {
+        return Err(o.failure("Could not verify the backup key."));
+    }
+    let lines: Vec<&str> = o
+        .out
+        .lines()
+        .filter(|l| l.contains("Backup key") || l.contains("backups use"))
+        .collect();
+    if lines.is_empty() {
+        Ok("No encrypted backups recorded on this computer yet.".into())
+    } else {
+        Ok(lines.join("\n"))
+    }
+}
+
 /// Opens an allowlisted Google Cloud / Google Drive help link in the default browser.
 #[tauri::command]
-fn open_external(url: String) -> Result<()> {
+fn open_external(state: tauri::State<'_, Shared>, url: String) -> Result<()> {
+    unlocked(state.inner(), "open external links")?;
     let allowed = url == "https://console.cloud.google.com"
         || url.starts_with("https://console.cloud.google.com/")
         || url.starts_with("https://drive.google.com/");
@@ -3692,6 +4050,7 @@ fn hidden(handle: &tauri::AppHandle) -> bool {
 /// window closed, and offers to stop it.
 fn share_item(item: &MenuItem<tauri::Wry>, s: &Supervisor) {
     let (text, enabled) = match &s.share {
+        Some(_) if s.locked => ("Sharing a folder (locked)".into(), false),
         Some(r) => (r.label(), true),
         None if s.share_starting => ("Starting share…".into(), false),
         None => ("Not sharing a folder".into(), false),
@@ -3732,16 +4091,35 @@ fn drive_alerts(v: &Value) -> usize {
     held + health + damaged + failing
 }
 
+struct TrayItems {
+    open: MenuItem<tauri::Wry>,
+    label: MenuItem<tauri::Wry>,
+    backup_now: MenuItem<tauri::Wry>,
+    pause_drive: MenuItem<tauri::Wry>,
+    drain_drive: MenuItem<tauri::Wry>,
+    open_restore: MenuItem<tauri::Wry>,
+    reconnect_drive: MenuItem<tauri::Wry>,
+    share: MenuItem<tauri::Wry>,
+}
+
 fn monitor(
     app: tauri::AppHandle,
     state: Shared,
     tray: Option<tauri::tray::TrayIcon<tauri::Wry>>,
-    open: MenuItem<tauri::Wry>,
-    label: MenuItem<tauri::Wry>,
-    pause_drive: MenuItem<tauri::Wry>,
-    share: MenuItem<tauri::Wry>,
+    items: TrayItems,
 ) {
+    let TrayItems {
+        open,
+        label,
+        backup_now,
+        pause_drive,
+        drain_drive,
+        open_restore,
+        reconnect_drive,
+        share,
+    } = items;
     let mut probed: Option<Instant> = None;
+    let mut idle_backoff = false;
     let mut last_tip = String::from("Jalantol Drive");
     let mut last_summary = Value::Null;
     let mut set_tip = |tip: &str| {
@@ -3755,7 +4133,7 @@ fn monitor(
     };
     loop {
         thread::sleep(POLL);
-        let (restart, probe, pushed) = {
+        let (restart, probe, pushed, has_restore) = {
             let mut s = state.lock().unwrap();
             if s.quitting {
                 return;
@@ -3798,6 +4176,7 @@ fn monitor(
                 .as_ref()
                 .zip(s.config.as_ref())
                 .map(|(r, c)| (r.port, r.owner.clone(), c.device.clone()));
+            let has_restore = !s.locked && s.config.as_ref().is_some_and(|c| c.restore.is_dir());
             let summary = summary_json(&mut s);
             let pushed = if summary != last_summary {
                 last_summary = summary.clone();
@@ -3805,10 +4184,12 @@ fn monitor(
             } else {
                 None
             };
-            (restart, probe, pushed)
+            (restart, probe, pushed, has_restore)
         };
+        let _ = open_restore.set_enabled(has_restore);
         if let Some(payload) = pushed {
             let _ = app.emit("jalantol:status", payload);
+            idle_backoff = false;
         }
         if let Some(cfg) = restart {
             let _ = label.set_text("Restarting agent…");
@@ -3816,8 +4197,15 @@ fn monitor(
             continue;
         }
         if let Some((port, key, device)) = probe {
-            // The tray label is the only reader while the window is hidden.
-            if hidden(&app) && probed.is_some_and(|t| t.elapsed() < HIDDEN_POLL) {
+            // Adaptive polling: poll every 4 s when active, 15 s when idle, 30 s when hidden.
+            let min_gap = if hidden(&app) {
+                HIDDEN_POLL
+            } else if idle_backoff {
+                Duration::from_secs(15)
+            } else {
+                Duration::ZERO
+            };
+            if !min_gap.is_zero() && probed.is_some_and(|t| t.elapsed() < min_gap) {
                 continue;
             }
             probed = Some(Instant::now());
@@ -3849,9 +4237,21 @@ fn monitor(
                     let count = v["count"].as_u64().unwrap_or(0);
                     let uploading = v["uploading"].as_u64().unwrap_or(0);
                     let paused = v["paused"].as_bool().unwrap_or(false);
+                    let drain = v["drain"].as_bool().unwrap_or(false);
                     let power = v["power"].as_str().unwrap_or("").trim();
+                    let health = v["info"]["health"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let auth_expired = health.contains("expired")
+                        || health.contains("sign in")
+                        || health.contains("reconnect")
+                        || health.contains("invalid_grant");
+                    idle_backoff = count == 0 && uploading == 0 && alerts == 0;
                     let mb = v["info"]["remaining"].as_u64().unwrap_or(0) as f64 / 1e6;
-                    let base = if paused {
+                    let base = if drain {
+                        format!("Pausing after current file · {count} waiting")
+                    } else if paused {
                         format!("Paused · {count} waiting · port {port}")
                     } else if !power.is_empty() && count > 0 {
                         format!("Paused ({power}) · {count} waiting")
@@ -3900,6 +4300,9 @@ fn monitor(
                         let _ = pause_drive.set_text(pause_text);
                     }
                     let _ = pause_drive.set_enabled(true);
+                    let _ = backup_now.set_enabled(!paused);
+                    let _ = drain_drive.set_enabled(!paused && uploading > 0);
+                    let _ = reconnect_drive.set_enabled(auth_expired);
                 }
                 Err(_) => {
                     // Keep the previous alert badge & tooltip across transient timeouts.
@@ -3907,6 +4310,7 @@ fn monitor(
                 }
             }
         } else {
+            idle_backoff = true;
             if label.text().ok().as_deref() != Some("Open setup to connect") {
                 let _ = label.set_text("Open setup to connect");
             }
@@ -3914,6 +4318,9 @@ fn monitor(
                 let _ = open.set_text("Open Jalantol");
             }
             let _ = pause_drive.set_enabled(false);
+            let _ = backup_now.set_enabled(false);
+            let _ = drain_drive.set_enabled(false);
+            let _ = reconnect_drive.set_enabled(false);
             set_tip("Jalantol Drive");
         }
     }
@@ -4033,6 +4440,11 @@ fn main() {
             delete_sync_preset,
             open_share,
             open_external,
+            compact_catalog,
+            disk_free,
+            drive_timeline,
+            restore_from_drive,
+            test_backup_key,
             sync_status,
             run_sync,
             cancel_sync,
@@ -4059,10 +4471,33 @@ fn main() {
             let show_item = MenuItem::with_id(app, "show", "Open Jalantol", true, None::<&str>)?;
             let progress =
                 MenuItem::with_id(app, "progress", "Checking connection…", false, None::<&str>)?;
+            let backup_now =
+                MenuItem::with_id(app, "backup_now", "Back up now", false, None::<&str>)?;
             let pause_drive = MenuItem::with_id(
                 app,
                 "pause_drive",
                 "Pause Drive 1 hour",
+                false,
+                None::<&str>,
+            )?;
+            let drain_drive = MenuItem::with_id(
+                app,
+                "drain_drive",
+                "Pause after current file",
+                false,
+                None::<&str>,
+            )?;
+            let open_restore = MenuItem::with_id(
+                app,
+                "open_restore",
+                "Open restore folder",
+                false,
+                None::<&str>,
+            )?;
+            let reconnect_drive = MenuItem::with_id(
+                app,
+                "reconnect_drive",
+                "Reconnect Google Drive",
                 false,
                 None::<&str>,
             )?;
@@ -4075,7 +4510,11 @@ fn main() {
                 &[
                     &show_item,
                     &progress,
+                    &backup_now,
                     &pause_drive,
+                    &drain_drive,
+                    &open_restore,
+                    &reconnect_drive,
                     &sharing,
                     &lock_item,
                     &quit,
@@ -4106,6 +4545,102 @@ fn main() {
             let tray = builder
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => show(app),
+                    "backup_now" => {
+                        let state = app.state::<Shared>().inner().clone();
+                        thread::spawn(move || {
+                            let target = {
+                                let mut s = state.lock().unwrap();
+                                if s.lock_now() {
+                                    return;
+                                }
+                                s.running.as_ref().map(|r| (r.port, r.owner.clone()))
+                            };
+                            if let Some((port, key)) = target {
+                                let _ = request(
+                                    port,
+                                    &key,
+                                    &json!({"op": "trigger_all"}),
+                                    Duration::from_secs(5),
+                                );
+                            }
+                        });
+                    }
+                    "drain_drive" => {
+                        let state = app.state::<Shared>().inner().clone();
+                        let pause_item = pause_for_menu.clone();
+                        thread::spawn(move || {
+                            let target = {
+                                let mut s = state.lock().unwrap();
+                                if s.lock_now() {
+                                    return;
+                                }
+                                s.running.as_ref().map(|r| (r.port, r.owner.clone()))
+                            };
+                            if let Some((port, key)) = target
+                                && request(
+                                    port,
+                                    &key,
+                                    &json!({"op": "tray_pause", "paused": false, "drain": true, "pause_until": 0}),
+                                    Duration::from_secs(5),
+                                )
+                                .is_ok()
+                            {
+                                let _ = pause_item.set_text("Resume Drive");
+                            }
+                        });
+                    }
+                    "open_restore" => {
+                        let state = app.state::<Shared>().inner();
+                        let dir = {
+                            let mut s = state.lock().unwrap();
+                            if s.lock_now() {
+                                None
+                            } else {
+                                s.config.as_ref().map(|c| c.restore.clone())
+                            }
+                        };
+                        if let Some(dir) = dir
+                            && dir.is_dir()
+                        {
+                            reveal(&dir);
+                        }
+                    }
+                    "reconnect_drive" => {
+                        let state = app.state::<Shared>().inner().clone();
+                        let app_handle = app.clone();
+                        thread::spawn(move || {
+                            if state.lock().unwrap().lock_now() {
+                                show(&app_handle);
+                                return;
+                            }
+                            let Ok(busy) = claim(&state, "Google sign-in", false) else {
+                                return;
+                            };
+                            let Ok(mut cmd) = agent() else {
+                                return;
+                            };
+                            cmd.arg("login");
+                            let _busy = busy;
+                            if run_capture(&state, cmd, None, Duration::from_secs(300))
+                                .is_ok_and(|o| o.ok)
+                            {
+                                let target = state
+                                    .lock()
+                                    .unwrap()
+                                    .running
+                                    .as_ref()
+                                    .map(|r| (r.port, r.owner.clone()));
+                                if let Some((port, key)) = target {
+                                    let _ = request(
+                                        port,
+                                        &key,
+                                        &json!({"op": "reconnect"}),
+                                        Duration::from_secs(120),
+                                    );
+                                }
+                            }
+                        });
+                    }
                     "pause_drive" => {
                         let state = app.state::<Shared>().inner().clone();
                         let pause_item = pause_for_menu.clone();
@@ -4115,12 +4650,9 @@ fn main() {
                                 if s.lock_now() {
                                     return;
                                 }
-                                s.running
-                                    .as_ref()
-                                    .zip(s.config.as_ref())
-                                    .map(|(r, c)| (r.port, r.owner.clone(), c.device.clone()))
+                                s.running.as_ref().map(|r| (r.port, r.owner.clone()))
                             };
-                            let Some((port, key, device)) = target else {
+                            let Some((port, key)) = target else {
                                 return;
                             };
                             let currently_paused = pause_item
@@ -4130,28 +4662,17 @@ fn main() {
                             let now_s = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map_or(0, |d| d.as_secs());
-                            let changes = if currently_paused {
-                                json!({"paused": false, "pause_until": 0, "drain": false})
+                            let body = if currently_paused {
+                                json!({"op": "tray_pause", "paused": false, "pause_until": 0, "drain": false})
                             } else {
-                                json!({"paused": true, "pause_until": now_s + 3600, "drain": false})
+                                json!({"op": "tray_pause", "paused": true, "pause_until": now_s + 3600, "drain": false})
                             };
-                            if let Ok(ov) = request(
-                                port,
-                                &key,
-                                &json!({"op": "overview", "device": device}),
-                                Duration::from_secs(5),
-                            ) {
-                                let body = match ov["prefs_rev"].as_u64() {
-                                    Some(rev) => json!({"op": "settings", "changes": changes, "rev": rev}),
-                                    None => json!({"op": "settings", "changes": changes}),
-                                };
-                                if request(port, &key, &body, Duration::from_secs(10)).is_ok() {
-                                    let _ = pause_item.set_text(if currently_paused {
-                                        "Pause Drive 1 hour"
-                                    } else {
-                                        "Resume Drive"
-                                    });
-                                }
+                            if request(port, &key, &body, Duration::from_secs(5)).is_ok() {
+                                let _ = pause_item.set_text(if currently_paused {
+                                    "Pause Drive 1 hour"
+                                } else {
+                                    "Resume Drive"
+                                });
                             }
                         });
                     }
@@ -4230,18 +4751,17 @@ fn main() {
                 });
             }
             let handle = app.handle().clone();
-            let pause_for_monitor = pause_drive.clone();
-            thread::spawn(move || {
-                monitor(
-                    handle,
-                    shared,
-                    tray_icon,
-                    show_item,
-                    progress,
-                    pause_for_monitor,
-                    sharing,
-                )
-            });
+            let items = TrayItems {
+                open: show_item,
+                label: progress,
+                backup_now,
+                pause_drive: pause_drive.clone(),
+                drain_drive,
+                open_restore,
+                reconnect_drive,
+                share: sharing,
+            };
+            thread::spawn(move || monitor(handle, shared, tray_icon, items));
             Ok(())
         })
         .build(tauri::generate_context!())

@@ -384,13 +384,18 @@ impl Hub {
         Ok(())
     }
 
-    /// Changed paths of earlier uploads of this folder: (changed within a
-    /// day, wrong type within a week), as path key -> when.
-    fn seen(
+    /// Changed paths, wrong-type paths, and note folders from earlier uploads
+    /// of this folder, loaded in a single DB read + JSON parse.
+    #[allow(clippy::type_complexity)]
+    fn seen_all(
         &self,
         source: &str,
         dest: &str,
-    ) -> Result<(BTreeMap<String, i64>, BTreeMap<String, i64>)> {
+    ) -> Result<(
+        BTreeMap<String, i64>,
+        BTreeMap<String, i64>,
+        BTreeMap<String, BTreeMap<String, i64>>,
+    )> {
         let v: Value = self
             .config(&format!("guard_seen:{}", json!([source, dest])))?
             .and_then(|v| serde_json::from_str(&v).ok())
@@ -406,26 +411,13 @@ impl Hub {
                 })
                 .unwrap_or_default()
         };
-        Ok((read("changed", DAY), read("typed", WEEK)))
-    }
-
-    /// Folders that received a note-like file within a day: name -> folder -> when.
-    fn seen_notes(
-        &self,
-        source: &str,
-        dest: &str,
-    ) -> Result<BTreeMap<String, BTreeMap<String, i64>>> {
-        let v: Value = self
-            .config(&format!("guard_seen:{}", json!([source, dest])))?
-            .and_then(|v| serde_json::from_str(&v).ok())
-            .unwrap_or_default();
         let mut notes: BTreeMap<String, BTreeMap<String, i64>> =
             serde_json::from_value(v["notes"].clone()).unwrap_or_default();
         notes.retain(|_, folders| {
             folders.retain(|_, t| now() - *t < DAY);
             !folders.is_empty()
         });
-        Ok(notes)
+        Ok((read("changed", DAY), read("typed", WEEK), notes))
     }
 
     /// Adds an upload that went through to the day's and the week's totals,
@@ -445,7 +437,7 @@ impl Hub {
         {
             return Ok(());
         }
-        let (mut changed, mut typed) = self.seen(source, dest)?;
+        let (mut changed, mut typed, mut notes) = self.seen_all(source, dest)?;
         let t = now();
         for key in s.changed_keys.iter().chain(renamed) {
             if changed.len() < REMEMBERED {
@@ -457,7 +449,6 @@ impl Hub {
                 typed.insert(key.clone(), t);
             }
         }
-        let mut notes = self.seen_notes(source, dest)?;
         for (name, folders) in &s.notes {
             if notes.len() < 64 || notes.contains_key(name) {
                 notes
@@ -486,7 +477,7 @@ impl Hub {
         let disturbed = s.changed + removed.min(s.added);
         let mass = previous >= least && disturbed >= least && disturbed * share >= previous;
         // The day's and the week's totals, this upload included.
-        let (mut day, mut week) = self.seen(source, dest)?;
+        let (mut day, mut week, mut notes) = self.seen_all(source, dest)?;
         day.extend(
             s.changed_keys
                 .iter()
@@ -504,7 +495,6 @@ impl Hub {
         let typed = wrong_now >= wrong_files || (week > wrong_now && week >= wrong_files);
         // The note name found in the most folders, over the last day. Only a
         // scan that adds one can be held for it.
-        let mut notes = self.seen_notes(source, dest)?;
         let note = s
             .notes
             .iter()

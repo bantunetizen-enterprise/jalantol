@@ -142,13 +142,15 @@ impl Hub {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(db);
         let prefs = self.prefs().ok();
-        let paused = prefs.as_ref().is_some_and(|p| p.paused || p.drain);
+        let paused = prefs.as_ref().is_some_and(|p| p.paused);
+        let drain = prefs.as_ref().is_some_and(|p| p.drain);
         let power = self.config("power")?.unwrap_or_default();
         let health = self.config("health")?.unwrap_or_default();
         Ok(json!({
             "count": count,
             "uploading": uploading,
-            "paused": paused,
+            "paused": paused || drain,
+            "drain": drain,
             "power": power,
             "info": {
                 "remaining": remaining,
@@ -421,6 +423,36 @@ impl Hub {
                 Ok(json!({}))
             }
             "speed_test" => Ok(json!({"probe":"x".repeat(1024*1024)})),
+            "tray_pause" => {
+                let mut p = self.prefs()?;
+                if let Some(b) = v["paused"].as_bool() {
+                    p.paused = b;
+                }
+                if let Some(b) = v["drain"].as_bool() {
+                    p.drain = b;
+                }
+                if let Some(until) = v["pause_until"].as_i64() {
+                    p.pause_until = until.max(0);
+                }
+                self.set("prefs", &serde_json::to_string(&p)?)?;
+                if !p.paused && !p.drain {
+                    self.db().execute(
+                        "UPDATE jobs SET next=0 WHERE state='queued' AND error LIKE 'hold:%'",
+                        [],
+                    )?;
+                    self.wake_workers();
+                }
+                self.changed();
+                Ok(json!({"paused":p.paused,"drain":p.drain,"pause_until":p.pause_until}))
+            }
+            "trigger_all" => {
+                let n = self.db().execute("UPDATE schedules SET next=?", [now()])?;
+                if n > 0 {
+                    self.wake_workers();
+                    self.changed();
+                }
+                Ok(json!({"triggered": n}))
+            }
             "settings" => {
                 // Partial form: {changes, rev}. Merged into the current policy, and
                 // refused if someone else saved settings since the form was loaded.

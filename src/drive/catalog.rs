@@ -30,6 +30,7 @@ pub struct Readers {
     path: PathBuf,
     key: zeroize::Zeroizing<String>,
     idle: Mutex<Vec<Connection>>,
+    cache_kb: std::sync::atomic::AtomicI64,
 }
 pub struct Reader<'a> {
     pool: &'a Readers,
@@ -45,7 +46,7 @@ impl Drop for Reader<'_> {
     fn drop(&mut self) {
         if let Some(db) = self.db.take() {
             let mut idle = self.pool.idle.lock().unwrap();
-            if idle.len() < 12 && db.is_autocommit() {
+            if idle.len() < 6 && db.is_autocommit() {
                 idle.push(db);
             }
         }
@@ -57,7 +58,17 @@ impl Readers {
             path: dir.join("catalog.jtdb"),
             key: db_key(vault),
             idle: Mutex::default(),
+            cache_kb: std::sync::atomic::AtomicI64::new(-2048),
         }
+    }
+    pub fn set_cache_kb(&self, kb: i64) {
+        let prev = self.cache_kb.swap(kb, std::sync::atomic::Ordering::Relaxed);
+        if prev != kb {
+            self.clear();
+        }
+    }
+    pub fn clear(&self) {
+        self.idle.lock().unwrap().clear();
     }
     /// A separate writable connection for `sqlcipher_export`: it reads a WAL
     /// snapshot like a reader, but may write the attached backup file.
@@ -77,7 +88,10 @@ impl Readers {
             });
         }
         let db = open_keyed(&self.path, &self.key)?;
-        db.execute_batch("PRAGMA query_only=1; PRAGMA busy_timeout=10000;")?;
+        let cache_kb = self.cache_kb.load(std::sync::atomic::Ordering::Relaxed);
+        db.execute_batch(&format!(
+            "PRAGMA query_only=1; PRAGMA busy_timeout=10000; PRAGMA cache_size={cache_kb};"
+        ))?;
         Ok(Reader {
             pool: self,
             db: Some(db),

@@ -466,6 +466,7 @@ async function loadSharePresets() {
   const bar = el("sharePresets");
   if (!bar || !el("locked").hidden) return;
   const list = await invoke("share_presets").catch(() => []);
+  if (!el("locked").hidden) return;
   if (!Array.isArray(list) || list.length < 2) {
     bar.replaceChildren();
     bar.hidden = true;
@@ -531,9 +532,14 @@ trackUnlisten(window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload })
   paintNavBadges(payload);
   if (payload?.locked) {
     away();
-    if (el("key")) el("key").value = "";
-    if (el("url")) el("url").value = "";
+    for (const id of ["key", "url", "folder"]) { if (el(id)) el(id).value = ""; }
+    for (const id of ["name", "mode", "shareStats", "missing", "message"]) { if (el(id)) el(id).textContent = ""; }
+    if (el("shareStats")) el("shareStats").hidden = true;
     if (el("qr")) el("qr").replaceChildren();
+    if (el("sharePresets")) { el("sharePresets").replaceChildren(); el("sharePresets").hidden = true; }
+    if (el("setup")) el("setup").hidden = true;
+    if (el("running")) el("running").hidden = true;
+    if (el("locked")) el("locked").hidden = false;
     if (!busy) refresh().catch(() => {});
     return;
   }

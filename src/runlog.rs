@@ -74,7 +74,15 @@ pub fn finished(code: u8, cause: Option<&str>) -> String {
 /// The last `Finished` line of a log: `ok at TIME`, or
 /// `exit code 2 (host unreachable) at TIME: CAUSE`.
 pub fn last_outcome(log: &Path) -> Option<String> {
-    let text = fs::read_to_string(log).ok()?;
+    let mut f = fs::File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    let tail = len.min(64 * 1024);
+    if len > tail {
+        let _ = f.seek(SeekFrom::Start(len - tail));
+    }
+    let mut buf = Vec::with_capacity(tail as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
     let line = text.lines().rev().find(|l| l.contains(FINISHED))?;
     let (at, what) = line.trim_start_matches('[').split_once(FINISHED)?;
     Some(match what.split_once(BECAUSE) {
@@ -129,8 +137,14 @@ pub fn redirect(path: &Path) -> Result<()> {
     let file = opts
         .open(path)
         .with_context(|| format!("open the log {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     #[cfg(windows)]
     {
+        let _ = crate::service::restrict_windows_acl(path);
         use std::os::windows::io::IntoRawHandle;
         use windows_sys::Win32::System::Console::{
             STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
@@ -147,8 +161,6 @@ pub fn redirect(path: &Path) -> Result<()> {
             bail!("could not write to the log {}", path.display());
         }
     }
-    LOGGING.store(true, Ordering::Relaxed);
-    let _ = LOG_PATH.set(path.to_owned());
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -159,11 +171,13 @@ pub fn redirect(path: &Path) -> Result<()> {
             bail!("could not write to the log {}", path.display());
         }
         // If stdout/stderr started closed, `open()` may have assigned fd 1 or 2;
-        // dropping `file` would immediately close the redirected stream.
-        if fd <= 2 {
+        // dropping `file` would immediately close the redirected stream (never leak fd 0).
+        if fd == 1 || fd == 2 {
             std::mem::forget(file);
         }
     }
+    LOGGING.store(true, Ordering::Relaxed);
+    let _ = LOG_PATH.set(path.to_owned());
     Ok(())
 }
 
