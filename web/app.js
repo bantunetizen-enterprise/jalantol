@@ -985,14 +985,13 @@ function attachAudioVisualizer(audioEl, container) {
       applyBoost();
     } catch { ctx = null; }
   };
-  const drawFrame = () => {
-    if (!alive || !analyser || !data || audioEl.paused || document.hidden) { raf = 0; return; }
+  const paintBars = () => {
+    if (!data) return;
     const curTheme = themeKey();
     if (curTheme !== vizTheme) {
       vizTheme = curTheme;
       accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
     }
-    analyser.getByteFrequencyData(data);
     g.clearRect(0, 0, canvas.width, canvas.height);
     const bars = 40, step = Math.max(1, Math.floor(data.length / bars));
     const w = canvas.width / bars;
@@ -1002,6 +1001,11 @@ function attachAudioVisualizer(audioEl, container) {
       const h = Math.max(3, v * (canvas.height - 6));
       g.fillRect(i * w + 2, (canvas.height - h) / 2, Math.max(2, w - 4), h);
     }
+  };
+  const drawFrame = () => {
+    if (!alive || !analyser || !data || audioEl.paused || document.hidden) { raf = 0; return; }
+    analyser.getByteFrequencyData(data);
+    paintBars();
     raf = requestAnimationFrame(drawFrame);
   };
   audioEl.addEventListener('play', () => {
@@ -1016,10 +1020,16 @@ function attachAudioVisualizer(audioEl, container) {
       raf = requestAnimationFrame(drawFrame);
     }
   };
+  const onTheme = () => { if (alive && data) paintBars(); };
+  const mqDark = window.matchMedia?.('(prefers-color-scheme: dark)');
   document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('jt-theme', onTheme);
+  mqDark?.addEventListener?.('change', onTheme);
   previewVizStop = () => {
     alive = false;
     document.removeEventListener('visibilitychange', onVis);
+    window.removeEventListener('jt-theme', onTheme);
+    mqDark?.removeEventListener?.('change', onTheme);
     if (raf) cancelAnimationFrame(raf);
     if (ctx) { ctx.close().catch(() => {}); ctx = null; }
   };
@@ -2523,7 +2533,7 @@ if (el('previewModal')) {
 }
 // Paste screenshots directly to upload, or paste text to open the Quick Note modal.
 addEventListener('paste', event => {
-  if (el('browser').hidden || !listing?.write || el('upload').disabled || resolvingConflict) return;
+  if (el('browser').hidden || !listing?.write || el('upload').disabled || resolvingConflict || bulkResolving) return;
   const tag = document.activeElement?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if (el('previewModal')?.open || el('noteModal')?.open) return;
@@ -2587,6 +2597,14 @@ function digest(file, progress) {
     worker.onerror = () => finish(null, true);
     worker.postMessage(file);
   });
+}
+async function hashFile(file, onProg = () => {}) {
+  if (crypto?.subtle?.digest && file.size <= SUBTLE_HASH_MAX) {
+    const buf = await file.arrayBuffer();
+    const sum = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(sum), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  return digest(file, onProg);
 }
 
 function duration(s) {
@@ -2682,7 +2700,7 @@ function dropPrefix() {
   }
   return clean;
 }
-let resolvingConflict = false;
+let resolvingConflict = false, bulkResolving = false;
 async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) {
   if (resolvingConflict || el('upload').disabled) return;
   resolvingConflict = true;
@@ -2694,7 +2712,7 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) 
   el('progressLabel').textContent = 'Checking ' + nextName + '…';
   const fullPath = targetDir ? targetDir + '/' + nextName : nextName;
   try {
-    const hash = await digest(c.file, done => { el('progress').value = done; });
+    const hash = await hashFile(c.file, done => { el('progress').value = done; });
     if (cancelled) throw new Error('Cancelled');
     el('progressLabel').textContent = 'Uploading ' + nextName + '…';
     el('progress').value = 0;
@@ -2735,7 +2753,7 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) 
   }
 }
 async function upload(files, dir) {
-  if (!listing?.write || el('upload').disabled || resolvingConflict) return;
+  if (!listing?.write || el('upload').disabled || resolvingConflict || bulkResolving) return;
   if (!files.length) { flashStatus('No files found in the dropped selection.'); return; }
   const prefix = dropPrefix();
   if (prefix === null) return;
@@ -2824,14 +2842,6 @@ async function upload(files, dir) {
     }
   }
   // Pipeline hashing of file N+1 in the Web Worker while file N uploads.
-  const hashLarge = async (f, onProg) => {
-    if (crypto?.subtle?.digest && f.size <= SUBTLE_HASH_MAX) {
-      const buf = await f.arrayBuffer();
-      const sum = await crypto.subtle.digest('SHA-256', buf);
-      return Array.from(new Uint8Array(sum), b => b.toString(16).padStart(2, '0')).join('');
-    }
-    return digest(f, onProg);
-  };
   let prefetched = null;
   for (let i = 0; i < largeQueue.length; i++) {
     const file = largeQueue[i];
@@ -2843,14 +2853,14 @@ async function upload(files, dir) {
     el('progressLabel').textContent = label + ' · checking';
     const hash = prefetched && prefetched.file === file
       ? await prefetched.promise
-      : await hashLarge(file, frac => {
+      : await hashFile(file, frac => {
           if (file.size > 0) el('progressLabel').textContent = `${label} · checking ${Math.round(frac * 100)}%`;
         });
     prefetched = null;
     if (cancelled) { failed.push(file); continue; }
     if (i + 1 < largeQueue.length && !cancelled) {
       const nextFile = largeQueue[i + 1];
-      prefetched = { file: nextFile, promise: hashLarge(nextFile, () => {}) };
+      prefetched = { file: nextFile, promise: hashFile(nextFile) };
     }
     el('progressLabel').textContent = label;
     const sending = (_attemptLoaded, totalDone) => updateBatchBar(totalDone);
@@ -2903,10 +2913,9 @@ async function upload(files, dir) {
     bulkBtn = document.createElement('button');
     bulkBtn.type = 'button';
     bulkBtn.textContent = `Upload all ${conflicts.length} as numbered copies`;
-    let bulkRunning = false;
     bulkBtn.onclick = async () => {
-      if (bulkRunning) return;
-      bulkRunning = true;
+      if (bulkResolving || resolvingConflict) return;
+      bulkResolving = true;
       bulkBtn.disabled = true;
       try {
         for (const item of conflictRows.slice()) {
@@ -2919,10 +2928,14 @@ async function upload(files, dir) {
           if (cancelled) break;
         }
         syncBulkBar();
+        const left = conflictRows.filter(item => item.row.isConnected).length;
+        if (left > 0) {
+          el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + left + (left === 1 ? ' conflict remaining.' : ' conflicts remaining.');
+        }
         if (listing?.drop_only) draw();
         else if (current === dir && key) await load(current);
       } finally {
-        bulkRunning = false;
+        bulkResolving = false;
         el('failures').querySelectorAll('button').forEach(b => b.disabled = false);
       }
     };
