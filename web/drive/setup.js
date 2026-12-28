@@ -281,7 +281,6 @@ el("kitPath")?.addEventListener("input", clearResumeFolder);
 const day=t=>new Date(t*1000).toLocaleString();
 el("readKit").onclick=()=>task("Opening the recovery kit…",async()=>{
   if(!kitPath)throw Error("Choose a recovery kit first.");
-  if(!el("kitRecovery").value.trim())throw Error("Enter your recovery key first.");
   clearResumeFolder();
   const summary=await invoke("kit_summary",{kit:kitPath,recovery:el("kitRecovery").value});
   const pick=el("kitSnapshot");
@@ -298,7 +297,6 @@ el("readKit").onclick=()=>task("Opening the recovery kit…",async()=>{
 async function executeKitRestore(resumeFolder = null) {
   const snapshot=+el("kitSnapshot").value;
   if(!kitPath||!snapshot||!el("kitInto").value)throw Error("Open a kit, choose a snapshot and a folder first.");
-  if(!el("kitRecovery").value.trim()||!el("kitBackup").value.trim())throw Error("Enter both your recovery key and backup key first.");
   // Progress and a way out while it runs: everything else stays disabled.
   const stop=el("cancelKit");
   stop.hidden=false;stop.disabled=false;
@@ -323,7 +321,7 @@ async function executeKitRestore(resumeFolder = null) {
     if (m && m[1]) {
       lastRestoreFolder = m[1];
       if (el("resumeKit")) el("resumeKit").hidden = false;
-      el("kitResult").textContent = "Partial files kept in " + m[1] + ". Re-enter your recovery and backup keys, then select Resume.";
+      el("kitResult").textContent = "Partial files kept in " + m[1] + ". Re-enter any keys not stored in your vault, then select Resume.";
     }
     throw err;
   }finally{

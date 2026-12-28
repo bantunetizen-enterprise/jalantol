@@ -2310,13 +2310,15 @@ function draw() {
         allBtn.textContent = 'Show all types';
         allBtn.onclick = () => { catFilter = 'all'; draw(); };
         box.append(allBtn);
-      } else if (term && !el('deep').checked && !listing.drop_only) {
+      }
+      if (term && !el('deep').checked && !listing.drop_only) {
         const deepBtn = document.createElement('button');
         deepBtn.type = 'button';
         deepBtn.textContent = 'Search subfolders too →';
         deepBtn.onclick = () => { el('deep').checked = true; restart(); };
         box.append(deepBtn);
-      } else if (!term && listing.write && !listing.drop_only) {
+      }
+      if (!term && catFilter === 'all' && listing.write && !listing.drop_only) {
         const upBtn = document.createElement('button');
         upBtn.type = 'button';
         upBtn.className = 'primary';
@@ -2334,11 +2336,13 @@ function draw() {
   el('pages').hidden = n <= perPage;
   el('previous').disabled = page === 0;
   el('next').disabled = start + perPage >= n;
-  const range = n > perPage ? (start+1) + '–' + Math.min(n,start+perPage) + ' of ' : '';
   const isFiltered = localSearch || catFilter !== 'all';
-  const shownCount = isFiltered ? visible.length : n;
-  const filteredNote = isFiltered ? ` of ${n} total` : '';
-  el('count').textContent = range + shownCount + (shownCount === 1 ? ' item' : ' items') + filteredNote +
+  const countText = n > perPage
+    ? `${start + 1}–${Math.min(n, start + perPage)} of ${n} items${isFiltered ? ` (${visible.length} shown on this page)` : ''}`
+    : isFiltered
+      ? `${visible.length} of ${n} ${n === 1 ? 'item' : 'items'}`
+      : `${n} ${n === 1 ? 'item' : 'items'}`;
+  el('count').textContent = countText +
     (listing.truncated ? ' · search stopped early, narrow it' : '') +
     (listing.skipped ? ' · ' + listing.skipped + ' hidden or unsupported' : '') +
     (listing.unreadable?.length ? ' · ' + listing.unreadable.length + ' unreadable' : '');
