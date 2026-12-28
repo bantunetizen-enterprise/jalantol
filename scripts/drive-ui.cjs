@@ -199,7 +199,7 @@ const { createInterface } = require("node:readline");
     desktop.on("pageerror",e=>errors.push(e.message));
     await desktop.route("**/*", async route => {
       const name = new URL(route.request().url()).pathname.slice(1);
-      if (!/^((setup|share|sync)\.(html|js|css)|index\.html|(drive|workspace)\.(js|css)|(tokens|components)\.css|(storage|qr)\.js)$/.test(name)) return route.abort();
+      if (!/^((setup|share|sync)\.(html|js|css)|index\.html|(drive|workspace)\.(js|css)|(tokens|components)\.css|(storage|qr|sound|theme)\.js)$/.test(name)) return route.abort();
       await route.fulfill({path:"web/drive/"+name});
     });
     let signedIn=false, port=0, locked=false, startup=false, sharing=null, opened=false, openedUrl="", saved=null, stored=false, pairStored=false, restores=0, stopRestore=null, cliServices=[], stoppedCli="";
@@ -348,6 +348,7 @@ const { createInterface } = require("node:readline");
           assert(!locked);
           assert.equal(args.path,"notes.md");
           return {path:"notes.md",local_size:18,local_modified:1766656800,remote_size:22,text_preview:true,local_text:"local version line",remote_text:"remote version line"};
+        case "disk_free": return 50 * 1024 * 1024 * 1024;
         case "drive_request":
           if(args.body.op==="login")return {session:"desktop"};
           if(args.body.op==="lock"){locked=true;return {};}

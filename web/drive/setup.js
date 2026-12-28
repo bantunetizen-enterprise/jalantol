@@ -310,9 +310,12 @@ async function executeKitRestore(resumeFolder = null) {
     } finally { pollBusy = false; }
   },1000);
   try{
-    const onePath = el("kitPath")?.value?.trim() || null;
-    const r=await invoke("restore_from_kit",{kit:kitPath,into:el("kitInto").value,snapshot,
-      recovery:el("kitRecovery").value,backup:el("kitBackup").value,path:onePath,resumeFolder});
+    const onePath = el("kitPath")?.value?.trim() || "";
+    const kitArgs = {kit:kitPath,into:el("kitInto").value,snapshot,
+      recovery:el("kitRecovery").value,backup:el("kitBackup").value};
+    if (onePath) kitArgs.path = onePath;
+    if (resumeFolder) kitArgs.resumeFolder = resumeFolder;
+    const r=await invoke("restore_from_kit",kitArgs);
     lastRestoreFolder = "";
     if (el("resumeKit")) el("resumeKit").hidden = true;
     el("kitResult").textContent=r.summary+" · "+r.folder;
@@ -430,10 +433,11 @@ async function executeDriveRestore(resumeFolder = null) {
     } finally { pollBusy = false; }
   }, 1000);
   try {
-    const before = el("driveBefore")?.value?.trim() || null;
-    const r = await invoke("restore_from_drive", {
-      device: dev, into, before, backup: el("driveBackup")?.value || "", resumeFolder,
-    });
+    const before = el("driveBefore")?.value?.trim() || "";
+    const driveArgs = { device: dev, into, backup: el("driveBackup")?.value || "" };
+    if (before) driveArgs.before = before;
+    if (resumeFolder) driveArgs.resumeFolder = resumeFolder;
+    const r = await invoke("restore_from_drive", driveArgs);
     clearDriveResume();
     if (el("driveRestoreResult")) el("driveRestoreResult").textContent = r.summary + " · " + r.folder;
   } catch (err) {
