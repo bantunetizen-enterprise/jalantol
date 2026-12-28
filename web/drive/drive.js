@@ -159,7 +159,11 @@ function bytes(n) {
   return Number(n.toFixed(2)) + " " + ["B", "KB", "MB", "GB", "TB", "PB"][unit];
 }
 const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
-const date = (t) => dateFmt.format(new Date(t * 1000));
+const date = (t) => {
+  if (t == null || t === "") return "—";
+  const d = new Date(Number(t) * 1000);
+  return Number.isNaN(d.getTime()) ? "—" : dateFmt.format(d);
+};
 let owner = "",
   overview,
   devices = [],
