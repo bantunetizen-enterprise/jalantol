@@ -1861,26 +1861,31 @@ async function downscaleThumb(url, filePath, signal) {
   if (!res.ok || signal?.aborted) return url;
   const blob = await res.blob();
   if (signal?.aborted) return url;
+  const trackBlob = b => {
+    const objUrl = URL.createObjectURL(b);
+    thumbBlobUrls.add(objUrl);
+    return objUrl;
+  };
   const bmp = await createImageBitmap(blob);
   try {
     const maxDim = Math.max(bmp.width, bmp.height);
-    if (maxDim <= 360) return url;
+    if (maxDim <= 360) return signal?.aborted ? url : trackBlob(blob);
     const scale = 360 / maxDim;
     const w = Math.max(1, Math.round(bmp.width * scale));
     const h = Math.max(1, Math.round(bmp.height * scale));
     const c = document.createElement('canvas');
     c.width = w; c.height = h;
-    c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingQuality = 'medium';
+    ctx.drawImage(bmp, 0, 0, w, h);
     // Preserve alpha transparency on PNG/WebP by encoding to WebP (fallback PNG) instead of JPEG.
     const alpha = /\.(png|webp)$/i.test(filePath || '');
     let small = await new Promise(r => c.toBlob(r, alpha ? 'image/webp' : 'image/jpeg', 0.82));
     if (alpha && (!small || small.type !== 'image/webp')) {
       small = await new Promise(r => c.toBlob(r, 'image/png'));
     }
-    if (!small || small.size >= blob.size || signal?.aborted) return url;
-    const objUrl = URL.createObjectURL(small);
-    thumbBlobUrls.add(objUrl);
-    return objUrl;
+    if (signal?.aborted) return url;
+    return trackBlob(small && small.size < blob.size ? small : blob);
   } finally {
     bmp.close?.();
   }
@@ -1897,7 +1902,10 @@ function pumpThumbs() {
         const srcUrl = job.size >= THUMB_DOWNSCALE_MIN && !/\.gif$/i.test(job.path)
           ? await downscaleThumb(url, job.path, ctrl?.signal).catch(() => url)
           : url;
-        if (!job.img.isConnected || ctrl?.signal.aborted) return;
+        if (!job.img.isConnected || ctrl?.signal.aborted) {
+          if (srcUrl !== url && thumbBlobUrls.delete(srcUrl)) URL.revokeObjectURL(srcUrl);
+          return;
+        }
         return new Promise(done => {
           let settled = false;
           const finish = () => {

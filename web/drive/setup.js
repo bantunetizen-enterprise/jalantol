@@ -217,11 +217,12 @@ function clearResumeFolder() {
 }
 el("chooseKit").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:"kit"});
-  if(path){kitPath=path;el("kit").value=path;clearResumeFolder();}
+  if(path){kitPath=path;el("kit").value=path;el("kitSnapshot")?.replaceChildren();clearResumeFolder();}
 });
 // Kits the lost computer kept on Drive ("Keep a recovery kit on Drive").
 async function fetchKit(device){
   clearResumeFolder();
+  el("kitSnapshot")?.replaceChildren();
   kitPath=await invoke("fetch_drive_kit",{device});
   el("kit").value=kitPath;
   el("kitResult").textContent="Downloaded the newest kit of "+device+" from Drive. Select Show snapshots.";
@@ -275,6 +276,7 @@ el("readKit").onclick=()=>task("Opening the recovery kit…",async()=>{
 async function executeKitRestore(resumeFolder = null) {
   const snapshot=+el("kitSnapshot").value;
   if(!kitPath||!snapshot||!el("kitInto").value)throw Error("Open a kit, choose a snapshot and a folder first.");
+  if(!el("kitRecovery").value.trim()||!el("kitBackup").value.trim())throw Error("Enter both your recovery key and backup key first.");
   // Progress and a way out while it runs: everything else stays disabled.
   const stop=el("cancelKit");
   stop.hidden=false;stop.disabled=false;

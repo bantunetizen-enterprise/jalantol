@@ -3126,7 +3126,6 @@ async fn keep_both_conflict(
         }
         let rel = path.trim().replace('\\', "/");
         if rel.is_empty()
-            || rel.starts_with('-')
             || rel.starts_with('/')
             || rel
                 .split('/')
@@ -3260,7 +3259,6 @@ async fn compare_conflict(
         }
         let rel = path.trim().replace('\\', "/");
         if rel.is_empty()
-            || rel.starts_with('-')
             || rel.starts_with('/')
             || rel
                 .split('/')
