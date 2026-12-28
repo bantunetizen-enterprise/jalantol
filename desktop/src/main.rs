@@ -3937,7 +3937,7 @@ async fn test_backup_key(state: tauri::State<'_, Shared>, key: String) -> Result
     unlocked(state.inner(), "verify a backup key")?;
     let clean = key.trim().to_owned();
     let mut cmd = agent()?;
-    cmd.args(["keys", "list"]);
+    cmd.args(["keys", "status"]);
     if !clean.is_empty() {
         cmd.env("JALANTOL_BACKUP_KEY", &clean);
     }

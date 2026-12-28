@@ -80,7 +80,7 @@ async function inspect(initial=false) {
     if (el("kitSnapshot")) el("kitSnapshot").replaceChildren();
     if (el("kitDevice")) { el("kitDevice").replaceChildren(); el("kitDevice").hidden = true; }
     if (el("driveTimelineOut")) { el("driveTimelineOut").textContent = ""; el("driveTimelineOut").hidden = true; }
-    for (const id of ["kitResult","kitProgress","folderWarn","missing","restoreFree","kitIntoFree","driveRestoreResult","keyStatus","checks","message"]) {
+    for (const id of ["kitResult","kitProgress","driveProgress","folderWarn","missing","restoreFree","kitIntoFree","driveRestoreResult","keyStatus","checks","message"]) {
       if (el(id)) el(id).textContent = "";
     }
     for (const id of ["folderWarn","restoreFree","kitIntoFree"]) {
@@ -388,16 +388,21 @@ if (el("compactCatalog")) {
     await inspect();
   });
 }
+function clearDriveResume() {
+  lastDriveRestoreFolder = "";
+  if (el("resumeDriveRestore")) el("resumeDriveRestore").hidden = true;
+}
 if (el("chooseDriveInto")) {
   el("chooseDriveInto").onclick = () => task("", async () => {
     const path = await invoke("pick", { client: false, purpose: "kit_out" });
     if (path) {
       el("driveInto").value = path;
-      lastDriveRestoreFolder = "";
-      if (el("resumeDriveRestore")) el("resumeDriveRestore").hidden = true;
+      clearDriveResume();
     }
   });
 }
+el("driveDevice")?.addEventListener("input", clearDriveResume);
+el("driveBefore")?.addEventListener("input", clearDriveResume);
 if (el("driveTimelineBtn")) {
   el("driveTimelineBtn").onclick = () => task("Scanning Google Drive backup runs…", async () => {
     const dev = el("driveDevice")?.value?.trim() || state?.config?.device || "";
@@ -413,13 +418,23 @@ async function executeDriveRestore(resumeFolder = null) {
   const dev = el("driveDevice")?.value?.trim() || "";
   const into = el("driveInto")?.value || "";
   if (!dev || !into) throw Error("Enter the device name and choose a destination folder first.");
+  const stop = el("cancelDriveRestore");
+  if (stop) { stop.hidden = false; stop.disabled = false; }
+  let active = true, pollBusy = false;
+  const timer = activeRestoreTimer = setInterval(async () => {
+    if (pollBusy || document.hidden || !active) return;
+    pollBusy = true;
+    try {
+      const p = await invoke("restore_progress").catch(() => "");
+      if (active && el("driveProgress")) el("driveProgress").textContent = p;
+    } finally { pollBusy = false; }
+  }, 1000);
   try {
     const before = el("driveBefore")?.value?.trim() || null;
     const r = await invoke("restore_from_drive", {
       device: dev, into, before, backup: el("driveBackup")?.value || "", resumeFolder,
     });
-    lastDriveRestoreFolder = "";
-    if (el("resumeDriveRestore")) el("resumeDriveRestore").hidden = true;
+    clearDriveResume();
     if (el("driveRestoreResult")) el("driveRestoreResult").textContent = r.summary + " · " + r.folder;
   } catch (err) {
     const m = String(err).match(/are in (.+)\.$/);
@@ -430,8 +445,19 @@ async function executeDriveRestore(resumeFolder = null) {
     }
     throw err;
   } finally {
+    active = false;
+    clearInterval(timer);
+    if (activeRestoreTimer === timer) activeRestoreTimer = null;
+    if (stop) stop.hidden = true;
+    if (el("driveProgress")) el("driveProgress").textContent = "";
     if (el("driveBackup")) el("driveBackup").value = "";
   }
+}
+if (el("cancelDriveRestore")) {
+  el("cancelDriveRestore").onclick = async () => {
+    el("cancelDriveRestore").disabled = true;
+    await invoke("cancel_restore").catch(e => { el("message").textContent = String(e); });
+  };
 }
 if (el("runDriveRestore")) el("runDriveRestore").onclick = () => task("Restoring files directly from Google Drive…", () => executeDriveRestore(null));
 if (el("resumeDriveRestore")) el("resumeDriveRestore").onclick = () => task("Resuming direct Drive restore…", () => executeDriveRestore(lastDriveRestoreFolder || null));
@@ -520,7 +546,7 @@ trackUnlisten(window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload })
     if (el("setup")) el("setup").hidden = true;
     if (el("fromKit")) el("fromKit").hidden = true;
     if (el("fromDrive")) el("fromDrive").hidden = true;
-    for (const id of ["kitProgress","kitResult","folderWarn","missing"]) { if (el(id)) el(id).textContent = ""; }
+    for (const id of ["kitProgress","driveProgress","kitResult","driveRestoreResult","folderWarn","missing"]) { if (el(id)) el(id).textContent = ""; }
     if (!busy) inspect().catch(() => {});
   }
 }));

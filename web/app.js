@@ -2275,7 +2275,8 @@ function draw() {
     }
     rows.append(item);
   });
-  if (!n) {
+  const localSearch = !!term && n <= perPage && !el('deep')?.checked && !lastServerFilter;
+  if (!n || (!visible.length && !listing.drop_only)) {
     if (listing.drop_only && sentThisSession.length) {
       const hdr = document.createElement('div');
       hdr.className = 'sent-item';
@@ -2326,8 +2327,11 @@ function draw() {
   el('previous').disabled = page === 0;
   el('next').disabled = start + perPage >= n;
   const range = n > perPage ? (start+1) + '–' + Math.min(n,start+perPage) + ' of ' : '';
-  const filteredNote = catFilter !== 'all' ? ` (showing ${visible.length} filtered)` : '';
-  el('count').textContent = range + n + (n === 1 ? ' item' : ' items') + filteredNote +
+  const shownCount = localSearch ? visible.length : n;
+  const filteredNote = catFilter !== 'all'
+    ? ` (showing ${visible.length} filtered)`
+    : localSearch ? ` of ${n} total` : '';
+  el('count').textContent = range + shownCount + (shownCount === 1 ? ' item' : ' items') + filteredNote +
     (listing.truncated ? ' · search stopped early, narrow it' : '') +
     (listing.skipped ? ' · ' + listing.skipped + ' hidden or unsupported' : '') +
     (listing.unreadable?.length ? ' · ' + listing.unreadable.length + ' unreadable' : '');
@@ -3024,6 +3028,7 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) 
   if (resolvingConflict || el('upload').disabled) return;
   resolvingConflict = true;
   cancelled = false;
+  uploadAbort = new AbortController();
   const conflictBtns = Array.from(el('failures').querySelectorAll('button'));
   conflictBtns.forEach(b => b.disabled = true);
   el('cancel').hidden = el('progress').hidden = false;
@@ -3087,10 +3092,13 @@ async function optimizePhoto(file) {
     if (!ctx) return file;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bmp, 0, 0, w, h);
-    const mime = /\.png$/i.test(file.name) ? 'image/webp' : 'image/jpeg';
-    const blob = await new Promise(r => c.toBlob(r, mime, 0.85));
-    if (!blob || blob.size >= file.size) return file;
-    const out = new File([blob], file.name, { type: blob.type || mime, lastModified: file.lastModified });
+    // Keep output format aligned with the filename extension so magic bytes never mismatch.
+    const mime = /\.png$/i.test(file.name) ? 'image/png'
+      : /\.webp$/i.test(file.name) ? 'image/webp'
+      : 'image/jpeg';
+    const blob = await new Promise(r => c.toBlob(r, mime, mime === 'image/png' ? undefined : 0.85));
+    if (!blob || blob.type !== mime || blob.size >= file.size) return file;
+    const out = new File([blob], file.name, { type: mime, lastModified: file.lastModified });
     if (file._rel) out._rel = file._rel;
     return out;
   } catch {
@@ -3106,8 +3114,12 @@ async function upload(files, dir) {
   if (prefix === null) return;
   if (el('optPhotos')?.checked) {
     el('transfers').hidden = false;
-    el('progressLabel').textContent = 'Optimizing photos & stripping GPS…';
-    files = await Promise.all(files.map(optimizePhoto));
+    const next = [];
+    for (let i = 0; i < files.length; i++) {
+      el('progressLabel').textContent = `Optimizing photo ${i + 1} of ${files.length}…`;
+      next.push(await optimizePhoto(files[i]));
+    }
+    files = next;
   }
   const failed = [], errors = [], conflicts = [];
   let sent = 0;

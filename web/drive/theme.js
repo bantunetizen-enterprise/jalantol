@@ -3,8 +3,8 @@
 (function () {
   const KEY = "jtTheme";
   const apply = (mode) => {
-    const clean = mode === "dark" || mode === "light" ? mode : "auto";
-    if (clean === "auto") delete document.documentElement.dataset.theme;
+    const clean = mode === "dark" || mode === "light" ? mode : "system";
+    if (clean === "system") document.documentElement.dataset.theme = "system";
     else document.documentElement.dataset.theme = clean;
     try { localStorage.setItem(KEY, clean); } catch {}
     const btn = document.getElementById("themeToggle");
@@ -14,8 +14,8 @@
     }
     window.dispatchEvent(new CustomEvent("jt-theme", { detail: clean }));
   };
-  let saved = "auto";
-  try { saved = localStorage.getItem(KEY) || "auto"; } catch {}
+  let saved = "system";
+  try { saved = localStorage.getItem(KEY) || "system"; } catch {}
   apply(saved);
   addEventListener("DOMContentLoaded", () => {
     const header = document.querySelector("header");
@@ -26,8 +26,8 @@
     btn.className = "theme-btn";
     btn.setAttribute("aria-label", "Switch theme");
     btn.onclick = () => {
-      const cur = document.documentElement.dataset.theme || "auto";
-      apply(cur === "auto" ? "dark" : cur === "dark" ? "light" : "auto");
+      const cur = document.documentElement.dataset.theme || "system";
+      apply(cur === "dark" ? "light" : cur === "light" ? "system" : "dark");
     };
     const status = document.getElementById("status");
     if (status && status.parentNode === header) header.insertBefore(btn, status);

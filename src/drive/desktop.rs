@@ -16,7 +16,7 @@ pub(super) fn command(name: &str) -> Command {
     c
 }
 /// Reaps a dialog/notification process in the background so it never lingers as a zombie.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(feature = "tray", target_os = "macos", target_os = "linux"))]
 fn reap(child: std::io::Result<std::process::Child>) {
     if let Ok(mut child) = child {
         std::thread::spawn(move || {
