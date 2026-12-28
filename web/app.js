@@ -759,8 +759,14 @@ function buildMediaControls(mediaEl, fileName, streamUrl, allowMini, filePath = 
         c.getContext('2d').drawImage(mediaEl, 0, 0, vw, vh);
         const blob = await new Promise(res => c.toBlob(res, 'image/png'));
         if (!blob) throw new Error('encode failed');
+        let copied = false;
         if (navigator.clipboard?.write && window.ClipboardItem) {
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+            copied = true;
+          } catch {}
+        }
+        if (copied) {
           flashStatus(`Frame at ${fmtClock(mediaEl.currentTime)} copied to clipboard.`);
         } else {
           const url = URL.createObjectURL(blob);
@@ -811,6 +817,8 @@ function wirePlaybackResume(audioEl, filePath) {
   audioEl.addEventListener('pause', () => saveAudioPosition(filePath, audioEl.currentTime, audioEl.duration));
   audioEl.addEventListener('ended', () => saveAudioPosition(filePath, 0, audioEl.duration));
 }
+const themeKey = () =>
+  `${document.documentElement.dataset.theme || 'auto'}:${window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 1 : 0}`;
 function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, signal) {
   if (!window.AudioContext || !streamUrl || !fileSize || fileSize > WAVE_MAX_BYTES) return null;
   if (navigator.connection?.saveData || (navigator.deviceMemory && navigator.deviceMemory <= 2)) return null;
@@ -830,12 +838,12 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
   container.append(canvas);
   const g = canvas.getContext('2d');
   let peaks = waveCache.get(cacheKey) || null;
-  let lastDrawPx = -1, lastTheme = '', cachedAccent = '#096848', cachedTrack = '#cdd7d2';
+  let lastDrawPx = -1, lastTheme = null, cachedAccent = '#096848', cachedTrack = '#cdd7d2';
   const renderWave = (force = false) => {
     if (!peaks || !canvas.isConnected) return;
     const pct = audioEl.duration ? Math.min(1, Math.max(0, audioEl.currentTime / audioEl.duration)) : 0;
     const px = Math.round(pct * canvas.width);
-    const theme = document.documentElement.dataset.theme || '';
+    const theme = themeKey();
     if (!force && px === lastDrawPx && theme === lastTheme) return;
     lastDrawPx = px;
     if (theme !== lastTheme) {
@@ -938,7 +946,7 @@ function attachAudioVisualizer(audioEl, container) {
   canvas.height = 48;
   container.append(canvas);
   const g = canvas.getContext('2d');
-  let vizTheme = '', accent = '#096848';
+  let vizTheme = null, accent = '#096848';
   let ctx = null, analyser = null, data = null, hp = null, presence = null, comp = null, raf = 0, alive = true, boostWanted = false;
   const applyBoost = () => {
     if (!ctx || !hp || !presence || !comp) return;
@@ -973,7 +981,7 @@ function attachAudioVisualizer(audioEl, container) {
   };
   const drawFrame = () => {
     if (!alive || !analyser || !data || audioEl.paused || document.hidden) { raf = 0; return; }
-    const curTheme = document.documentElement.dataset.theme || '';
+    const curTheme = themeKey();
     if (curTheme !== vizTheme) {
       vizTheme = curTheme;
       accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
@@ -2669,7 +2677,7 @@ function dropPrefix() {
   return clean;
 }
 let resolvingConflict = false;
-async function resolveConflict(c, nextName, row, targetDir, baseDir) {
+async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) {
   if (resolvingConflict || el('upload').disabled) return;
   resolvingConflict = true;
   cancelled = false;
@@ -2687,20 +2695,24 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir) {
     await sendFile(c.file, fullPath, hash, () => {});
     recordSent(fullPath, c.file.size);
     row.remove();
-    if (!el('failures').children.length && el('retry').hidden) {
+    opts.onResolved?.();
+    if (!el('failures').querySelector('.conflict-row') && !el('failures').children.length && el('retry').hidden) {
       el('progressLabel').textContent = 'All conflicts resolved.';
     }
     flashStatus('Uploaded as ' + nextName);
-    if (listing?.drop_only) draw();
-    else if (current === baseDir && key) await load(current);
+    if (!opts.deferReload) {
+      if (listing?.drop_only) draw();
+      else if (current === baseDir && key) await load(current);
+    }
   } catch (err) {
     if (err.status === 401) { forget(); return; }
     if (err.status === 409) {
       const again = numberedName(nextName);
+      opts.onBump?.(again);
       const btn = row.querySelector('button');
       if (btn) {
         btn.textContent = 'Upload as ' + again.split('/').pop();
-        btn.onclick = () => resolveConflict(c, again, row, targetDir, baseDir);
+        btn.onclick = () => resolveConflict(c, again, row, targetDir, baseDir, opts);
       }
       flashStatus(nextName + ' also exists — click again to try ' + again.split('/').pop());
     } else {
@@ -2822,8 +2834,8 @@ async function upload(files, dir) {
     el('progressLabel').textContent = label + ' · checking';
     const hash = prefetched && prefetched.file === file
       ? await prefetched.promise
-      : await hashLarge(file, done => {
-          if (file.size > 0) el('progressLabel').textContent = `${label} · checking ${Math.round((done / file.size) * 100)}%`;
+      : await hashLarge(file, frac => {
+          if (file.size > 0) el('progressLabel').textContent = `${label} · checking ${Math.round(frac * 100)}%`;
         });
     prefetched = null;
     if (cancelled) { failed.push(file); continue; }
@@ -2862,19 +2874,40 @@ async function upload(files, dir) {
     failBox.append(p);
   }
   const conflictRows = [];
+  let bulkRow = null, bulkBtn = null;
+  const syncBulkBar = () => {
+    if (!bulkRow || !bulkBtn) return;
+    const remaining = conflictRows.filter(item => item.row.isConnected).length;
+    if (remaining < 2) {
+      bulkRow.remove();
+      bulkRow = bulkBtn = null;
+      if (!remaining && !failBox.children.length && el('retry').hidden) {
+        el('progressLabel').textContent = 'All conflicts resolved.';
+      }
+    } else {
+      bulkBtn.textContent = `Upload all ${remaining} as numbered copies`;
+    }
+  };
   if (conflicts.length >= 2) {
-    const bulkRow = document.createElement('div');
-    bulkRow.className = 'conflict-row';
-    const bulkBtn = document.createElement('button');
+    bulkRow = document.createElement('div');
+    bulkRow.className = 'conflict-bulk';
+    bulkBtn = document.createElement('button');
     bulkBtn.type = 'button';
     bulkBtn.textContent = `Upload all ${conflicts.length} as numbered copies`;
     bulkBtn.onclick = async () => {
       bulkBtn.disabled = true;
       for (const item of conflictRows.slice()) {
-        if (!item.row.isConnected) continue;
-        await resolveConflict(item.c, item.nextName, item.row, targetDir, dir);
+        if (!item.row.isConnected || !key) continue;
+        await resolveConflict(item.c, item.nextName, item.row, targetDir, dir, {
+          deferReload: true,
+          onBump: again => { item.nextName = again; },
+          onResolved: syncBulkBar,
+        });
+        if (cancelled) break;
       }
-      if (!failBox.querySelector('.conflict-row button')) bulkRow.remove();
+      syncBulkBar();
+      if (listing?.drop_only) draw();
+      else if (current === dir && key) await load(current);
     };
     bulkRow.append(bulkBtn);
     failBox.append(bulkRow);
@@ -2882,16 +2915,20 @@ async function upload(files, dir) {
   for (const c of conflicts) {
     const row = document.createElement('div');
     row.className = 'conflict-row';
-    const nextName = numberedName(c.relName);
+    const item = { c, nextName: numberedName(c.relName), row };
     const msg = document.createElement('span');
     msg.textContent = c.relName + ' already exists.';
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.textContent = 'Upload as ' + nextName.split('/').pop();
-    btn.onclick = () => resolveConflict(c, nextName, row, targetDir, dir);
+    btn.textContent = 'Upload as ' + item.nextName.split('/').pop();
+    const rowOpts = {
+      onBump: again => { item.nextName = again; },
+      onResolved: syncBulkBar,
+    };
+    btn.onclick = () => resolveConflict(c, item.nextName, row, targetDir, dir, rowOpts);
     row.append(msg, btn);
     failBox.append(row);
-    conflictRows.push({ c, nextName, row });
+    conflictRows.push(item);
   }
   if (failed.length) {
     el('retry').hidden = false;

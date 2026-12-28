@@ -2034,6 +2034,7 @@ async fn restore_from_kit(
     .await
     .map_err(error)??;
     if std::mem::take(&mut state.lock().unwrap().cancelled) {
+        sweep_kit_staging(&into);
         if output.exists() {
             sweep_staging(&output);
             reveal(&output);
@@ -2044,6 +2045,7 @@ async fn restore_from_kit(
         ));
     }
     if !o.ok {
+        sweep_kit_staging(&into);
         if output.exists() {
             sweep_staging(&output);
         }
@@ -2155,6 +2157,30 @@ async fn fetch_drive_kit(state: tauri::State<'_, Shared>, device: String) -> Res
         }
     }
     Ok(output.display().to_string())
+}
+fn is_kit_stage_name(name: &str) -> bool {
+    let base = name
+        .strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-shm"))
+        .unwrap_or(name);
+    base.strip_prefix(".jalantol-kit-")
+        .is_some_and(|tail| tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+/// Removes orphaned `.jalantol-kit-XXXXXX` SQLCipher temp DBs (and WAL/SHM sidecars)
+/// left in `into` when a recovery-kit restore is hard-cancelled or fails.
+fn sweep_kit_staging(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() && entry.file_name().to_str().is_some_and(is_kit_stage_name) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 /// Removes orphaned `.jalantol-XXXXXX` staging files inside `dir` after a hard-cancelled restore.
 fn sweep_staging(dir: &Path) {
@@ -4669,5 +4695,28 @@ mod tests {
             std::ffi::OsString::from(r#"/select,"D:\Day One\notes.md""#)
         );
         assert!(explorer_select_arg(Path::new(r#"D:\bad"quote\a.txt"#)).is_none());
+    }
+
+    #[test]
+    fn sweep_kit_staging_removes_temp_db_and_sidecars_only() {
+        let dir =
+            std::env::temp_dir().join(format!("jalantol-desktop-kit-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage = dir.join(".jalantol-kit-Ab12Cd");
+        let wal = dir.join(".jalantol-kit-Ab12Cd-wal");
+        let shm = dir.join(".jalantol-kit-Ab12Cd-shm");
+        let keep_user = dir.join("important.jtkit");
+        let keep_other = dir.join(".jalantol-kit-toolong99");
+        for p in [&stage, &wal, &shm, &keep_user, &keep_other] {
+            std::fs::write(p, "x").unwrap();
+        }
+        sweep_kit_staging(&dir);
+        assert!(!stage.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+        assert!(keep_user.exists());
+        assert!(keep_other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

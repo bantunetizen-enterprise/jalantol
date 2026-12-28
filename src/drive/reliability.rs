@@ -193,9 +193,15 @@ impl Hub {
                     .as_secs()
                     >= stale_secs
                 && name.to_str().is_some_and(|n| {
-                    n.strip_prefix(".jalantol-").is_some_and(|tail| {
-                        tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
-                    })
+                    let base = n
+                        .strip_suffix("-wal")
+                        .or_else(|| n.strip_suffix("-shm"))
+                        .unwrap_or(n);
+                    base.strip_prefix(".jalantol-kit-")
+                        .or_else(|| n.strip_prefix(".jalantol-"))
+                        .is_some_and(|tail| {
+                            tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+                        })
                 })
         };
         let mut dirs_to_walk = vec![self.restore.clone()];

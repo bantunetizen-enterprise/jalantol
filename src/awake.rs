@@ -177,6 +177,7 @@ impl Keeper {
 #[derive(Default)]
 struct Keeper {
     child: Option<std::process::Child>,
+    prev: Option<std::process::Child>,
     since: Option<std::time::Instant>,
 }
 
@@ -206,6 +207,11 @@ impl Keeper {
 
     fn tick(&mut self, in_use: bool) {
         use std::process::Stdio;
+        if let Some(prev) = &mut self.prev
+            && !matches!(prev.try_wait(), Ok(None))
+        {
+            self.prev = None;
+        }
         let running = self
             .child
             .as_mut()
@@ -231,10 +237,15 @@ impl Keeper {
             .spawn()
             .ok()
         {
-            if let Some(mut old) = self.child.replace(next) {
-                let _ = old.kill();
-                let _ = old.wait();
+            // Let the previous inhibitor exit naturally on its 60s timer instead of
+            // SIGKILLing systemd-inhibit and reparenting its `sleep` child to PID 1.
+            if let Some(mut stale) = self.prev.take()
+                && matches!(stale.try_wait(), Ok(None))
+            {
+                let _ = stale.kill();
+                let _ = stale.wait();
             }
+            self.prev = self.child.replace(next);
             self.since = Some(std::time::Instant::now());
         }
     }
@@ -243,7 +254,10 @@ impl Keeper {
 #[cfg(not(any(target_os = "macos", windows)))]
 impl Drop for Keeper {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
+        for child in [self.child.as_mut(), self.prev.as_mut()]
+            .into_iter()
+            .flatten()
+        {
             let _ = child.kill();
             let _ = child.wait();
         }

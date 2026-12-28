@@ -139,13 +139,18 @@ impl Google {
         self.forget_folders();
         Ok(())
     }
-    fn access_token(&self, force_refresh: bool) -> Result<zeroize::Zeroizing<String>> {
+    fn access_token(&self, failed_token: Option<&str>) -> Result<zeroize::Zeroizing<String>> {
         let mut cache = self.token.lock().unwrap();
-        let expired = force_refresh
+        let rejected = failed_token.is_some_and(|t| cache.0.as_str() == t);
+        let expired = rejected
             || cache.0.is_empty()
             || Instant::now() >= cache.1
             || SystemTime::now() >= cache.2;
         if expired {
+            if rejected {
+                cache.1 = Instant::now();
+                cache.2 = SystemTime::UNIX_EPOCH;
+            }
             cache.0 = zeroize::Zeroizing::new(
                 self.creds
                     .lock()
@@ -162,20 +167,16 @@ impl Google {
     }
     fn request(&self, req: RequestBuilder) -> Result<Response> {
         let retry_req = req.try_clone();
-        let tok = self.access_token(false)?;
+        let tok = self.access_token(None)?;
         let res = req.bearer_auth(tok.as_str()).send().map_err(io_error)?;
-        if res.status() == StatusCode::UNAUTHORIZED {
-            {
-                let mut cache = self.token.lock().unwrap();
-                cache.1 = Instant::now();
-                cache.2 = SystemTime::UNIX_EPOCH;
-            }
-            if self.creds.lock().unwrap().is_some()
-                && let Some(req2) = retry_req
-                && let Ok(tok2) = self.access_token(true)
-            {
+        if res.status() == StatusCode::UNAUTHORIZED
+            && self.creds.lock().unwrap().is_some()
+            && let Ok(tok2) = self.access_token(Some(tok.as_str()))
+        {
+            if let Some(req2) = retry_req {
                 return req2.bearer_auth(tok2.as_str()).send().map_err(io_error);
             }
+            bail!("retry: Google access token refreshed");
         }
         Ok(res)
     }

@@ -370,15 +370,9 @@ impl Hub {
             .try_lock()
             .map_err(|_| anyhow::anyhow!("check already running"))?;
         let (mut id, mut bad, mut checked) = (0i64, 0, 0);
-        let (end, mut invalid_ids): (i64, HashSet<i64>) = {
-            let db = self.reader()?;
-            let end = db.query_row("SELECT coalesce(max(id),0) FROM jobs", [], |r| r.get(0))?;
-            let inv = db
-                .prepare("SELECT job FROM invalid")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<HashSet<i64>>>()?;
-            (end, inv)
-        };
+        let end: i64 =
+            self.reader()?
+                .query_row("SELECT coalesce(max(id),0) FROM jobs", [], |r| r.get(0))?;
         let mut meta_cache: HashMap<String, Option<Value>> = HashMap::new();
         loop {
             if self
@@ -388,18 +382,23 @@ impl Hub {
             {
                 bail!("Audit stopped");
             }
-            let batch: Vec<(i64, String)> = {
+            let batch: Vec<(i64, String, Option<String>)> = {
                 let db = self.reader()?;
-                db.prepare("SELECT id,data FROM jobs WHERE state IN ('done','restoring') AND id>? AND id<=? ORDER BY id LIMIT 64")?
-                    .query_map(params![id, end], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                db.prepare(
+                    "SELECT jobs.id, jobs.data, invalid.reason FROM jobs \
+                     LEFT JOIN invalid ON invalid.job = jobs.id \
+                     WHERE jobs.state IN ('done','restoring') AND jobs.id>? AND jobs.id<=? \
+                     ORDER BY jobs.id LIMIT 64",
+                )?
+                .query_map(params![id, end], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
             };
             if batch.is_empty() {
                 break;
             }
             let mut to_clear: Vec<(i64, String)> = Vec::new();
             let mut to_flag: Vec<(i64, &'static str)> = Vec::new();
-            for (next, data) in batch {
+            for (next, data, cur_reason) in batch {
                 if self
                     .runtime
                     .stopping
@@ -421,7 +420,7 @@ impl Hub {
                     fetched
                 };
                 if meta.as_ref().is_some_and(|m| j.same(m)) {
-                    if invalid_ids.remove(&id) {
+                    if cur_reason.is_some() {
                         to_clear.push((id, j.remote));
                     }
                 } else {
@@ -431,8 +430,9 @@ impl Hub {
                         Some(m) if m["trashed"] == true => TRASHED,
                         Some(_) => "Drive metadata check failed",
                     };
-                    invalid_ids.insert(id);
-                    to_flag.push((id, reason));
+                    if cur_reason.as_deref() != Some(reason) {
+                        to_flag.push((id, reason));
+                    }
                 }
             }
             if !to_clear.is_empty() || !to_flag.is_empty() {
