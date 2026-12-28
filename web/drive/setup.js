@@ -405,6 +405,7 @@ el("driveDevice")?.addEventListener("input", clearDriveResume);
 el("driveBefore")?.addEventListener("input", clearDriveResume);
 if (el("driveTimelineBtn")) {
   el("driveTimelineBtn").onclick = () => task("Scanning Google Drive backup runs…", async () => {
+    if (!state?.signedIn) throw Error("Connect Google Drive in step 1 first.");
     const dev = el("driveDevice")?.value?.trim() || state?.config?.device || "";
     if (!dev) throw Error("Enter the backed-up computer's device name first.");
     const text = await invoke("drive_timeline", { device: dev });
@@ -415,6 +416,7 @@ if (el("driveTimelineBtn")) {
   });
 }
 async function executeDriveRestore(resumeFolder = null) {
+  if (!state?.signedIn) throw Error("Connect Google Drive in step 1 first.");
   const dev = el("driveDevice")?.value?.trim() || "";
   const into = el("driveInto")?.value || "";
   if (!dev || !into) throw Error("Enter the device name and choose a destination folder first.");
@@ -441,7 +443,7 @@ async function executeDriveRestore(resumeFolder = null) {
     if (m && m[1]) {
       lastDriveRestoreFolder = m[1];
       if (el("resumeDriveRestore")) el("resumeDriveRestore").hidden = false;
-      if (el("driveRestoreResult")) el("driveRestoreResult").textContent = "Partial files kept in " + m[1] + ". Click Resume to continue.";
+      if (el("driveRestoreResult")) el("driveRestoreResult").textContent = "Partial files kept in " + m[1] + ". Re-enter your backup key if encrypted, then select Resume.";
     }
     throw err;
   } finally {

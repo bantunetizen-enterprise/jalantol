@@ -2300,9 +2300,17 @@ function draw() {
       empty.className = 'empty';
       empty.textContent = listing.drop_only
         ? 'Drop-only inbox — upload files, folders, or a text note above. Existing files stay private.'
-        : term ? (el('deep').checked ? 'No matches here or in subfolders.' : 'No matches in this folder.') : 'No files to show in this folder.';
+        : term ? (el('deep').checked ? 'No matches here or in subfolders.' : 'No matches in this folder.')
+        : catFilter !== 'all' ? `No ${catFilter} items on this page.`
+        : 'No files to show in this folder.';
       box.append(empty);
-      if (term && !el('deep').checked && !listing.drop_only) {
+      if (catFilter !== 'all' && !listing.drop_only) {
+        const allBtn = document.createElement('button');
+        allBtn.type = 'button';
+        allBtn.textContent = 'Show all types';
+        allBtn.onclick = () => { catFilter = 'all'; draw(); };
+        box.append(allBtn);
+      } else if (term && !el('deep').checked && !listing.drop_only) {
         const deepBtn = document.createElement('button');
         deepBtn.type = 'button';
         deepBtn.textContent = 'Search subfolders too →';
@@ -2327,10 +2335,9 @@ function draw() {
   el('previous').disabled = page === 0;
   el('next').disabled = start + perPage >= n;
   const range = n > perPage ? (start+1) + '–' + Math.min(n,start+perPage) + ' of ' : '';
-  const shownCount = localSearch ? visible.length : n;
-  const filteredNote = catFilter !== 'all'
-    ? ` (showing ${visible.length} filtered)`
-    : localSearch ? ` of ${n} total` : '';
+  const isFiltered = localSearch || catFilter !== 'all';
+  const shownCount = isFiltered ? visible.length : n;
+  const filteredNote = isFiltered ? ` of ${n} total` : '';
   el('count').textContent = range + shownCount + (shownCount === 1 ? ' item' : ' items') + filteredNote +
     (listing.truncated ? ' · search stopped early, narrow it' : '') +
     (listing.skipped ? ' · ' + listing.skipped + ' hidden or unsupported' : '') +
@@ -3112,14 +3119,51 @@ async function upload(files, dir) {
   if (!files.length) { flashStatus('No files found in the dropped selection.'); return; }
   const prefix = dropPrefix();
   if (prefix === null) return;
+  cancelled = false;
+  uploadAbort = new AbortController();
+  const setUploadDisabled = (dis) => {
+    el('upload').disabled = dis;
+    if (el('takePhoto')) el('takePhoto').disabled = dis;
+    if (el('uploadFolder')) el('uploadFolder').disabled = dis;
+    if (el('sendNote')) el('sendNote').disabled = dis;
+    if (el('recordVoice')) el('recordVoice').disabled = dis;
+  };
+  setUploadDisabled(true);
+  el('transfers').hidden = el('cancel').hidden = el('progress').hidden = false;
+  el('progress').value = 0;
+  el('failures').replaceChildren();
+  el('retry').hidden = true;
+  el('retry').onclick = null;
   if (el('optPhotos')?.checked) {
-    el('transfers').hidden = false;
-    const next = [];
-    for (let i = 0; i < files.length; i++) {
-      el('progressLabel').textContent = `Optimizing photo ${i + 1} of ${files.length}…`;
-      next.push(await optimizePhoto(files[i]));
+    const candidates = files.filter(f => f.size >= 300 * 1024 && /\.(jpe?g|png|webp)$/i.test(f.name || ''));
+    if (candidates.length) {
+      let optIdx = 0;
+      const next = [];
+      for (const f of files) {
+        if (cancelled || !key) {
+          el('cancel').hidden = el('progress').hidden = true;
+          el('progressLabel').textContent = 'Upload cancelled.';
+          setUploadDisabled(false);
+          return;
+        }
+        if (f.size >= 300 * 1024 && /\.(jpe?g|png|webp)$/i.test(f.name || '')) {
+          optIdx++;
+          el('progressLabel').textContent = `Optimizing photo ${optIdx} of ${candidates.length}…`;
+          el('progress').value = optIdx / candidates.length;
+          next.push(await optimizePhoto(f));
+        } else {
+          next.push(f);
+        }
+      }
+      if (cancelled || !key) {
+        el('cancel').hidden = el('progress').hidden = true;
+        el('progressLabel').textContent = 'Upload cancelled.';
+        setUploadDisabled(false);
+        return;
+      }
+      files = next;
+      el('progress').value = 0;
     }
-    files = next;
   }
   const failed = [], errors = [], conflicts = [];
   let sent = 0;
@@ -3143,17 +3187,6 @@ async function upload(files, dir) {
       el('rate').textContent = size(rate) + '/s · ' + duration(Math.max(0, totalBytes - moved) / rate) + ' left';
     }
   };
-  cancelled = false;
-  uploadAbort = new AbortController();
-  el('upload').disabled = true;
-  if (el('takePhoto')) el('takePhoto').disabled = true;
-  if (el('uploadFolder')) el('uploadFolder').disabled = true;
-  if (el('sendNote')) el('sendNote').disabled = true;
-  if (el('recordVoice')) el('recordVoice').disabled = true;
-  el('transfers').hidden = el('cancel').hidden = el('progress').hidden = false;
-  el('failures').replaceChildren();
-  el('retry').hidden = true;
-  el('retry').onclick = null;
   const smallQueue = [];
   const largeQueue = [];
   for (const file of files) {
