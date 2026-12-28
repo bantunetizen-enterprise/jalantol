@@ -855,6 +855,7 @@ pub fn summary_table(v: &Value) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn restore_kit(
     input: &Path,
     output: &Path,
@@ -1040,7 +1041,11 @@ pub fn restore_kit_resumable(
                         );
                         j.download(google, backup, &mut tmp)?;
                         files::resolve(&root, &j.path)?;
-                        files::commit(tmp, &dest, None)?;
+                        if resume && dest.is_file() {
+                            persist_durable(tmp, &dest)?;
+                        } else {
+                            files::commit(tmp, &dest, None)?;
+                        }
                         Ok(())
                     })();
                     match res {
