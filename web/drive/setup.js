@@ -244,13 +244,21 @@ el("driveKit").onclick=()=>task("Looking for recovery kits on Drive…",async()=
   else el("kitResult").textContent="Choose the computer to restore from.";
 });
 el("kitDevice").onchange=()=>{ if(!el("kitDevice").value) return; task("Downloading the recovery kit…",()=>fetchKit(el("kitDevice").value)); };
+let lastRestoreFolder = "";
+function clearResumeFolder() {
+  lastRestoreFolder = "";
+  if (el("resumeKit")) el("resumeKit").hidden = true;
+}
 el("chooseKitInto").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:"kit_out"});
-  if(path)el("kitInto").value=path;
+  if(path){el("kitInto").value=path;clearResumeFolder();}
 });
+el("kitSnapshot")?.addEventListener("change", clearResumeFolder);
+el("kitPath")?.addEventListener("input", clearResumeFolder);
 const day=t=>new Date(t*1000).toLocaleString();
 el("readKit").onclick=()=>task("Opening the recovery kit…",async()=>{
   if(!kitPath)throw Error("Choose a recovery kit first.");
+  clearResumeFolder();
   const summary=await invoke("kit_summary",{kit:kitPath,recovery:el("kitRecovery").value});
   const pick=el("kitSnapshot");
   pick.replaceChildren(...summary.snapshots.map(x=>{
@@ -263,7 +271,6 @@ el("readKit").onclick=()=>task("Opening the recovery kit…",async()=>{
   if(!summary.snapshots.length)throw Error("This kit has no snapshots.");
   el("kitResult").textContent="Kit from "+summary.device+", exported "+day(summary.exported)+".";
 });
-let lastRestoreFolder = "";
 async function executeKitRestore(resumeFolder = null) {
   const snapshot=+el("kitSnapshot").value;
   if(!kitPath||!snapshot||!el("kitInto").value)throw Error("Open a kit, choose a snapshot and a folder first.");

@@ -2123,10 +2123,12 @@ async fn restore_from_kit(
     }
     if !o.ok {
         sweep_kit_staging(&into);
-        if output.exists() {
+        let msg = o.failure("Restore failed. Check the keys and the Google account.");
+        if output.is_dir() {
             sweep_staging(&output);
+            return Err(format!("{msg} Partial files are in {}.", output.display()));
         }
-        return Err(o.failure("Restore failed. Check the keys and the Google account."));
+        return Err(msg);
     }
     reveal(&output);
     Ok(json!({"folder":output,"summary":o.out.trim()}))
@@ -3282,10 +3284,10 @@ async fn compare_conflict(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
 
-        // Inspect remote size via `jalantol ls` before fetching any file content.
+        // Inspect remote size and mtime via `jalantol ls --json` before fetching any content.
         let parent_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
         let mut ls_cmd = executable()?;
-        ls_cmd.args(["ls", &host]);
+        ls_cmd.args(["ls", &host, "--json"]);
         if !parent_dir.is_empty() {
             ls_cmd.arg(parent_dir);
         }
@@ -3295,12 +3297,17 @@ async fn compare_conflict(
                 "Could not inspect the remote file. Check the share address and access key.",
             ));
         }
-        let remote_size: Option<u64> = ls_out.out.lines().find_map(|line| {
-            let (left, right) = line.split_once("  ")?;
-            (right == rel)
-                .then(|| left.trim().parse::<u64>().ok())
-                .flatten()
-        });
+        let (remote_size, remote_modified): (Option<u64>, Option<u64>) =
+            serde_json::from_str::<Value>(&ls_out.out)
+                .ok()
+                .and_then(|v| {
+                    v["entries"].as_array().and_then(|list| {
+                        list.iter()
+                            .find(|e| e["path"].as_str() == Some(rel.as_str()))
+                            .map(|e| (e["size"].as_u64(), e["modified"].as_u64()))
+                    })
+                })
+                .unwrap_or((None, None));
 
         const MAX_PREVIEW: u64 = 256 * 1024;
         const TEXT_CAP: usize = 32 * 1024;
@@ -3364,6 +3371,7 @@ async fn compare_conflict(
             "local_size": local_size,
             "local_modified": local_modified,
             "remote_size": remote_size,
+            "remote_modified": remote_modified,
             "text_preview": text_preview,
             "local_text": if text_preview { local_text } else { None },
             "remote_text": if text_preview { remote_text } else { None },

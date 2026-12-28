@@ -1855,7 +1855,7 @@ let thumbActive = 0;
 const THUMB_MAX = 4;
 const THUMB_MAX_BYTES = 8 * 1024 * 1024;
 const THUMB_DOWNSCALE_MIN = 128 * 1024;
-async function downscaleThumb(url, signal) {
+async function downscaleThumb(url, filePath, signal) {
   if (typeof createImageBitmap !== 'function') return url;
   const res = await fetch(url, { signal });
   if (!res.ok || signal?.aborted) return url;
@@ -1866,7 +1866,12 @@ async function downscaleThumb(url, signal) {
     const c = document.createElement('canvas');
     c.width = bmp.width; c.height = bmp.height;
     c.getContext('2d').drawImage(bmp, 0, 0);
-    const small = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.82));
+    // Preserve alpha transparency on PNG/WebP/GIF by encoding to WebP (fallback PNG) instead of JPEG.
+    const alpha = /\.(png|webp|gif)$/i.test(filePath || '');
+    let small = await new Promise(r => c.toBlob(r, alpha ? 'image/webp' : 'image/jpeg', 0.82));
+    if (alpha && (!small || small.type !== 'image/webp')) {
+      small = await new Promise(r => c.toBlob(r, 'image/png'));
+    }
     if (!small || signal?.aborted) return url;
     const objUrl = URL.createObjectURL(small);
     thumbBlobUrls.add(objUrl);
@@ -1885,7 +1890,7 @@ function pumpThumbs() {
       .then(async url => {
         if (!url || !job.img.isConnected || ctrl?.signal.aborted) return;
         const srcUrl = job.size >= THUMB_DOWNSCALE_MIN
-          ? await downscaleThumb(url, ctrl?.signal).catch(() => url)
+          ? await downscaleThumb(url, job.path, ctrl?.signal).catch(() => url)
           : url;
         if (!job.img.isConnected || ctrl?.signal.aborted) return;
         return new Promise(done => {
@@ -2066,7 +2071,7 @@ function draw() {
     }
     const kind = file.dir ? null : previewKind(file);
     row.title = file.dir ? 'Open folder' : kind ? 'Preview file' : 'Download file';
-    row.append(icon(file.dir ? 'arrow' : 'down'));
+    row.append(icon(file.dir || kind ? 'arrow' : 'down'));
     row.onclick = () => file.dir ? browse(file.path) : kind ? openPreview(file, kind) : download(file.path);
     if (grid) {
       const top = document.createElement('div');
@@ -2423,13 +2428,16 @@ function clearVoiceReview() {
   if (el('voiceReview')) el('voiceReview').hidden = true;
   if (el('voiceRecActions')) el('voiceRecActions').hidden = false;
 }
-let voiceStopGuard = null;
+let voiceStopGuard = null, voiceVisCleanup = null;
 function stopVoiceHardware() {
   clearTimeout(voiceStopGuard);
   voiceStopGuard = null;
   clearInterval(voiceClock);
   voiceClock = null;
   if (voiceRaf) { cancelAnimationFrame(voiceRaf); voiceRaf = 0; }
+  voiceVisCleanup?.();
+  voiceVisCleanup = null;
+  if (el('voiceMeter')) el('voiceMeter')._kickMeter = null;
   if (voiceCtx) { voiceCtx.close().catch(() => {}); voiceCtx = null; }
   if (voiceStream) {
     voiceStream.getTracks().forEach(t => t.stop());
@@ -2560,9 +2568,7 @@ async function beginVoiceCapture() {
             }
           };
           document.addEventListener('visibilitychange', kickMeter);
-          localCtx.addEventListener?.('statechange', () => {
-            if (localCtx.state === 'closed') document.removeEventListener('visibilitychange', kickMeter);
-          });
+          voiceVisCleanup = () => document.removeEventListener('visibilitychange', kickMeter);
           canvas._kickMeter = kickMeter;
           voiceRaf = requestAnimationFrame(drawMeter);
         }

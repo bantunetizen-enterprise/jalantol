@@ -544,10 +544,11 @@ impl Hub {
             .context("no kit name left")?;
         let mut tmp = files::stage(&out)?;
         let mut pinned_new = false;
-        let write_result = (|| -> Result<(i64, String)> {
+        let mut previous = String::new();
+        let write_result = (|| -> Result<i64> {
             tmp.write_all(b"JTK1")?;
             tmp.write_all(tag.as_bytes())?;
-            let (newest_snap, previous) = {
+            let newest_snap = {
                 let mut buf = BufWriter::new(&mut tmp);
                 let mut i = 0u64;
                 let mut record = |value: Value| -> Result<()> {
@@ -569,7 +570,6 @@ impl Hub {
                 // the previous valid kit.
                 let reader = self.reader()?;
                 let snapshot;
-                let previous;
                 {
                     let mut db = self.db();
                     let tx =
@@ -618,13 +618,13 @@ impl Hub {
                 }
                 record(json!({"end":true}))?;
                 buf.flush()?;
-                (newest_snap, previous)
+                newest_snap
             };
             files::commit(tmp, &out, None)?;
-            Ok((newest_snap, previous))
+            Ok(newest_snap)
         })();
         let newest = match write_result {
-            Ok((snap, previous)) => {
+            Ok(snap) => {
                 // Now that the kit file is durable on disk, advance `kit_last`
                 // and release pins from kits older than the newest two.
                 let mut db = self.db();
@@ -639,7 +639,16 @@ impl Hub {
             }
             Err(e) => {
                 if pinned_new {
-                    let _ = self.db().execute("DELETE FROM pinned WHERE kit=?", [&tag]);
+                    let db = self.db();
+                    if previous.is_empty() {
+                        let _ = db.execute("DELETE FROM pinned WHERE kit=?", [&tag]);
+                    } else {
+                        // Restore the prior valid kit's tag so its objects stay pinned.
+                        let _ = db.execute(
+                            "UPDATE pinned SET kit=?1 WHERE kit=?2",
+                            params![previous, tag],
+                        );
+                    }
                 }
                 return Err(e);
             }
