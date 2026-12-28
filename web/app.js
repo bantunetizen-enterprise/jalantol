@@ -1861,18 +1861,23 @@ async function downscaleThumb(url, filePath, signal) {
   if (!res.ok || signal?.aborted) return url;
   const blob = await res.blob();
   if (signal?.aborted) return url;
-  const bmp = await createImageBitmap(blob, { resizeWidth: 360, resizeQuality: 'medium' });
+  const bmp = await createImageBitmap(blob);
   try {
+    const maxDim = Math.max(bmp.width, bmp.height);
+    if (maxDim <= 360) return url;
+    const scale = 360 / maxDim;
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
     const c = document.createElement('canvas');
-    c.width = bmp.width; c.height = bmp.height;
-    c.getContext('2d').drawImage(bmp, 0, 0);
-    // Preserve alpha transparency on PNG/WebP/GIF by encoding to WebP (fallback PNG) instead of JPEG.
-    const alpha = /\.(png|webp|gif)$/i.test(filePath || '');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+    // Preserve alpha transparency on PNG/WebP by encoding to WebP (fallback PNG) instead of JPEG.
+    const alpha = /\.(png|webp)$/i.test(filePath || '');
     let small = await new Promise(r => c.toBlob(r, alpha ? 'image/webp' : 'image/jpeg', 0.82));
     if (alpha && (!small || small.type !== 'image/webp')) {
       small = await new Promise(r => c.toBlob(r, 'image/png'));
     }
-    if (!small || signal?.aborted) return url;
+    if (!small || small.size >= blob.size || signal?.aborted) return url;
     const objUrl = URL.createObjectURL(small);
     thumbBlobUrls.add(objUrl);
     return objUrl;
@@ -1889,7 +1894,7 @@ function pumpThumbs() {
     issueMediaUrl(job.path, ctrl?.signal)
       .then(async url => {
         if (!url || !job.img.isConnected || ctrl?.signal.aborted) return;
-        const srcUrl = job.size >= THUMB_DOWNSCALE_MIN
+        const srcUrl = job.size >= THUMB_DOWNSCALE_MIN && !/\.gif$/i.test(job.path)
           ? await downscaleThumb(url, job.path, ctrl?.signal).catch(() => url)
           : url;
         if (!job.img.isConnected || ctrl?.signal.aborted) return;
@@ -2574,11 +2579,18 @@ async function beginVoiceCapture() {
         }
       }
     } catch {
+      if (voiceRaf) { cancelAnimationFrame(voiceRaf); voiceRaf = 0; }
+      voiceVisCleanup?.();
+      voiceVisCleanup = null;
+      if (el('voiceMeter')) el('voiceMeter')._kickMeter = null;
       if (voiceCtx) { voiceCtx.close().catch(() => {}); voiceCtx = null; }
       recordStream = voiceStream;
     }
   }
-  if (!key || voiceCancelled || !recordStream) return;
+  if (!key || voiceCancelled || !recordStream) {
+    stopVoiceHardware();
+    return;
+  }
   try {
     voiceRec = new MediaRecorder(recordStream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined);
   } catch {

@@ -545,6 +545,7 @@ impl Hub {
         let mut tmp = files::stage(&out)?;
         let mut pinned_new = false;
         let mut previous = String::new();
+        let mut prev_pins: Vec<(String, Option<String>, Option<i64>)> = Vec::new();
         let write_result = (|| -> Result<i64> {
             tmp.write_all(b"JTK1")?;
             tmp.write_all(tag.as_bytes())?;
@@ -580,6 +581,13 @@ impl Hub {
                         })
                         .optional()?
                         .unwrap_or_default();
+                    prev_pins = tx
+                        .prepare(
+                            "SELECT p.remote, p.kit, p.expires FROM pinned p \
+                             WHERE p.remote IN (SELECT j_remote FROM jobs WHERE state IN ('done','restoring') AND j_remote!='')",
+                        )?
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
                     tx.execute("INSERT INTO pinned SELECT j_remote,?,NULL FROM jobs WHERE state IN ('done','restoring') AND j_remote!='' ON CONFLICT(remote) DO UPDATE SET kit=excluded.kit,expires=NULL",[&tag])?;
                     snapshot = reader.unchecked_transaction()?;
                     snapshot.query_row("SELECT count(*) FROM meta", [], |_| Ok(()))?;
@@ -639,15 +647,16 @@ impl Hub {
             }
             Err(e) => {
                 if pinned_new {
-                    let db = self.db();
-                    if previous.is_empty() {
-                        let _ = db.execute("DELETE FROM pinned WHERE kit=?", [&tag]);
-                    } else {
-                        // Restore the prior valid kit's tag so its objects stay pinned.
-                        let _ = db.execute(
-                            "UPDATE pinned SET kit=?1 WHERE kit=?2",
-                            params![previous, tag],
-                        );
+                    let mut db = self.db();
+                    if let Ok(tx) = db.transaction() {
+                        let _ = tx.execute("DELETE FROM pinned WHERE kit=?", [&tag]);
+                        for (remote, kit, expires) in &prev_pins {
+                            let _ = tx.execute(
+                                "INSERT OR REPLACE INTO pinned(remote, kit, expires) VALUES(?1, ?2, ?3)",
+                                params![remote, kit, expires],
+                            );
+                        }
+                        let _ = tx.commit();
                     }
                 }
                 return Err(e);

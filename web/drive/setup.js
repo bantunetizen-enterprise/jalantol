@@ -210,12 +210,18 @@ el("chooseTlsDir").onclick=()=>task("",async()=>{
 el("clearTlsDir").onclick=()=>{el("tlsDir").value="";};
 // Restoring from a recovery kit on a new computer.
 let kitPath="";
+let lastRestoreFolder = "";
+function clearResumeFolder() {
+  lastRestoreFolder = "";
+  if (el("resumeKit")) el("resumeKit").hidden = true;
+}
 el("chooseKit").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:"kit"});
-  if(path){kitPath=path;el("kit").value=path;}
+  if(path){kitPath=path;el("kit").value=path;clearResumeFolder();}
 });
 // Kits the lost computer kept on Drive ("Keep a recovery kit on Drive").
 async function fetchKit(device){
+  clearResumeFolder();
   kitPath=await invoke("fetch_drive_kit",{device});
   el("kit").value=kitPath;
   el("kitResult").textContent="Downloaded the newest kit of "+device+" from Drive. Select Show snapshots.";
@@ -244,11 +250,6 @@ el("driveKit").onclick=()=>task("Looking for recovery kits on Drive…",async()=
   else el("kitResult").textContent="Choose the computer to restore from.";
 });
 el("kitDevice").onchange=()=>{ if(!el("kitDevice").value) return; task("Downloading the recovery kit…",()=>fetchKit(el("kitDevice").value)); };
-let lastRestoreFolder = "";
-function clearResumeFolder() {
-  lastRestoreFolder = "";
-  if (el("resumeKit")) el("resumeKit").hidden = true;
-}
 el("chooseKitInto").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:"kit_out"});
   if(path){el("kitInto").value=path;clearResumeFolder();}
@@ -298,6 +299,7 @@ async function executeKitRestore(resumeFolder = null) {
     if (m && m[1]) {
       lastRestoreFolder = m[1];
       if (el("resumeKit")) el("resumeKit").hidden = false;
+      el("kitResult").textContent = "Partial files kept in " + m[1] + ". Re-enter your recovery and backup keys, then select Resume.";
     }
     throw err;
   }finally{

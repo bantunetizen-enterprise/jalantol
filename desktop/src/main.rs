@@ -3289,16 +3289,26 @@ async fn compare_conflict(
         let mut ls_cmd = executable()?;
         ls_cmd.args(["ls", &host, "--json"]);
         if !parent_dir.is_empty() {
-            ls_cmd.arg(parent_dir);
+            ls_cmd.arg("--").arg(parent_dir);
         }
-        let ls_out = run_bounded(ls_cmd, Duration::from_secs(15))?;
-        if !ls_out.ok {
-            return Err(ls_out.failure(
-                "Could not inspect the remote file. Check the share address and access key.",
-            ));
+        let (ls_ok, ls_bytes, ls_err) =
+            run_bounded_bytes(ls_cmd, Duration::from_secs(15), 16 * 1024 * 1024)?;
+        if !ls_ok {
+            let line = ls_err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+                .trim()
+                .trim_start_matches("Error: ");
+            return Err(if line.is_empty() {
+                "Could not inspect the remote file. Check the share address and access key.".into()
+            } else {
+                redact(line)
+            });
         }
         let (remote_size, remote_modified): (Option<u64>, Option<u64>) =
-            serde_json::from_str::<Value>(&ls_out.out)
+            serde_json::from_slice::<Value>(&ls_bytes)
                 .ok()
                 .and_then(|v| {
                     v["entries"].as_array().and_then(|list| {
@@ -3340,7 +3350,7 @@ async fn compare_conflict(
         };
         let remote_text = if local_text.is_some() && remote_size.is_some_and(|s| s <= MAX_PREVIEW) {
             let mut get_cmd = executable()?;
-            get_cmd.args(["get", &host, &rel, "-"]);
+            get_cmd.args(["get", &host, "--", &rel, "-"]);
             let (ok, raw, err_out) =
                 run_bounded_bytes(get_cmd, Duration::from_secs(15), MAX_PREVIEW + 1)?;
             if !ok {
