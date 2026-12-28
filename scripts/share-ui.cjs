@@ -172,11 +172,16 @@ function tinyWav() {
     await page.click("#previewClose");
     await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
 
-    // CSV preview renders a structured HTML table and toggles cleanly to raw text.
+    // CSV preview renders a sortable HTML table and toggles cleanly to raw text.
     await page.locator('#rows .item:has-text("metrics.csv") .row-action').click();
     await page.waitForSelector("#previewModal[open]");
     await page.waitForSelector("#previewBody table.csv-table");
     await page.locator("#previewBody table.csv-table td").getByText("alpha").waitFor();
+    await page.click('#previewBody table.csv-table th:has-text("score")');
+    assert.equal(
+      await page.locator("#previewBody table.csv-table tbody tr:first-child td:first-child").textContent(),
+      "beta",
+    );
     await page.click('#previewBody button:has-text("Table view")');
     await page.waitForSelector("#previewBody pre");
     await page.click("#previewClose");
@@ -194,6 +199,7 @@ function tinyWav() {
     await page.waitForSelector('#previewBody audio[src^="/stream/"]');
     await page.waitForSelector("#previewBody canvas.audio-viz");
     await page.waitForSelector('#previewBody button:has-text("Voice boost")');
+    await page.waitForSelector('#previewBody button:has-text("A–B")');
     await page.click('#previewBody button:has-text("Voice boost")');
     assert(await page.locator('#previewBody button:has-text("Voice boost").active').isVisible());
     await page.waitForSelector('#previewBody button:has-text("@ 00:00")');

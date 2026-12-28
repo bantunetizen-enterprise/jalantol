@@ -545,7 +545,7 @@ struct Offset {
 /// Request body of a delta upload: the recipe, then the new bytes it refers to.
 struct DeltaBody {
     prefix: io::Cursor<Vec<u8>>,
-    file: File,
+    file: io::BufReader<File>,
     ranges: VecDeque<(u64, u64)>,
     left: u64,
 }
@@ -601,6 +601,7 @@ fn folder_cache(root: &Path, dry_run: bool) -> Result<HashCache> {
 /// the same folder meanwhile stops with "already running".
 pub struct SyncLock {
     _file: File,
+    _live: files::Live,
     legacy: Option<(File, PathBuf)>,
 }
 
@@ -630,9 +631,11 @@ impl SyncLock {
         let path = root.join(LOCK_FILE);
         let legacy = open(&path)?;
         fs2::FileExt::try_lock_exclusive(&legacy).map_err(|_| running())?;
+        let live = files::Live::new(LOCK_FILE);
         crate::runlog::register_cleanup(path.clone());
         Ok(Self {
             _file: file,
+            _live: live,
             legacy: Some((legacy, path)),
         })
     }
@@ -796,6 +799,18 @@ impl Peer {
         self.list_with(path, ("recursive", recursive))
     }
 
+    fn list_fresh(&self, path: &str, recursive: bool) -> Result<Listing> {
+        let req = self
+            .client
+            .get(format!("{}/list", self.url))
+            .bearer_auth(&self.token)
+            .query(&[("path", path)])
+            .query(&[("recursive", recursive), ("fresh", true)]);
+        let response = checked(req)?;
+        self.learn(&response);
+        Ok(response.json()?)
+    }
+
     /// One level with Merkle folder hashes (hosts with the `tree` feature).
     fn list_tree(&self, path: &str) -> Result<Listing> {
         self.list_with(path, ("tree", true))
@@ -889,8 +904,30 @@ impl Peer {
         Ok((out, excluded))
     }
 
-    pub fn ls(&self, path: &str, human: bool, recursive: bool, json: bool) -> Result<()> {
-        let list = self.list(path, recursive)?;
+    pub fn ls(
+        &self,
+        path: &str,
+        human: bool,
+        recursive: bool,
+        sort: &str,
+        json: bool,
+    ) -> Result<()> {
+        let mut list = self.list(path, recursive)?;
+        match sort {
+            "size" => list.entries.sort_by(|a, b| {
+                b.dir
+                    .cmp(&a.dir)
+                    .then_with(|| b.size.cmp(&a.size))
+                    .then_with(|| a.path.cmp(&b.path))
+            }),
+            "modified" => list.entries.sort_by(|a, b| {
+                b.dir
+                    .cmp(&a.dir)
+                    .then_with(|| b.modified.unwrap_or(0).cmp(&a.modified.unwrap_or(0)))
+                    .then_with(|| a.path.cmp(&b.path))
+            }),
+            _ => {}
+        }
         if json {
             println!(
                 "{}",
@@ -898,6 +935,7 @@ impl Peer {
                     "folder": list.folder,
                     "path": path,
                     "recursive": recursive,
+                    "sort": sort,
                     "drop_only": list.drop_only,
                     "write": list.write,
                     "skipped": list.skipped,
@@ -913,14 +951,34 @@ impl Peer {
             );
             return Ok(());
         }
+        let (mut files_n, mut dirs_n, mut total_bytes) = (0usize, 0usize, 0u64);
         for e in list.entries {
             if e.dir {
+                dirs_n += 1;
                 println!("{:>12}  {}/", "<DIR>", e.path)
-            } else if human {
-                println!("{:>12}  {}", size(e.size), e.path)
             } else {
-                println!("{:>12}  {}", e.size, e.path)
+                files_n += 1;
+                total_bytes = total_bytes.saturating_add(e.size);
+                if human {
+                    println!("{:>12}  {}", size(e.size), e.path)
+                } else {
+                    println!("{:>12}  {}", e.size, e.path)
+                }
             }
+        }
+        if human && (files_n > 0 || dirs_n > 0) {
+            let mut summary = Vec::new();
+            if files_n > 0 {
+                summary.push(format!(
+                    "{} ({})",
+                    count(files_n, "file", "files"),
+                    size(total_bytes)
+                ));
+            }
+            if dirs_n > 0 {
+                summary.push(count(dirs_n, "folder", "folders"));
+            }
+            println!("Total: {}", summary.join(", "));
         }
         if list.skipped > 0 {
             eprintln!("Skipped {} hidden or unsupported entries", list.skipped)
@@ -1022,7 +1080,7 @@ impl Peer {
         Ok(())
     }
 
-    pub fn get(&self, path: &str, output: Option<PathBuf>) -> Result<()> {
+    pub fn get(&self, path: &str, output: Option<PathBuf>, replace: bool) -> Result<()> {
         use std::io::IsTerminal;
         files::validate(path)?;
         if output.as_deref() == Some(Path::new("-")) {
@@ -1061,11 +1119,20 @@ impl Peer {
             Some(out) => out,
             None => PathBuf::from(leaf),
         };
-        ensure!(
-            !dest.try_exists()?,
-            "destination already exists: {} (choose another output path or remove it first)",
-            dest.display()
-        );
+        let exists = dest.try_exists()?;
+        if !replace {
+            ensure!(
+                !exists,
+                "destination already exists: {} (add --replace to update it, or choose another output path)",
+                dest.display()
+            );
+        } else if exists {
+            ensure!(
+                dest.is_file(),
+                "cannot replace non-file destination: {}",
+                dest.display()
+            );
+        }
         let show_progress = io::stderr().is_terminal();
         let (hash, size) = if self.features().range {
             let checking = format!("Checking {path}…");
@@ -1094,12 +1161,23 @@ impl Peer {
         };
         let cache = HashCache::memory();
         let rel = dest.to_string_lossy().into_owned();
+        let old = if replace && exists {
+            let (local_hash, local_stamp) = files::hash_stable(&dest)?;
+            cache.put(&rel, local_stamp, local_hash.clone());
+            if hash.as_deref() == Some(local_hash.as_str()) {
+                println!("Unchanged {}", dest.display());
+                return Ok(());
+            }
+            Some(local_hash)
+        } else {
+            None
+        };
         self.download_with_progress(
             path,
             &dest,
             hash.as_deref(),
             size,
-            None,
+            old.as_deref(),
             &rel,
             &cache,
             show_progress,
@@ -1731,7 +1809,7 @@ impl Peer {
         ensure!(root.is_dir(), "select a folder");
         let rules = files::IgnoreRules::load(&root, exclude, exclude_junk);
         let ignore = (!rules.is_empty()).then_some(&rules);
-        let remote_listing = self.list("", true)?;
+        let remote_listing = self.list_fresh("", true)?;
         ensure!(
             !remote_listing.drop_only,
             "cannot verify against a drop-only inbox"
@@ -1857,8 +1935,9 @@ impl Peer {
             }
             let input = File::open(file)?;
             let len = input.metadata()?.len();
+            let buffered = io::BufReader::with_capacity(256 * 1024, input);
             Ok(req.header("content-length", len).body(Body::sized(
-                SendProgress::new(input, len, 0, progress, self.limiter.clone()),
+                SendProgress::new(buffered, len, 0, progress, self.limiter.clone()),
                 len,
             )))
         })?;
@@ -1891,6 +1970,7 @@ impl Peer {
             let mut input = File::open(file)?;
             input.seek(SeekFrom::Start(offset))?;
             let len = size - offset;
+            let buffered = io::BufReader::with_capacity(256 * 1024, input.take(len));
             let mut req = self
                 .uploader
                 .put(format!("{}/file", self.url))
@@ -1901,13 +1981,7 @@ impl Peer {
                 req = req.query(&[("old", old)])
             }
             let req = req.header("content-length", len).body(Body::sized(
-                SendProgress::new(
-                    input.take(len),
-                    size,
-                    offset,
-                    progress,
-                    self.limiter.clone(),
-                ),
+                SendProgress::new(buffered, size, offset, progress, self.limiter.clone()),
                 len,
             ));
             match checked(req) {
@@ -1965,7 +2039,7 @@ impl Peer {
         let length = prefix.len() as u64 + ranges.iter().map(|(_, len)| len).sum::<u64>();
         let body = DeltaBody {
             prefix: io::Cursor::new(prefix),
-            file: File::open(file)?,
+            file: io::BufReader::with_capacity(256 * 1024, File::open(file)?),
             ranges,
             left: 0,
         };
@@ -2189,18 +2263,35 @@ impl Peer {
         json_out: bool,
     ) -> Result<()> {
         type Hashes = BTreeMap<String, String>;
-        fn hashes(list: Listing) -> Result<(Hashes, HashMap<String, u64>)> {
-            let mut sizes = HashMap::new();
+        type MetaMap = HashMap<String, (u64, Option<u64>)>;
+        fn hashes(list: Listing) -> Result<(Hashes, MetaMap)> {
+            let mut meta = HashMap::new();
             let hashes = list
                 .entries
                 .into_iter()
                 .map(|entry| {
                     files::validate(&entry.path)?;
-                    sizes.insert(entry.path.clone(), entry.size);
+                    meta.insert(entry.path.clone(), (entry.size, entry.modified));
                     Ok((entry.path, entry.hash.context("missing file hash")?))
                 })
                 .collect::<Result<_>>()?;
-            Ok((hashes, sizes))
+            Ok((hashes, meta))
+        }
+        fn fmt_meta(m: Option<(u64, Option<u64>)>) -> String {
+            let Some((bytes, ts)) = m else {
+                return "unknown".into();
+            };
+            let when = ts
+                .and_then(|s| chrono::DateTime::from_timestamp(s as i64, 0))
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                });
+            match when {
+                Some(t) => format!("{}, {t}", size(bytes)),
+                None => size(bytes),
+            }
         }
         /// A file one side deleted since the last sync.
         struct Deletion {
@@ -2217,8 +2308,8 @@ impl Peer {
             eprintln!("Note: {why}. The deletions below would not run.");
         }
         let (state, previous) = self.history(root, &remote, dry)?;
-        let (local, local_sizes) = hashes(local)?;
-        let (remote, remote_sizes) = hashes(remote)?;
+        let (local, local_meta) = hashes(local)?;
+        let (remote, remote_meta) = hashes(remote)?;
         let paths: BTreeSet<_> = local.keys().chain(remote.keys()).collect();
         let clashes = colliding(paths.iter().map(|p| p.as_str()));
         let mut next = Hashes::new();
@@ -2324,7 +2415,11 @@ impl Peer {
                         )
                     } else {
                         if !json_out {
-                            println!("CONFLICT  {path}  (both versions kept)");
+                            println!(
+                                "CONFLICT  {path}  (local: {} · remote: {}; both versions kept)",
+                                fmt_meta(local_meta.get(path).copied()),
+                                fmt_meta(remote_meta.get(path).copied()),
+                            );
                         }
                         conflicts += 1;
                         conflict_paths.push(path.clone());
@@ -2346,8 +2441,8 @@ impl Peer {
             if let Some(b) = baseline {
                 next.insert(path.clone(), b.clone());
             }
-            let sizes = if push { &local_sizes } else { &remote_sizes };
-            let fsize = sizes.get(path).copied().unwrap_or_default();
+            let meta = if push { &local_meta } else { &remote_meta };
+            let fsize = meta.get(path).map_or(0, |(sz, _)| *sz);
             if json_out {
                 json_items.push(serde_json::json!({
                     "action": direction,
@@ -2551,11 +2646,12 @@ impl Peer {
         let (root, local, cache) = if exists || !dry_run {
             let root = folder.canonicalize()?;
             if !dry_run {
-                let _ = files::sweep_temps(
+                let _ = files::sweep_temps_filtered(
                     &files::Source::Ambient,
                     &root,
                     Duration::from_secs(24 * 3600),
-                    Duration::from_secs(3600),
+                    Duration::from_secs(10),
+                    ignore_ref,
                 );
             }
             let cache = folder_cache(&root, dry_run)?;

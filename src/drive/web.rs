@@ -116,25 +116,20 @@ impl Hub {
     /// from the WAL reader pool without deserializing job/history/event rows.
     pub(super) fn tray_summary(&self) -> Result<Value> {
         let db = self.reader()?;
-        let count: i64 = db.query_row(
-            "SELECT count(*) FROM jobs WHERE state NOT IN ('done','restoring','cancelled')",
+        let (count, remaining): (i64, u64) =
+            db.query_row("SELECT n, remaining FROM backlog WHERE id=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let uploading: i64 = db.query_row(
+            "SELECT count(*) FROM jobs WHERE state='uploading'",
             [],
             |r| r.get(0),
         )?;
-        let remaining: u64 =
-            db.query_row("SELECT remaining FROM backlog WHERE id=1", [], |r| r.get(0))?;
-        let invalid: u64 = db.query_row("SELECT count(*) FROM invalid", [], |r| r.get(0))?;
-        let count_reason = |reason: &str| -> rusqlite::Result<u64> {
-            db.query_row(
-                "SELECT count(*) FROM invalid WHERE reason=?",
-                [reason],
-                |r| r.get(0),
-            )
-        };
-        let (trashed, deleted) = (
-            count_reason(catalog::TRASHED)?,
-            count_reason(catalog::DELETED)?,
-        );
+        let (invalid, trashed, deleted): (u64, u64, u64) = db.query_row(
+            "SELECT count(*), coalesce(sum(reason=?1),0), coalesce(sum(reason=?2),0) FROM invalid",
+            [catalog::TRASHED, catalog::DELETED],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         let schedules = db
             .prepare("SELECT source,dest,error FROM schedules WHERE error!=''")?
             .query_map([], |r| {
@@ -146,9 +141,15 @@ impl Hub {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(db);
+        let prefs = self.prefs().ok();
+        let paused = prefs.as_ref().is_some_and(|p| p.paused || p.drain);
+        let power = self.config("power")?.unwrap_or_default();
         let health = self.config("health")?.unwrap_or_default();
         Ok(json!({
             "count": count,
+            "uploading": uploading,
+            "paused": paused,
+            "power": power,
             "info": {
                 "remaining": remaining,
                 "held": self.holds()?,

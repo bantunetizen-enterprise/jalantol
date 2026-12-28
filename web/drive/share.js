@@ -72,6 +72,10 @@ function show(state) {
   if (el("shareStartup") && typeof state.startup === "boolean") el("shareStartup").checked = state.startup;
   if (!share) {
     hideKeyQr();
+    el("url").value = el("key").value = "";
+    el("key").type = "password";
+    el("reveal").textContent = "Show";
+    el("reveal").setAttribute("aria-pressed", "false");
     if (el("qrBox")) { el("qrBox").hidden = true; el("qr").innerHTML = ""; el("toggleQr")?.setAttribute("aria-expanded", "false"); }
     if (el("shareStats")) { el("shareStats").hidden = true; el("shareStats").textContent = ""; }
     resetShareTelemetry();
@@ -352,7 +356,7 @@ if (el("toggleKeyQr")) {
     el("keyQrBox").hidden = false;
     el("toggleKeyQr").setAttribute("aria-expanded", "true");
     if (typeof window.qrSvg === "function") {
-      const svg = window.qrSvg(val);
+      const svg = window.qrSvg(val, "QR code for access key");
       el("keyQr").innerHTML = svg || "<small>Key is too long for a QR code. Use Copy instead.</small>";
     }
     clearTimeout(keyQrTimer);

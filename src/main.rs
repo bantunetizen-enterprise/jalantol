@@ -57,6 +57,9 @@ enum Action {
         /// Print as JSON (for monitors and scripts).
         #[arg(long)]
         json: bool,
+        /// Exit with code 6 (needs attention) if warnings, stopped services, or failing schedules exist.
+        #[arg(long)]
+        check: bool,
     },
     /// Measure latency and throughput to a Jalantol share (detects slow Tailscale relays).
     Ping {
@@ -136,21 +139,27 @@ enum Action {
         host: String,
         #[arg(default_value = "")]
         path: String,
-        /// Show human-readable file sizes (e.g. 4.6 MB).
+        /// Show human-readable file sizes (e.g. 4.6 MB) and folder totals.
         #[arg(short = 'H', long)]
         human: bool,
         /// List subfolders recursively.
         #[arg(short = 'r', long)]
         recursive: bool,
+        /// Sort order: name, size, or modified.
+        #[arg(long, default_value = "name", value_parser = ["name", "size", "modified"])]
+        sort: String,
         /// Print as JSON (for scripts).
         #[arg(long)]
         json: bool,
     },
-    /// Download a file to a new local file (use `-` to stream to stdout).
+    /// Download a file to a local file (use `-` to stream to stdout).
     Get {
         host: String,
         path: String,
         output: Option<PathBuf>,
+        /// Replace an existing local file atomically (uses FastCDC delta for >= 8 MiB files).
+        #[arg(long)]
+        replace: bool,
         /// Cap transfer speed (e.g. 10M, 500K, or 25 for 25 MB/s).
         #[arg(long, value_name = "RATE", value_parser = server::parse_rate)]
         limit: Option<u64>,
@@ -306,7 +315,11 @@ enum KeyAction {
     /// Remove the stored key for a share.
     Forget { host: String },
     /// List the shares with a stored key, where each is kept, and fingerprints.
-    List,
+    List {
+        /// Print as JSON (for scripts).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -375,6 +388,9 @@ enum ServiceAction {
         /// Print the access key itself.
         #[arg(long)]
         show_key: bool,
+        /// Print as JSON (for monitors and scripts).
+        #[arg(long)]
+        json: bool,
     },
     /// List all installed share services on this computer.
     List {
@@ -460,7 +476,10 @@ fn server_key(file: Option<&std::path::Path>) -> Result<(String, Option<String>)
         return Ok((key, Some(format!("read from {}", file.display()))));
     }
     let (key, fixed) = match std::env::var("JALANTOL_TOKEN") {
-        Ok(key) => (key, Some("set by JALANTOL_TOKEN".to_owned())),
+        Ok(key) => (
+            key.trim().to_owned(),
+            Some("set by JALANTOL_TOKEN".to_owned()),
+        ),
         Err(std::env::VarError::NotPresent) => {
             let mut bytes = [0; 24];
             getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -492,7 +511,7 @@ fn prompt_key() -> Result<String> {
 /// A client's key for `host`: JALANTOL_TOKEN, then the stored key, then a prompt.
 fn key(host: &std::net::SocketAddrV4) -> Result<String> {
     let key = match std::env::var("JALANTOL_TOKEN") {
-        Ok(key) => key,
+        Ok(key) => key.trim().to_owned(),
         Err(std::env::VarError::NotPresent) => match keystore::lookup(host) {
             Some(key) => key,
             None => {
@@ -576,7 +595,7 @@ fn run(action: Action) -> Result<()> {
         #[cfg(feature = "drive")]
         Action::Drive(action) => drive::run(*action),
         Action::Devices { json, scan } => devices::show(json, scan),
-        Action::Doctor { json } => doctor(json),
+        Action::Doctor { json, check } => doctor(json, check),
         Action::Ping { host, json } => Peer::new(host)?.ping(json),
         Action::Key(action) => key_command(action),
         Action::Schedules { json } => list_schedules(json),
@@ -609,7 +628,11 @@ fn run(action: Action) -> Result<()> {
                 write,
                 new_key,
             } => service::install(&folder, &name, write, port, bind, new_key),
-            ServiceAction::Status { name, show_key } => service::status(&name, show_key),
+            ServiceAction::Status {
+                name,
+                show_key,
+                json,
+            } => service::status(&name, show_key, json),
             ServiceAction::List { json } => service::list(json),
             ServiceAction::Uninstall { name, keep_key } => service::uninstall(&name, keep_key),
         },
@@ -784,17 +807,19 @@ fn run(action: Action) -> Result<()> {
             path,
             human,
             recursive,
+            sort,
             json,
-        } => Peer::new(host)?.ls(&path, human, recursive, json),
+        } => Peer::new(host)?.ls(&path, human, recursive, &sort, json),
         Action::Get {
             host,
             path,
             output,
+            replace,
             limit,
         } => {
             let mut peer = Peer::new(host)?;
             peer.set_limit(limit);
-            peer.get(&path, output)
+            peer.get(&path, output, replace)
         }
         Action::Send {
             host,
@@ -1085,8 +1110,22 @@ fn list_schedules(json: bool) -> Result<()> {
 
 fn key_command(action: KeyAction) -> Result<()> {
     let (host, addr) = match &action {
-        KeyAction::List => {
+        KeyAction::List { json } => {
             let all = keystore::list();
+            if *json {
+                let items: Vec<serde_json::Value> = all
+                    .into_iter()
+                    .map(|(addr, stored)| {
+                        serde_json::json!({
+                            "host": addr.to_string(),
+                            "fingerprint": keystore::fingerprint(&stored.key),
+                            "place": stored.place,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string(&items)?);
+                return Ok(());
+            }
             if all.is_empty() {
                 println!(
                     "No keys are stored on this computer. Add one with: jalantol key save HOST"
@@ -1137,7 +1176,7 @@ fn key_command(action: KeyAction) -> Result<()> {
             ),
             None => println!("No key is stored for {addr}."),
         },
-        KeyAction::List => unreachable!("handled above"),
+        KeyAction::List { .. } => unreachable!("handled above"),
         KeyAction::Forget { .. } => {
             if keystore::forget(&addr)? {
                 println!("Removed the stored key for {addr}.");
@@ -1217,7 +1256,7 @@ fn schedule_sync(
         friendly_interval(every.as_secs()),
     );
     println!("{}", schedule::how_it_runs());
-    if !cfg!(windows) && service::fragile_exe(&exe) {
+    if service::fragile_exe(&exe) {
         eprintln!("{}", service::fragile_warning(&exe, "the scheduled sync"));
     }
     println!("Log: {}", log.display());
@@ -1230,7 +1269,7 @@ fn schedule_sync(
 
 /// One-shot health check for beginners: binary location, Tailscale, port 7433,
 /// stored keys, services and scheduled syncs.
-fn doctor(json: bool) -> Result<()> {
+fn doctor(json: bool, check: bool) -> Result<()> {
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
     let exe_shown = exe.as_deref().map(server::shown);
     let exe_fragile = exe.as_deref().is_some_and(service::fragile_exe);
@@ -1253,31 +1292,59 @@ fn doctor(json: bool) -> Result<()> {
     let keys = keystore::list();
     let services = service::installed();
     let tasks = schedule::list();
-    if json {
-        let mut ports = std::collections::HashSet::new();
-        let mut duplicate_port = None;
-        for s in &services {
-            if !ports.insert(s.port) {
-                duplicate_port = Some(s.port);
-                break;
-            }
+    let mut ports = std::collections::HashSet::new();
+    let mut duplicate_port = None;
+    for s in &services {
+        if !ports.insert(s.port) {
+            duplicate_port = Some(s.port);
+            break;
         }
-        let failing_schedules: Vec<serde_json::Value> = tasks
-            .iter()
-            .filter_map(|job| {
-                let last = runlog::last_outcome(&job.log)?;
-                (!last.starts_with("ok")).then(|| {
-                    serde_json::json!({
-                        "name": schedule::shown_name(&job.name),
-                        "host": job.host,
-                        "last_sync": last,
-                    })
+    }
+    let stopped_services: Vec<&str> = services
+        .iter()
+        .filter(|s| !s.listening)
+        .map(|s| s.name.as_str())
+        .collect();
+    let failing_schedules: Vec<serde_json::Value> = tasks
+        .iter()
+        .filter_map(|job| {
+            let last = runlog::last_outcome(&job.log)?;
+            (!last.starts_with("ok")).then(|| {
+                serde_json::json!({
+                    "name": schedule::shown_name(&job.name),
+                    "host": job.host,
+                    "last_sync": last,
                 })
             })
-            .collect();
+        })
+        .collect();
+    let mut issues = Vec::new();
+    if exe_fragile {
+        issues.push("binary is in a temporary or Downloads folder".to_owned());
+    }
+    if ts_ip.is_none() {
+        issues.push("Tailscale is not connected".to_owned());
+    }
+    if let Some(p) = duplicate_port {
+        issues.push(format!("multiple share services use port {p}"));
+    }
+    if !stopped_services.is_empty() {
+        issues.push(format!(
+            "stopped share service(s): {}",
+            stopped_services.join(", ")
+        ));
+    }
+    if !failing_schedules.is_empty() {
+        issues.push(format!(
+            "{} scheduled sync(s) need attention",
+            failing_schedules.len()
+        ));
+    }
+    if json {
         println!(
             "{}",
             serde_json::json!({
+                "ok": issues.is_empty(),
                 "version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
@@ -1297,8 +1364,12 @@ fn doctor(json: bool) -> Result<()> {
                 "duplicate_service_port": duplicate_port,
                 "scheduled_syncs": tasks.len(),
                 "failing_schedules": failing_schedules,
+                "issues": issues,
             })
         );
+        if check && !issues.is_empty() {
+            return Err(runlog::NeedsAttention(issues.join("; ")).into());
+        }
         return Ok(());
     }
     println!(
@@ -1335,12 +1406,23 @@ fn doctor(json: bool) -> Result<()> {
             "not on PATH  [hint: run with ./jalantol or install into a PATH folder]"
         }
     );
+    let svc_7433 = services.iter().find(|s| s.port == 7433 && s.listening);
     if let Some(ip) = ts_ip {
-        if port_7433_in_use {
+        if let Some(svc) = svc_7433 {
+            println!(
+                "  Port 7433: in use on {ip} by service '{}'  [ok]",
+                svc.name
+            );
+        } else if port_7433_in_use {
             println!("  Port 7433: in use on {ip} (a Jalantol share may already be running)");
         } else {
             println!("  Port 7433: available on {ip}  [ok]");
         }
+    } else if let Some(svc) = svc_7433 {
+        println!(
+            "  Port 7433: in use on 127.0.0.1 by service '{}'  [ok]",
+            svc.name
+        );
     } else if port_7433_in_use {
         println!(
             "  Port 7433: in use on 127.0.0.1 (a local Jalantol share may already be running)"
@@ -1368,15 +1450,10 @@ fn doctor(json: bool) -> Result<()> {
             services.len(),
             summary.join(", ")
         );
-        let mut ports = std::collections::HashSet::new();
-        for s in &services {
-            if !ports.insert(s.port) {
-                println!(
-                    "  [WARN] Multiple share services are configured on port {} — give each a distinct --port.",
-                    s.port
-                );
-                break;
-            }
+        if let Some(port) = duplicate_port {
+            println!(
+                "  [WARN] Multiple share services are configured on port {port} — give each a distinct --port."
+            );
         }
     }
     println!("  Scheduled syncs: {}", tasks.len());
@@ -1399,6 +1476,9 @@ fn doctor(json: bool) -> Result<()> {
         println!(
             "  Firewall hint (Windows): if peers time out, allow Jalantol on Private networks in Windows Defender Firewall"
         );
+    }
+    if check && !issues.is_empty() {
+        return Err(runlog::NeedsAttention(issues.join("; ")).into());
     }
     Ok(())
 }

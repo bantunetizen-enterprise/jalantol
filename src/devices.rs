@@ -95,36 +95,42 @@ fn discover() -> Result<Vec<Device>> {
     Ok(devices)
 }
 
-/// Probes port 7433 on online peers in parallel (300 ms timeout) to detect
-/// active Jalantol shares on the tailnet.
+/// Probes port 7433 on online peers with bounded concurrency (300 ms timeout)
+/// to detect active Jalantol shares on the tailnet.
 fn probe_shares(devices: &[Device]) -> Vec<bool> {
-    let mut results = vec![false; devices.len()];
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let targets: Vec<(usize, std::net::Ipv4Addr)> = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, d)| d.online.then(|| d.address().map(|ip| (idx, ip))).flatten())
+        .collect();
+    if targets.is_empty() {
+        return vec![false; devices.len()];
+    }
+    let flags: Vec<AtomicBool> = (0..devices.len()).map(|_| AtomicBool::new(false)).collect();
+    let cursor = AtomicUsize::new(0);
+    let workers = targets.len().min(32);
     std::thread::scope(|s| {
-        let handles: Vec<_> = devices
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, d)| {
-                if !d.online {
-                    return None;
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(idx, ip)) = targets.get(i) else {
+                        break;
+                    };
+                    if std::net::TcpStream::connect_timeout(
+                        &std::net::SocketAddr::V4(SocketAddrV4::new(ip, 7433)),
+                        std::time::Duration::from_millis(300),
+                    )
+                    .is_ok()
+                    {
+                        flags[idx].store(true, Ordering::Relaxed);
+                    }
                 }
-                let ip = d.address()?;
-                Some((
-                    idx,
-                    s.spawn(move || {
-                        std::net::TcpStream::connect_timeout(
-                            &std::net::SocketAddr::V4(SocketAddrV4::new(ip, 7433)),
-                            std::time::Duration::from_millis(300),
-                        )
-                        .is_ok()
-                    }),
-                ))
-            })
-            .collect();
-        for (idx, h) in handles {
-            results[idx] = h.join().unwrap_or(false);
+            });
         }
     });
-    results
+    flags.into_iter().map(AtomicBool::into_inner).collect()
 }
 
 fn format_devices_json(devices: &[Device], sharing: Option<&[bool]>) -> Result<String> {

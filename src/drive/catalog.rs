@@ -370,27 +370,84 @@ impl Hub {
             .try_lock()
             .map_err(|_| anyhow::anyhow!("check already running"))?;
         let (mut id, mut bad, mut checked) = (0i64, 0, 0);
-        let end: i64 = self
-            .db()
-            .query_row("SELECT coalesce(max(id),0) FROM jobs", [], |r| r.get(0))?;
+        let (end, mut invalid_ids): (i64, HashSet<i64>) = {
+            let db = self.reader()?;
+            let end = db.query_row("SELECT coalesce(max(id),0) FROM jobs", [], |r| r.get(0))?;
+            let inv = db
+                .prepare("SELECT job FROM invalid")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<HashSet<i64>>>()?;
+            (end, inv)
+        };
+        let mut meta_cache: HashMap<String, Option<Value>> = HashMap::new();
         loop {
-            let row=self.db().query_row("SELECT id,data FROM jobs WHERE state IN ('done','restoring') AND id>? AND id<=? ORDER BY id LIMIT 1",params![id,end],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
-            let Some((next, data)) = row else { break };
-            // Do not keep the database locked while contacting Drive.
-            id = next;
-            let j: Job = serde_json::from_str(&data)?;
-            checked += 1;
-            let meta = self.google.meta(&j.remote)?;
-            if meta.as_ref().is_some_and(|m| j.same(m)) {
-                self.db().execute("DELETE FROM invalid WHERE job=? AND NOT EXISTS(SELECT 1 FROM damage WHERE remote=?)",params![id,j.remote])?;
-            } else {
-                bad += 1;
-                let reason = match &meta {
-                    None => DELETED,
-                    Some(m) if m["trashed"] == true => TRASHED,
-                    Some(_) => "Drive metadata check failed",
+            if self
+                .runtime
+                .stopping
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                bail!("Audit stopped");
+            }
+            let batch: Vec<(i64, String)> = {
+                let db = self.reader()?;
+                db.prepare("SELECT id,data FROM jobs WHERE state IN ('done','restoring') AND id>? AND id<=? ORDER BY id LIMIT 64")?
+                    .query_map(params![id, end], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let mut to_clear: Vec<(i64, String)> = Vec::new();
+            let mut to_flag: Vec<(i64, &'static str)> = Vec::new();
+            for (next, data) in batch {
+                if self
+                    .runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    bail!("Audit stopped");
+                }
+                id = next;
+                let j: Job = serde_json::from_str(&data)?;
+                checked += 1;
+                if meta_cache.len() >= 4096 {
+                    meta_cache.clear();
+                }
+                let meta = if let Some(cached) = meta_cache.get(&j.remote) {
+                    cached.clone()
+                } else {
+                    let fetched = self.google.meta(&j.remote)?;
+                    meta_cache.insert(j.remote.clone(), fetched.clone());
+                    fetched
                 };
-                Self::invalidate(&self.db(), id, reason)?;
+                if meta.as_ref().is_some_and(|m| j.same(m)) {
+                    if invalid_ids.remove(&id) {
+                        to_clear.push((id, j.remote));
+                    }
+                } else {
+                    bad += 1;
+                    let reason = match &meta {
+                        None => DELETED,
+                        Some(m) if m["trashed"] == true => TRASHED,
+                        Some(_) => "Drive metadata check failed",
+                    };
+                    invalid_ids.insert(id);
+                    to_flag.push((id, reason));
+                }
+            }
+            if !to_clear.is_empty() || !to_flag.is_empty() {
+                let mut db = self.db();
+                let tx = db.transaction()?;
+                for (cid, remote) in to_clear {
+                    tx.execute(
+                        "DELETE FROM invalid WHERE job=? AND NOT EXISTS(SELECT 1 FROM damage WHERE remote=?)",
+                        params![cid, remote],
+                    )?;
+                }
+                for (fid, reason) in to_flag {
+                    Self::invalidate(&tx, fid, reason)?;
+                }
+                tx.commit()?;
             }
         }
         self.set(
@@ -776,7 +833,14 @@ pub fn restore_kit(
     if let Some(p) = &path {
         files::validate(p)?;
     }
-    let file = tempfile::NamedTempFile::new()?;
+    let stage_parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(stage_parent)?;
+    let file = tempfile::Builder::new()
+        .prefix(".jalantol-kit-")
+        .tempfile_in(stage_parent)?;
     let mut db = sealed_db(file.path(), &auth::random()?)?;
     let tx = db.transaction()?;
     tx.execute_batch("CREATE TABLE copies(id INTEGER PRIMARY KEY,data TEXT);CREATE TABLE selected(id INTEGER PRIMARY KEY);")?;

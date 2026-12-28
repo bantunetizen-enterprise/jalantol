@@ -8,7 +8,7 @@ async function task(text, run) {
   // Stop stays usable while a sync runs.
   document.querySelectorAll("button:not(#stop),input,select").forEach(b => b.disabled = true);
   el("message").textContent = text;
-  try { await run(); el("message").textContent = ""; }
+  try { await run(); if (el("message").textContent === text) el("message").textContent = ""; }
   catch (e) { el("message").textContent = String(e); }
   finally {
     busy = false;
@@ -191,7 +191,7 @@ function watch() {
   if (el("syncSpark")) el("syncSpark").hidden = true;
   el("working").hidden = false;
   watching = setInterval(async () => {
-    if (watchBusy) return;
+    if (watchBusy || document.hidden) return;
     watchBusy = true;
     try {
       const state = await invoke("sync_status").catch(() => null);
@@ -420,10 +420,31 @@ function computeLineDiff(aText, bText) {
   }
   return { left, right };
 }
-function renderDiffPane(pre, rows, onlyDiff) {
+function appendInlineDiff(line, text, otherText) {
+  if (typeof otherText !== "string" || !text || !otherText || text === otherText) {
+    line.append(text + "\n");
+    return;
+  }
+  let pre = 0, maxPre = Math.min(text.length, otherText.length);
+  while (pre < maxPre && text[pre] === otherText[pre]) pre++;
+  let suf = 0, maxSuf = Math.min(text.length - pre, otherText.length - pre);
+  while (suf < maxSuf && text[text.length - 1 - suf] === otherText[otherText.length - 1 - suf]) suf++;
+  const midEnd = text.length - suf;
+  if (pre > 0) line.append(text.slice(0, pre));
+  if (midEnd > pre) {
+    const mark = document.createElement("span");
+    mark.className = "diff-word";
+    mark.textContent = text.slice(pre, midEnd);
+    line.append(mark);
+  }
+  if (suf > 0) line.append(text.slice(midEnd));
+  line.append("\n");
+}
+function renderDiffPane(pre, rows, onlyDiff, otherRows = null) {
   const frag = document.createDocumentFragment();
   let shownRows = 0;
-  for (const r of rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
     if (onlyDiff && r.kind === "same") continue;
     shownRows++;
     const line = document.createElement("span");
@@ -431,7 +452,16 @@ function renderDiffPane(pre, rows, onlyDiff) {
     const ln = document.createElement("span");
     ln.className = "ln";
     ln.textContent = r.num ? String(r.num) : "";
-    line.append(ln, r.text + "\n");
+    line.append(ln);
+    // Pair adjacent del/add lines (or same-index modified lines) for inline highlight.
+    let peerText = null;
+    if (otherRows && (r.kind === "del" || r.kind === "add")) {
+      const opp = r.kind === "del" ? "add" : "del";
+      if (otherRows[i]?.kind === opp) peerText = otherRows[i].text;
+      else if (r.kind === "del" && rows[i + 1]?.kind === "gap" && otherRows[i + 1]?.kind === "add") peerText = otherRows[i + 1].text;
+      else if (r.kind === "add" && i > 0 && rows[i - 1]?.kind === "gap" && otherRows[i - 1]?.kind === "del") peerText = otherRows[i - 1].text;
+    }
+    appendInlineDiff(line, r.text, peerText);
     frag.append(line);
   }
   if (!shownRows) {
@@ -486,8 +516,8 @@ async function openCompare(path) {
       };
       const drawDiff = () => {
         const only = !!el("compareOnlyDiff")?.checked;
-        renderDiffPane(el("compareLocal"), diff.left, only);
-        renderDiffPane(el("compareRemote"), diff.right, only);
+        renderDiffPane(el("compareLocal"), diff.left, only, diff.right);
+        renderDiffPane(el("compareRemote"), diff.right, only, diff.left);
         hunkLines = [];
         hunkIdx = -1;
         let inDiff = false, visIdx = 0;

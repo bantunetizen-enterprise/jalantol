@@ -12,12 +12,12 @@ if (nativeDrive) {
 
 let inventory = null, analyzing = false, storageError = "", storageView = "Largest", groupBy = "Folder";
 let storagePage = 0, selectedGroup = "", lastScan = 0;
-let cachedAnalysis, cachedView, inventoryVersion = 0, storageAbort = null;
+let cachedAnalysis, cachedView, cachedPanel, inventoryVersion = 0, storageAbort = null;
 // Analysis of 100k rows is cached per inventory and dropped with the tab.
 function dropStorageCache(){
   storageAbort?.abort();
   storageAbort=null;
-  cachedAnalysis=cachedView=undefined;
+  cachedAnalysis=cachedView=cachedPanel=undefined;
   if(!analyzing)inventory=null;
 }
 const storageLimit = 100000;
@@ -151,9 +151,16 @@ function storageFiltered(a,p){
 }
 function storagePanel(){
   if(!analyzing && Date.now()-lastScan>15*60*1000)queueMicrotask(analyzeStorage);
+  const p=prefs();
+  const panelKey=[inventoryVersion,inventory?.length||0,analyzing,storageError,storageView,groupBy,selectedGroup,storagePage,p.archive_days,p.keep_models,Math.floor(Date.now()/3.6e6)].join("\0");
+  if(cachedPanel?.key===panelKey && cachedPanel.files===inventory)return cachedPanel.html;
   const controls='<div class="st-row"><h3>Storage manager</h3>'+storageButton("analyze",analyzing?"Analyzing…":"Analyze storage",analyzing?"disabled":"")+storageButton("policy","Retention settings")+'</div>';
-  if(!inventory?.length)return '<section class="entry st">'+controls+'<p>'+esc(storageError|| (analyzing?"Reading verified catalogs…":"No verified files yet. Start with a small upload."))+'</p></section>';
-  const p=prefs(), analysis=storageAnalysis(p);
+  if(!inventory?.length){
+    const html='<section class="entry st">'+controls+'<p>'+esc(storageError|| (analyzing?"Reading verified catalogs…":"No verified files yet. Start with a small upload."))+'</p></section>';
+    cachedPanel={key:panelKey,files:inventory,html};
+    return html;
+  }
+  const analysis=storageAnalysis(p);
   const {s,groups,localBytes}=analysis;
   const show=groups.slice(0,11);
   if(groups.length>11)show.push({name:"Other groups",size:groups.slice(11).reduce((n,g)=>n+g.size,0),other:true});
@@ -174,7 +181,7 @@ function storagePanel(){
       '</small></div><div class="tools">'+(hits.length>1?storageButton("compare","Compare "+hits.length,attr):"")+
       storageButton("recover","Restore",attr)+(f.device===overview.devices[0] && s.eligible(f)?storageButton("archive","Review archive",attr):"")+'</div></div>';
   }).join("");
-  return '<section class="entry st">'+controls+'<small>'+esc(storageError|| (inventory.length+" latest verified paths · "+new Date(lastScan).toLocaleTimeString()))+'</small>'+
+  const html='<section class="entry st">'+controls+'<small>'+esc(storageError|| (inventory.length+" latest verified paths · "+new Date(lastScan).toLocaleTimeString()))+'</small>'+
     '<div class="st-stats">'+stat("Logical size",s.logical)+stat("Shared references save",s.logical-s.unique)+stat("Duplicate objects",s.redundant)+stat("Local archive candidates",localBytes)+'</div>'+
     '<div class="st-row"><h3>Usage by '+groupBy.toLowerCase()+'</h3>'+["Folder","Device","Type"].map(n=>chip("groupBy",n,n===groupBy)).join("")+'</div>'+
     (map?'<div class="st-map">'+map+'</div>':"")+
@@ -184,6 +191,8 @@ function storagePanel(){
     '<small>Review after '+p.archive_days+' days without modification. Keep the latest '+p.keep_models+' checkpoints per folder and all model shards. Review runs automatically. Moving files to trash requires confirmation on their source computer.</small>'+
     '<div class="st-files">'+(rows||'<p>No files in this view.</p>')+'</div>'+
     (pages>1?'<div class="st-row">'+storageButton("prev","Previous",storagePage?"":"disabled")+'<span>Page '+(storagePage+1)+' / '+pages+'</span>'+storageButton("next","Next",storagePage+1<pages?"":"disabled")+'</div>':"")+'</section>';
+  cachedPanel={key:panelKey,files:inventory,html};
+  return html;
 }
 async function compareCopies(f){
   const items=inventory.filter(x=>x.hash===f.hash).slice(0,20);

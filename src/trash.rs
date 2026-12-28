@@ -50,8 +50,8 @@ fn root(folder: &Path) -> Result<PathBuf> {
 pub fn list(folder: &Path, json: bool) -> Result<()> {
     let root = root(folder)?;
     let found = contents(&root)?;
+    let total_bytes: u64 = found.iter().map(|(_, _, sz)| *sz).sum();
     if json {
-        let total_bytes: u64 = found.iter().map(|(_, _, sz)| *sz).sum();
         let entries: Vec<serde_json::Value> = found
             .iter()
             .map(|(day, path, size)| serde_json::json!({ "day": day, "path": path, "size": size }))
@@ -80,9 +80,10 @@ pub fn list(folder: &Path, json: bool) -> Result<()> {
         println!("{day}  {path}  ({})", crate::client::size(*size));
     }
     println!(
-        "{} in {}. Days older than {} empty on their own. Put one back with: jalantol trash restore FOLDER PATH (or --day YYYY-MM-DD / --all)",
+        "{} in {} ({} total). Days older than {} empty on their own. Put one back with: jalantol trash restore FOLDER PATH (or --day YYYY-MM-DD / --all)",
         crate::client::count(found.len(), "file", "files"),
         crate::server::shown(&root.join(TRASH)),
+        crate::client::size(total_bytes),
         files::TRASH_DAYS
     );
     Ok(())

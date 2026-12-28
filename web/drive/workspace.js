@@ -19,6 +19,7 @@ function prefill() {
 }
 let view = localStorage.jtView || "list",
   logFilter = "",
+  onlyWarnLogs = false,
   onlyFav = false;
 const remembered = (k) => {
   try { const v = JSON.parse(localStorage.getItem("jt" + k) || "[]"); return Array.isArray(v) ? v : []; }
@@ -99,6 +100,7 @@ $("options").onclick = settings;
 $("quick").onclick = palette;
 $("bell").onclick = () => {
   logFilter = $("logSearch").value = "";
+  onlyWarnLogs = $("bell").classList.contains("warn");
   go("Activity log");
 };
 // Waits for ms, but never refreshes a hidden page: polling stops while the
@@ -655,7 +657,10 @@ function workspace(list) {
     });
   }
   if (tab === "Activity log") {
-    tools = button("clear", "Clear view") + button("logs", "Export CSV");
+    tools =
+      button("warnLogs", onlyWarnLogs ? "All logs" : "Warnings only") +
+      button("clear", "Clear view") +
+      button("logs", "Export CSV");
     parts = logEntries(logs());
   }
   patch(toolbar, tools);
@@ -734,17 +739,22 @@ const logEntries = (items) =>
     keyed(e.at + "|" + (e.op || "") + "|" + e.detail, entry(e.op || "Notification", date(e.at) + " · " + e.detail)),
   );
 function logs() {
+  const isWarnText = (op, detail) =>
+    /warn|fail|error|held|invalid|offline|denied|revoked|review|expired|missing|damaged/i.test(
+      (op || "") + " " + (detail || ""),
+    );
   const items = [
     ...notices,
     ...devices.flatMap((d) =>
       d.offline
-        ? [{ at: Date.now() / 1000, op: d.device, detail: d.offline }]
+        ? [{ at: Date.now() / 1000, op: d.device, detail: d.offline, warn: true }]
         : [
             ...d.info.events.map((x) => ({ ...x, op: d.device + " · " + x.op })),
             ...(d.info.held || []).map((h) => ({
               op: d.device + " · upload held",
               at: h.at,
               detail: h.reason + " in " + h.dest + (h.source ? " / " + h.source : "") + ". Review it in Backups.",
+              warn: true,
             })),
             ...(d.info.invalid || d.info.health
               ? [
@@ -752,6 +762,7 @@ function logs() {
                     op: d.device,
                     at: Date.now() / 1000,
                     detail: d.info.health || d.info.invalid + " Drive copies need review",
+                    warn: true,
                   },
                 ]
               : []),
@@ -762,6 +773,7 @@ function logs() {
     .filter(
       (e) =>
         e.at > Number(sessionStorage.jtClear || 0) &&
+        (!onlyWarnLogs || e.warn || isWarnText(e.op, e.detail)) &&
         [date(e.at), e.op, e.detail].join(" ").toLowerCase().includes(logFilter.toLowerCase()),
     )
     .sort((a, b) => b.at - a.at);
@@ -1216,6 +1228,10 @@ $("main").addEventListener(
         })),
       );
     if (op === "logs") csv(logs().map((x) => ({ time: date(x.at), operation: x.op, detail: x.detail })));
+    if (op === "warnLogs") {
+      onlyWarnLogs = !onlyWarnLogs;
+      render();
+    }
     if (op === "clear") {
       sessionStorage.jtClear = Date.now() / 1000;
       render();

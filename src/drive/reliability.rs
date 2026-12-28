@@ -255,6 +255,7 @@ impl Hub {
         // Reclaim superseded unpublished scans and abandoned cancellations without touching resumable data.
         db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS discard_scans(id INTEGER PRIMARY KEY); DELETE FROM discard_scans;")?;
         db.execute("INSERT INTO discard_scans SELECT id FROM snapshots s WHERE at<? AND source NOT GLOB 'Baper-*'
+          AND id NOT IN (SELECT id FROM ready_snapshots)
           AND EXISTS(SELECT 1 FROM ready_snapshots n WHERE n.source=s.source AND n.dest=s.dest AND n.id>s.id)
           AND (id IN(SELECT snap FROM unfinished) OR EXISTS(SELECT 1 FROM members JOIN jobs ON jobs.id=job WHERE snap=s.id AND state='cancelled'))
           AND NOT EXISTS(SELECT 1 FROM members JOIN jobs ON jobs.id=job WHERE snap=s.id AND state IN ('review','uploading','queued')) LIMIT 100",
@@ -737,7 +738,7 @@ impl Hub {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
             );
-            if source.starts_with("Baper-") || db.query_row("SELECT EXISTS(SELECT 1 FROM members JOIN jobs ON jobs.id=job WHERE snap=? AND (json_extract(data,'$.path') LIKE 'Baper-%' OR json_extract(data,'$.path') LIKE '%.bapsnap'))",[id],|r|r.get::<_,bool>(0))? {
+            if source.starts_with("Baper-") || db.query_row("SELECT EXISTS(SELECT 1 FROM members JOIN jobs ON jobs.id=job WHERE snap=? AND (j_path LIKE 'Baper-%' OR j_path LIKE '%.bapsnap'))",[id],|r|r.get::<_,bool>(0))? {
                 continue;
             }
             let key = (source.clone(), dest.clone());

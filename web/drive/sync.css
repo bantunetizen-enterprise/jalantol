@@ -45,8 +45,10 @@
 .diff-toggle label{display:inline-flex;align-items:center;gap:6px;margin:0}
 .diff-nav{display:inline-flex;align-items:center;gap:6px}
 .diff-nav button{padding:3px 8px;font-size:12px;background:var(--card);border-color:var(--line)}
-.diff-line{display:block;padding:0 4px;border-radius:3px}
+.diff-line{display:block;padding:0 4px;border-radius:3px;content-visibility:auto;contain-intrinsic-size:auto 18px}
 .diff-line.diff-focus{outline:2px solid var(--accent);outline-offset:-1px}
+.diff-del .diff-word{background:color-mix(in srgb,var(--danger) 30%,transparent);border-radius:2px;font-weight:600}
+.diff-add .diff-word{background:color-mix(in srgb,var(--accent) 30%,transparent);border-radius:2px;font-weight:600}
 .diff-line .ln{display:inline-block;width:34px;color:var(--hint);user-select:none}
 .diff-del{background:color-mix(in srgb,var(--danger) 15%,transparent)}
 .diff-add{background:color-mix(in srgb,var(--accent) 16%,transparent)}

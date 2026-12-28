@@ -264,8 +264,18 @@ nav button.active {
   color: var(--ochre);
 }
 .warn:hover {
-  background: #ffdf9d;
-  color: #744715;
+  background: color-mix(in srgb, var(--ochre) 24%, var(--sand));
+  color: var(--ochre);
+}
+:root[data-theme="dark"] .badge { background: #15362b; color: #6fe0b5; }
+:root[data-theme="dark"] .purple { background: #2c2240; color: #c2a8f8; }
+:root[data-theme="dark"] .blue { background: #1b2c40; color: #8bb8f8; }
+:root[data-theme="dark"] .orange { background: #3a2f18; color: #f5c56b; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .badge { background: #15362b; color: #6fe0b5; }
+  :root:not([data-theme="light"]) .purple { background: #2c2240; color: #c2a8f8; }
+  :root:not([data-theme="light"]) .blue { background: #1b2c40; color: #8bb8f8; }
+  :root:not([data-theme="light"]) .orange { background: #3a2f18; color: #f5c56b; }
 }
 .review .track div {
   background: #e9a539;

@@ -83,6 +83,7 @@ pub fn start() -> Awake {
 struct Keeper {
     plugged: Option<std::process::Child>,
     busy: Option<std::process::Child>,
+    busy_at: Option<std::time::Instant>,
 }
 
 #[cfg(target_os = "macos")]
@@ -112,10 +113,17 @@ impl Keeper {
             .busy
             .as_mut()
             .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-        if in_use && !running {
-            // Longer than a tick, so the next one takes over without a gap.
+        let due = self.busy_at.is_none_or(|t| t.elapsed() >= TICK);
+        if in_use && (!running || due) {
+            // Spawn the replacement before letting the previous one end so there is no gap.
             let seconds = (TICK.as_secs() * 2).to_string();
-            self.busy = Self::caffeinate(&["-i", "-t", &seconds]);
+            if let Some(next) = Self::caffeinate(&["-i", "-t", &seconds]) {
+                if let Some(mut old) = self.busy.replace(next) {
+                    let _ = old.kill();
+                    let _ = old.wait();
+                }
+                self.busy_at = Some(std::time::Instant::now());
+            }
         }
     }
 }
@@ -167,7 +175,10 @@ impl Keeper {
 /// machine with no battery (a DGX Spark, a desktop) counts as plugged in.
 #[cfg(not(any(target_os = "macos", windows)))]
 #[derive(Default)]
-struct Keeper(Option<std::process::Child>);
+struct Keeper {
+    child: Option<std::process::Child>,
+    since: Option<std::time::Instant>,
+}
 
 #[cfg(not(any(target_os = "macos", windows)))]
 impl Keeper {
@@ -196,15 +207,16 @@ impl Keeper {
     fn tick(&mut self, in_use: bool) {
         use std::process::Stdio;
         let running = self
-            .0
+            .child
             .as_mut()
             .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-        if running || !(in_use || Self::plugged_in()) {
+        let due = self.since.is_none_or(|t| t.elapsed() >= TICK);
+        if (running && !due) || !(in_use || Self::plugged_in()) {
             return;
         }
-        // Longer than a tick, so the next one takes over without a gap.
+        // Longer than a tick, spawned before replacing the old handle so there is no gap.
         let seconds = (TICK.as_secs() * 2).to_string();
-        self.0 = crate::child::command("systemd-inhibit")
+        if let Some(next) = crate::child::command("systemd-inhibit")
             .args([
                 "--what=sleep:idle",
                 "--who=Jalantol",
@@ -217,14 +229,21 @@ impl Keeper {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .ok();
+            .ok()
+        {
+            if let Some(mut old) = self.child.replace(next) {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            self.since = Some(std::time::Instant::now());
+        }
     }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
 impl Drop for Keeper {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
+        if let Some(child) = &mut self.child {
             let _ = child.kill();
             let _ = child.wait();
         }

@@ -1086,6 +1086,7 @@ struct Supervisor {
     notice: String,
     locked: bool,
     last_input: Option<Instant>,
+    last_input_wall: Option<std::time::SystemTime>,
     idle_seconds: u64,
     config: Option<Config>,
     healthy_since: Option<Instant>,
@@ -1116,22 +1117,32 @@ struct Supervisor {
 }
 
 impl Supervisor {
+    fn touch_input(&mut self) {
+        self.last_input = Some(Instant::now());
+        self.last_input_wall = Some(std::time::SystemTime::now());
+    }
     /// Locks after the dashboard's inactivity limit, then reports the lock.
-    /// The limit is unknown (0) until the dashboard has read its preferences.
+    /// Checks both monotonic and wall-clock time so OS suspend/sleep cannot
+    /// bypass the inactivity lock on macOS/Linux.
     fn lock_now(&mut self) -> bool {
-        if self.idle_seconds > 0
-            && self
+        if self.idle_seconds > 0 {
+            let mono_expired = self
                 .last_input
-                .is_some_and(|t| t.elapsed().as_secs() >= self.idle_seconds)
-        {
-            self.locked = true;
+                .is_some_and(|t| t.elapsed().as_secs() >= self.idle_seconds);
+            let wall_expired = self
+                .last_input_wall
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d.as_secs() >= self.idle_seconds);
+            if mono_expired || wall_expired {
+                self.locked = true;
+            }
         }
         self.locked
     }
     /// A started share is input too. Without Drive the dashboard never set a
     /// limit, so the share brings its own: the key must not stay on screen.
     fn share_started(&mut self) {
-        self.last_input = Some(Instant::now());
+        self.touch_input();
         if self.idle_seconds == 0 {
             self.idle_seconds = SHARE_IDLE_SECONDS;
         }
@@ -1185,11 +1196,6 @@ fn claim(state: &Shared, kind: &'static str, stopped: bool) -> Result<Busy> {
     s.busy = Some(kind);
     drop(s);
     Ok(Busy(state.clone()))
-}
-/// Runs a short-lived agent command, tracked so quitting kills it.
-fn run_helper(state: &Shared, mut cmd: Command, limit: Duration) -> Result<ExitStatus> {
-    let child = cmd.spawn().map_err(error)?;
-    wait_helper(state, child, limit)
 }
 /// What a helper printed, and whether it succeeded.
 struct Output {
@@ -1289,9 +1295,18 @@ fn run_capture(
         err: err.join().unwrap_or_default(),
     })
 }
-fn wait_helper(state: &Shared, child: Child, limit: Duration) -> Result<ExitStatus> {
+fn wait_helper(state: &Shared, mut child: Child, limit: Duration) -> Result<ExitStatus> {
     job::assign(&child);
-    state.lock().unwrap().helper = Some(child);
+    {
+        let mut s = state.lock().unwrap();
+        if s.quitting {
+            drop(s);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Cancelled because Jalantol is closing.".into());
+        }
+        s.helper = Some(child);
+    }
     let deadline = Instant::now() + limit;
     loop {
         {
@@ -1324,6 +1339,13 @@ fn start(config: &Config, log: &Log) -> Result<Running> {
     } else {
         "0"
     };
+    match start_on_port(config, log, port) {
+        Err(e) if port == "7440" && in_use(&e) => start_on_port(config, log, "0"),
+        other => other,
+    }
+}
+
+fn start_on_port(config: &Config, log: &Log, port: &str) -> Result<Running> {
     let mut cmd = agent()?;
     cmd.arg("run")
         .arg(&config.source)
@@ -1459,7 +1481,7 @@ fn launch(state: &Shared, config: Config, manual: bool) -> Result<()> {
             // Starting the agent never unlocks: only `unlock`, with this
             // computer's sign-in, does. The setup page starts it by itself.
             if manual && !s.locked {
-                s.last_input = Some(Instant::now());
+                s.touch_input();
                 s.idle_seconds = 900;
             }
             if manual && save(&settings()?, &serde_json::to_vec(&config).map_err(error)?).is_err() {
@@ -1663,18 +1685,17 @@ async fn connect_google(state: tauri::State<'_, Shared>, path: PathBuf) -> Resul
         return Err("Google Cloud must issue this client for a Desktop app.".into());
     }
     let mut cmd = agent()?;
-    cmd.arg("login")
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let ok = tauri::async_runtime::spawn_blocking(move || {
+    cmd.arg("login").arg(path);
+    let o = tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
-        run_helper(&shared, cmd, Duration::from_secs(600))
+        run_capture(&shared, cmd, None, Duration::from_secs(600))
     })
     .await
     .map_err(error)??;
-    if !ok.success() {
-        return Err("Google sign-in failed or timed out. Check the Drive API, test user and operating system keyring.".into());
+    if !o.ok {
+        return Err(o.failure(
+            "Google sign-in failed or timed out. Check the Drive API, test user and operating system keyring.",
+        ));
     }
     Ok(json!({"first":first}))
 }
@@ -1800,10 +1821,11 @@ async fn tailscale_devices(state: tauri::State<'_, Shared>) -> Result<Vec<Value>
         job::assign(&child);
         // Drain stdout concurrently on a reader thread so a large peer list
         // never fills the OS pipe buffer and deadlocks `try_wait`.
-        let reader = child.stdout.take().map(|stdout| {
+        let reader = child.stdout.take().map(|mut stdout| {
             thread::spawn(move || {
                 let mut out = String::new();
-                let _ = stdout.take(128 * 1024).read_to_string(&mut out);
+                let _ = stdout.by_ref().take(128 * 1024).read_to_string(&mut out);
+                let _ = std::io::copy(&mut stdout, &mut std::io::sink());
                 out
             })
         });
@@ -2363,7 +2385,7 @@ async fn drive_request(
             return Err("Desktop locked".into());
         }
         if op == "activity" {
-            s.last_input = Some(Instant::now());
+            s.touch_input();
             return Ok(json!({}));
         }
         let r = s
@@ -2398,25 +2420,22 @@ async fn unlock(app: tauri::AppHandle, state: tauri::State<'_, Shared>) -> Resul
     let shared = state.inner().clone();
     let busy = claim(&shared, "unlock", false)?;
     let mut cmd = agent()?;
-    cmd.arg("unlock")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg("unlock");
     let task = shared.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let o = tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
-        run_helper(&task, cmd, Duration::from_secs(300))
+        run_capture(&task, cmd, None, Duration::from_secs(300))
     })
     .await
     .map_err(error)??;
-    if !result.success() {
-        return Err(
-            "Authenticate locally with Windows Hello, macOS or polkit, and unlock the OS keyring."
-                .into(),
-        );
+    if !o.ok {
+        return Err(o.failure(
+            "Authenticate locally with Windows Hello, macOS or polkit, and unlock the OS keyring.",
+        ));
     }
     {
         let mut s = shared.lock().unwrap();
-        s.last_input = Some(Instant::now());
+        s.touch_input();
         s.locked = false;
         s.key_hidden = false;
     }
@@ -2563,6 +2582,8 @@ async fn start_share(
         s.share_starting = false;
         let sharing = result.inspect_err(|e| s.share_notice = e.clone())?;
         if s.quitting {
+            drop(s);
+            drop(sharing);
             return Err("Jalantol is closing.".into());
         }
         let info = sharing.info(false);
@@ -2586,7 +2607,7 @@ async fn start_share(
 fn share_activity(state: tauri::State<Shared>) {
     let mut s = state.lock().unwrap();
     if !s.lock_now() {
-        s.last_input = Some(Instant::now());
+        s.touch_input();
     }
 }
 /// Stopping is always allowed, even while locked: it only takes access away.
@@ -2621,6 +2642,7 @@ fn resume_share(app: tauri::AppHandle, shared: Shared) {
     thread::spawn(move || {
         let folder = options.folder.display().to_string();
         let result = start_sharing(options, &log);
+        let mut unused_share = None;
         {
             let mut s = shared.lock().unwrap();
             s.share_starting = false;
@@ -2632,10 +2654,11 @@ fn resume_share(app: tauri::AppHandle, shared: Shared) {
                     }
                     record(&log, &format!("share: shared {folder} again at startup"));
                 }
-                Ok(_) => {}
+                Ok(sharing) => unused_share = Some(sharing),
                 Err(e) => s.share_notice = format!("Could not share {folder} again: {e}"),
             }
         }
+        drop(unused_share);
         emit_status(&app, &shared);
     });
 }
@@ -2762,7 +2785,7 @@ fn sync_settings() -> Result<PathBuf> {
 fn conflicts(out: &str) -> Vec<String> {
     out.lines()
         .filter_map(|l| l.strip_prefix("CONFLICT  "))
-        .filter(|rest| rest.ends_with("(both versions kept)"))
+        .filter(|rest| rest.ends_with("both versions kept)"))
         .filter_map(|rest| rest.rsplit_once("  (").map(|(path, _)| path.to_owned()))
         .collect()
 }
@@ -2784,9 +2807,11 @@ fn sync_status(state: tauri::State<Shared>) -> Value {
         "last": if locked { None } else { s.sync_last.clone() }})
 }
 fn unlocked(shared: &Shared, what: &str) -> Result<()> {
-    if shared.lock().unwrap().lock_now() {
+    let mut s = shared.lock().unwrap();
+    if s.lock_now() {
         return Err(format!("Jalantol is locked. Unlock it to {what}."));
     }
+    s.touch_input();
     Ok(())
 }
 /// Runs `cmd` as the sync page's sync: one at a time, apart from the other
@@ -2860,6 +2885,13 @@ fn run_tracked_sync(shared: &Shared, mut cmd: Command) -> Result<Output> {
     );
     {
         let mut s = shared.lock().unwrap();
+        if s.quitting {
+            s.sync_starting = false;
+            drop(s);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Sync stopped because Jalantol is closing.".into());
+        }
         s.sync = Some(child);
         s.sync_starting = false;
     }
@@ -3664,22 +3696,44 @@ fn monitor(
             }
             probed = Some(Instant::now());
             let body = json!({"op":"tray_summary","device":device});
-            let res = request(port, &key, &body, Duration::from_secs(5)).or_else(|_| {
-                request(
-                    port,
-                    &key,
-                    &json!({"op":"status","device":device}),
-                    Duration::from_secs(5),
-                )
-            });
+            let res = request(port, &key, &body, Duration::from_secs(5))
+                .and_then(|v| {
+                    if v.get("error").is_some() {
+                        Err("fallback".into())
+                    } else {
+                        Ok(v)
+                    }
+                })
+                .or_else(|_| {
+                    request(
+                        port,
+                        &key,
+                        &json!({"op":"status","device":device}),
+                        Duration::from_secs(5),
+                    )
+                });
+            let set_label = |msg: String| {
+                if label.text().ok().as_deref() != Some(msg.as_str()) {
+                    let _ = label.set_text(msg);
+                }
+            };
             match res {
                 Ok(v) => {
                     let alerts = drive_alerts(&v);
-                    let base = format!(
-                        "{} pending · {:.1} MB left · port {port}",
-                        v["count"].as_u64().unwrap_or(0),
-                        v["info"]["remaining"].as_u64().unwrap_or(0) as f64 / 1e6
-                    );
+                    let count = v["count"].as_u64().unwrap_or(0);
+                    let uploading = v["uploading"].as_u64().unwrap_or(0);
+                    let paused = v["paused"].as_bool().unwrap_or(false);
+                    let power = v["power"].as_str().unwrap_or("").trim();
+                    let mb = v["info"]["remaining"].as_u64().unwrap_or(0) as f64 / 1e6;
+                    let base = if paused {
+                        format!("Paused · {count} waiting · port {port}")
+                    } else if !power.is_empty() && count > 0 {
+                        format!("Paused ({power}) · {count} waiting")
+                    } else if uploading > 0 {
+                        format!("Uploading {uploading} · {mb:.1} MB left · port {port}")
+                    } else {
+                        format!("{count} pending · {mb:.1} MB left · port {port}")
+                    };
                     let msg = if alerts > 0 {
                         format!(
                             "{alerts} {} · {base}",
@@ -3688,7 +3742,7 @@ fn monitor(
                     } else {
                         base
                     };
-                    let _ = label.set_text(msg);
+                    set_label(msg);
                     let open_text = if alerts > 0 {
                         format!(
                             "Open Jalantol ({alerts} {})",
@@ -3705,6 +3759,8 @@ fn monitor(
                             "Jalantol Drive · {alerts} {}",
                             if alerts == 1 { "alert" } else { "alerts" }
                         )
+                    } else if uploading > 0 {
+                        format!("Jalantol Drive · Uploading {uploading} ({mb:.1} MB left)")
                     } else {
                         "Jalantol Drive".into()
                     };
@@ -3712,11 +3768,13 @@ fn monitor(
                 }
                 Err(_) => {
                     // Keep the previous alert badge & tooltip across transient timeouts.
-                    let _ = label.set_text("Checking connection…");
+                    set_label("Checking connection…".into());
                 }
             }
         } else {
-            let _ = label.set_text("Open setup to connect");
+            if label.text().ok().as_deref() != Some("Open setup to connect") {
+                let _ = label.set_text("Open setup to connect");
+            }
             if open.text().ok().as_deref() != Some("Open Jalantol") {
                 let _ = open.set_text("Open Jalantol");
             }
@@ -3866,8 +3924,9 @@ fn main() {
                 MenuItem::with_id(app, "progress", "Checking connection…", false, None::<&str>)?;
             let sharing =
                 MenuItem::with_id(app, "share", "Not sharing a folder", false, None::<&str>)?;
+            let lock_item = MenuItem::with_id(app, "lock", "Lock Jalantol", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit and stop agent", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &progress, &sharing, &quit])?;
+            let menu = Menu::with_items(app, &[&show_item, &progress, &sharing, &lock_item, &quit])?;
             let builder = TrayIconBuilder::new()
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/icon.png"
@@ -3937,6 +3996,14 @@ fn main() {
                                 drop(share);
                             }
                         });
+                    }
+                    "lock" => {
+                        let state = app.state::<Shared>().inner();
+                        {
+                            let mut s = state.lock().unwrap();
+                            s.locked = true;
+                        }
+                        emit_status(app, state);
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -4162,8 +4229,8 @@ mod tests {
     }
     #[test]
     fn conflicts_are_read_from_the_sync_output() {
-        let out = "[2026-12-25 10:00:00] Sync started\nGET  a.txt\nCONFLICT  notes/plan  (2).md  (both versions kept)\nCONFLICT  Foto.jpg  (name differs only by case or Unicode form)\nSync: 0 sent, 1 received, 2 conflicts\n";
-        assert_eq!(conflicts(out), ["notes/plan  (2).md"]);
+        let out = "[2026-12-25 10:00:00] Sync started\nGET  a.txt\nCONFLICT  notes/plan  (2).md  (both versions kept)\nCONFLICT  report.txt  (local: 42 B, 2026-12-27 14:00 · remote: 50 B, 2026-12-27 15:00; both versions kept)\nCONFLICT  Foto.jpg  (name differs only by case or Unicode form)\nSync: 0 sent, 1 received, 3 conflicts\n";
+        assert_eq!(conflicts(out), ["notes/plan  (2).md", "report.txt"]);
     }
     #[test]
     fn reads_the_share_banner() {
@@ -4329,6 +4396,16 @@ mod tests {
         assert!(!s.lock_now());
         s.last_input = Some(Instant::now() - Duration::from_secs(SHARE_IDLE_SECONDS));
         assert!(s.lock_now());
+        // Wall-clock elapsed time also triggers lock across OS suspend/sleep.
+        let mut slept = Supervisor {
+            last_input: Some(Instant::now()),
+            last_input_wall: Some(
+                std::time::SystemTime::now() - Duration::from_secs(SHARE_IDLE_SECONDS + 5),
+            ),
+            idle_seconds: SHARE_IDLE_SECONDS,
+            ..Default::default()
+        };
+        assert!(slept.lock_now());
         let mut drive = Supervisor {
             idle_seconds: 120,
             ..Default::default()

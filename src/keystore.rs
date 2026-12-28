@@ -238,14 +238,25 @@ pub fn save(host: &SocketAddrV4, key: &str) -> Result<String> {
 
 /// Removes the key stored for `host`, wherever it is. True if there was one.
 pub fn forget(host: &SocketAddrV4) -> Result<bool> {
-    remember(host, false);
-    let removed = os::forget(host).unwrap_or(false);
+    let os_res = os::forget(host);
     #[cfg(target_os = "linux")]
-    let removed = match file::dir() {
-        Some(dir) => file::forget(&dir, host)? || removed,
-        None => removed,
+    let file_removed = match file::dir() {
+        Some(dir) => file::forget(&dir, host)?,
+        None => false,
     };
-    Ok(removed)
+    #[cfg(not(target_os = "linux"))]
+    let file_removed = false;
+    match os_res {
+        Ok(os_removed) => {
+            remember(host, false);
+            Ok(os_removed || file_removed)
+        }
+        Err(_) if file_removed => {
+            remember(host, false);
+            Ok(true)
+        }
+        Err(e) => Err(e.context("could not remove key from OS keyring")),
+    }
 }
 
 #[cfg(test)]

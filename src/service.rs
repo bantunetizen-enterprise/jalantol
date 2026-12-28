@@ -636,7 +636,7 @@ fn print_key(key: &str, fresh: bool, name: &str) {
     }
 }
 
-fn linux_status(name: &str, show_key: bool) -> Result<()> {
+fn linux_status(name: &str, show_key: bool, json_out: bool) -> Result<()> {
     let p = paths(name)?;
     let service = format!("jalantol-{name}");
     let Ok(unit) = fs::read_to_string(&p.unit) else {
@@ -645,16 +645,36 @@ fn linux_status(name: &str, show_key: bool) -> Result<()> {
         );
     };
     let user = std::env::var("USER").unwrap_or_default();
+    let folder = shared_folder(&unit);
+    let active = query("systemctl", &["--user", "is-active", &service]);
+    let enabled = query("systemctl", &["--user", "is-enabled", &service]);
+    let linger = query("loginctl", &["show-user", &user, "-p", "Linger", "--value"]);
+    let (bind, port) = unit_endpoint(&unit);
+    let probe = probe_listening(bind, port);
+    let key = read_key(&p.env);
+    if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "name": name,
+                "service": format!("{service}.service"),
+                "folder": folder,
+                "state": format!("{active} ({enabled})"),
+                "runs_logged_out": linger == "yes",
+                "port": port,
+                "url": probe.as_ref().map(|(u, _)| u.as_str()),
+                "listening": probe.as_ref().is_some_and(|(_, ok)| *ok),
+                "fingerprint": key.as_deref().map(fingerprint),
+                "key": show_key.then_some(key).flatten(),
+            })
+        );
+        return Ok(());
+    }
     println!("Service: {service}.service");
-    if let Some(folder) = shared_folder(&unit) {
+    if let Some(folder) = folder {
         println!("Folder: {folder}");
     }
-    println!(
-        "State: {} ({})",
-        query("systemctl", &["--user", "is-active", &service]),
-        query("systemctl", &["--user", "is-enabled", &service])
-    );
-    let linger = query("loginctl", &["show-user", &user, "-p", "Linger", "--value"]);
+    println!("State: {active} ({enabled})");
     println!(
         "Runs while logged out: {}",
         if linger == "yes" {
@@ -663,13 +683,12 @@ fn linux_status(name: &str, show_key: bool) -> Result<()> {
             "no (run: loginctl enable-linger)"
         }
     );
-    let (bind, port) = unit_endpoint(&unit);
-    match probe_listening(bind, port) {
+    match probe {
         Some((url, true)) => println!("Listening: yes ({url})"),
         Some((url, false)) => println!("Listening: no ({url})"),
         None => println!("Listening: no (Tailscale IPv4 unavailable)"),
     }
-    match read_key(&p.env) {
+    match key {
         Some(key) if show_key => println!("Access key: {key}"),
         Some(key) => println!("Access key fingerprint: {}", fingerprint(&key)),
         None => println!("Access key: missing from {}", p.env.display()),
@@ -764,11 +783,11 @@ pub fn install(
     Ok(())
 }
 
-pub fn status(name: &str, show_key: bool) -> Result<()> {
+pub fn status(name: &str, show_key: bool, json_out: bool) -> Result<()> {
     supported()?;
     check_name(name)?;
     if cfg!(target_os = "linux") {
-        return linux_status(name, show_key);
+        return linux_status(name, show_key, json_out);
     }
     let f = files(name)?;
     let about: About = fs::read(&f.about)
@@ -779,21 +798,18 @@ pub fn status(name: &str, show_key: bool) -> Result<()> {
                 "no service named {name}. Set one up with `jalantol service install FOLDER --name {name}`"
             )
         })?;
-    if cfg!(windows) {
+    let (service_label, state) = if cfg!(windows) {
         let task = task_name(name);
-        println!("Service: {task} (Task Scheduler)");
-        println!("Folder: {}", about.folder.display());
         let text =
             crate::schedule::schtasks(&["/Query", "/TN", &task, "/FO", "LIST"]).unwrap_or_default();
         let state = text
             .lines()
             .find_map(|l| l.trim().strip_prefix("Status:"))
-            .map_or("missing from Task Scheduler (install it again)", str::trim);
-        println!("State: {state}");
+            .map_or("missing from Task Scheduler (install it again)", str::trim)
+            .to_owned();
+        (format!("{task} (Task Scheduler)"), state)
     } else {
         let label = label(name);
-        println!("Service: {label} (launchd)");
-        println!("Folder: {}", about.folder.display());
         let target = format!("{}/{label}", crate::schedule::unix::domain());
         let state = match crate::schedule::unix::run("launchctl", &["print", &target]) {
             Ok(text) => text
@@ -804,27 +820,49 @@ pub fn status(name: &str, show_key: bool) -> Result<()> {
                 .to_owned(),
             Err(_) => "not loaded (log in at the Mac, or install it again)".into(),
         };
-        println!("State: {state}");
-    }
-    println!("Runs while logged out: no, only while you are signed in");
-    let listening = match probe_listening(about.bind, about.port) {
-        Some((url, true)) => {
-            println!("Listening: yes ({url})");
-            true
-        }
-        Some((url, false)) => {
-            println!("Listening: no ({url})");
-            false
-        }
-        None => {
-            println!("Listening: no (Tailscale IPv4 unavailable)");
-            false
-        }
+        (format!("{label} (launchd)"), state)
     };
-    if !listening && let Some(err) = last_log_error(&f.log) {
+    let probe = probe_listening(about.bind, about.port);
+    let listening = probe.as_ref().is_some_and(|(_, ok)| *ok);
+    let last_err = if !listening {
+        last_log_error(&f.log)
+    } else {
+        None
+    };
+    let key = read_key_file(&f.key);
+    if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "name": name,
+                "service": service_label,
+                "folder": crate::server::shown(&about.folder),
+                "state": state,
+                "runs_logged_out": false,
+                "port": about.port,
+                "url": probe.as_ref().map(|(u, _)| u.as_str()),
+                "listening": listening,
+                "last_log_error": last_err,
+                "fingerprint": key.as_deref().map(fingerprint),
+                "key": show_key.then_some(key).flatten(),
+                "log": f.log.display().to_string(),
+            })
+        );
+        return Ok(());
+    }
+    println!("Service: {service_label}");
+    println!("Folder: {}", about.folder.display());
+    println!("State: {state}");
+    println!("Runs while logged out: no, only while you are signed in");
+    match probe {
+        Some((url, true)) => println!("Listening: yes ({url})"),
+        Some((url, false)) => println!("Listening: no ({url})"),
+        None => println!("Listening: no (Tailscale IPv4 unavailable)"),
+    }
+    if let Some(err) = last_err {
         println!("Last log error: {err}");
     }
-    match read_key_file(&f.key) {
+    match key {
         Some(key) if show_key => println!("Access key: {key}"),
         Some(key) => println!("Access key fingerprint: {}", fingerprint(&key)),
         None => println!("Access key: missing from {}", f.key.display()),

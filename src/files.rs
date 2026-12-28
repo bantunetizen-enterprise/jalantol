@@ -490,17 +490,15 @@ impl HashCache {
             return Ok(());
         }
         #[derive(Serialize)]
-        struct CacheFileRef<'a> {
+        struct CacheFile {
             v: u32,
-            entries: &'a HashMap<String, Cached>,
+            entries: HashMap<String, Cached>,
         }
-        let bytes = {
-            let map = self.map();
-            serde_json::to_vec(&CacheFileRef {
-                v: 1,
-                entries: &map,
-            })?
-        };
+        let snapshot = self.map().clone();
+        let bytes = serde_json::to_vec(&CacheFile {
+            v: 1,
+            entries: snapshot,
+        })?;
         durable_write(file, &bytes).inspect_err(|_| self.dirty.store(true, Ordering::Release))
     }
 }
@@ -1064,18 +1062,28 @@ pub fn merkle<'a>(
     for dir in dirs {
         let mut hasher = Sha256::new();
         for (name, child) in &children[dir] {
-            let (kind, hash) = match child {
-                Child::File(hash) => ("f", (*hash).to_owned()),
-                Child::Dir => {
-                    let path = if dir.is_empty() {
-                        (*name).to_owned()
-                    } else {
-                        format!("{dir}/{name}")
-                    };
-                    ("d", out.get(&path).cloned().unwrap_or_default())
+            match child {
+                Child::File(hash) => {
+                    hasher.update(b"f\0");
+                    hasher.update(name.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(hash.as_bytes());
+                    hasher.update(b"\n");
                 }
-            };
-            hasher.update(format!("{kind}\0{name}\0{hash}\n"));
+                Child::Dir => {
+                    let hash = if dir.is_empty() {
+                        out.get(*name).map_or("", String::as_str)
+                    } else {
+                        let path = format!("{dir}/{name}");
+                        out.get(&path).map_or("", String::as_str)
+                    };
+                    hasher.update(b"d\0");
+                    hasher.update(name.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(hash.as_bytes());
+                    hasher.update(b"\n");
+                }
+            }
         }
         out.insert(dir.to_owned(), hex::encode(hasher.finalize()));
     }
@@ -1722,6 +1730,18 @@ const PART_MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
 /// Best-effort removal of abandoned staging files older than `max_age` (part
 /// files: [`PART_MAX_AGE`]), within a time budget. Returns how many were removed.
 pub fn sweep_temps(source: &Source, root: &Path, max_age: Duration, budget: Duration) -> usize {
+    sweep_temps_filtered(source, root, max_age, budget, None)
+}
+
+/// Like [`sweep_temps`], but skips directories matched by `ignore` so sync does
+/// not descend into `node_modules/`, `target/`, etc.
+pub fn sweep_temps_filtered(
+    source: &Source,
+    root: &Path,
+    max_age: Duration,
+    budget: Duration,
+    ignore: Option<&IgnoreRules>,
+) -> usize {
     let start = Instant::now();
     let mut removed = 0;
     let mut folders = vec![String::new()];
@@ -1783,7 +1803,7 @@ pub fn sweep_temps(source: &Source, root: &Path, max_age: Duration, budget: Dura
                 format!("{dir}/{name}")
             };
             if is_dir {
-                if portable(&name) {
+                if portable(&name) && !ignore.is_some_and(|r| r.is_ignored(&rel, true)) {
                     folders.push(rel);
                 }
             } else if (is_temp_name(&name) || name == ".jalantol-sync.lock")

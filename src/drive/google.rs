@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const FIELDS: &str = "id,size,sha256Checksum,trashed,parents,name,appProperties";
@@ -21,7 +21,7 @@ pub enum Ack {
 pub struct Google {
     http: Client,
     creds: Mutex<Option<auth::Credentials>>,
-    token: Mutex<(String, Instant)>,
+    token: Mutex<(zeroize::Zeroizing<String>, Instant, SystemTime)>,
     base: String,
     folders: Mutex<std::collections::HashMap<String, String>>,
     /// Held while a folder missing from the cache is looked up and created, so
@@ -88,7 +88,11 @@ impl Google {
         Ok(Self {
             http: auth::http()?,
             creds: Mutex::new(Some(creds)),
-            token: Mutex::new((String::new(), Instant::now())),
+            token: Mutex::new((
+                zeroize::Zeroizing::new(String::new()),
+                Instant::now(),
+                SystemTime::UNIX_EPOCH,
+            )),
             base: "https://www.googleapis.com".into(),
             folders: Mutex::default(),
             creating: Mutex::default(),
@@ -102,7 +106,11 @@ impl Google {
         Self {
             http: auth::http().unwrap(),
             creds: Mutex::new(None),
-            token: Mutex::new(("test".into(), Instant::now() + Duration::from_secs(3600))),
+            token: Mutex::new((
+                zeroize::Zeroizing::new("test".into()),
+                Instant::now() + Duration::from_secs(3600),
+                SystemTime::now() + Duration::from_secs(3600),
+            )),
             base,
             folders: Mutex::default(),
             creating: Mutex::default(),
@@ -131,23 +139,43 @@ impl Google {
         self.forget_folders();
         Ok(())
     }
-    fn request(&self, req: RequestBuilder) -> Result<Response> {
+    fn access_token(&self, force_refresh: bool) -> Result<zeroize::Zeroizing<String>> {
         let mut cache = self.token.lock().unwrap();
-        if Instant::now() >= cache.1 {
-            cache.0 = self
-                .creds
-                .lock()
-                .unwrap()
-                .as_ref()
-                .context("missing account")?
-                .refresh()?;
-            cache.1 = Instant::now() + Duration::from_secs(3200);
+        let expired = force_refresh
+            || cache.0.is_empty()
+            || Instant::now() >= cache.1
+            || SystemTime::now() >= cache.2;
+        if expired {
+            cache.0 = zeroize::Zeroizing::new(
+                self.creds
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .context("missing account")?
+                    .refresh()?,
+            );
+            let ttl = Duration::from_secs(3200);
+            cache.1 = Instant::now() + ttl;
+            cache.2 = SystemTime::now() + ttl;
         }
-        let req = req.bearer_auth(&cache.0);
-        drop(cache);
-        let res = req.send().map_err(io_error)?;
+        Ok(cache.0.clone())
+    }
+    fn request(&self, req: RequestBuilder) -> Result<Response> {
+        let retry_req = req.try_clone();
+        let tok = self.access_token(false)?;
+        let res = req.bearer_auth(tok.as_str()).send().map_err(io_error)?;
         if res.status() == StatusCode::UNAUTHORIZED {
-            self.token.lock().unwrap().1 = Instant::now()
+            {
+                let mut cache = self.token.lock().unwrap();
+                cache.1 = Instant::now();
+                cache.2 = SystemTime::UNIX_EPOCH;
+            }
+            if self.creds.lock().unwrap().is_some()
+                && let Some(req2) = retry_req
+                && let Ok(tok2) = self.access_token(true)
+            {
+                return req2.bearer_auth(tok2.as_str()).send().map_err(io_error);
+            }
         }
         Ok(res)
     }

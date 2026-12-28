@@ -116,7 +116,7 @@ impl RateLimiter {
         let elapsed = now.duration_since(guard.1).as_secs_f64();
         guard.0 = (guard.0 + elapsed * self.bytes_per_sec).min(self.burst);
         guard.1 = now;
-        guard.0 -= bytes as f64;
+        guard.0 = (guard.0 - bytes as f64).max(-self.bytes_per_sec * 5.0);
         if guard.0 < 0.0 {
             Duration::from_secs_f64((-guard.0 / self.bytes_per_sec).min(5.0))
         } else {
@@ -226,6 +226,7 @@ struct Share {
     media_tickets: std::sync::Mutex<HashMap<String, MediaTicket>>,
     guest_tickets: std::sync::Mutex<HashMap<String, GuestTicket>>,
     events: broadcast::Sender<String>,
+    sse_slots: Arc<Semaphore>,
     shutdown: Arc<tokio::sync::Notify>,
     limiter: Option<Arc<RateLimiter>>,
     idle: Duration,
@@ -333,6 +334,7 @@ pub async fn serve(
         media_tickets: Default::default(),
         guest_tickets: Default::default(),
         events: broadcast::channel(64).0,
+        sse_slots: Arc::new(Semaphore::new(32)),
         shutdown: Arc::new(tokio::sync::Notify::new()),
         limiter: opts.rate_limit.map(|bps| Arc::new(RateLimiter::new(bps))),
         idle: Duration::from_secs(idle),
@@ -355,8 +357,46 @@ pub async fn serve(
     } else {
         format!("jalantol ls {cli_host}  |  jalantol sync {cli_host} <folder>")
     };
+    let mut extras = Vec::new();
+    if let Some(n) = max_dl {
+        if n == 1 {
+            extras.push("stops after 1 download".to_owned());
+        } else {
+            extras.push(format!("stops after {n} downloads"));
+        }
+    }
+    if let Some(exp) = opts.expires_at {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let rem = exp.saturating_sub(now);
+        if rem > 0 {
+            let label = if rem >= 3600 {
+                let h = rem / 3600;
+                let m = (rem % 3600).div_ceil(60);
+                if m > 0 {
+                    format!("{h}h {m}m")
+                } else {
+                    format!("{h}h")
+                }
+            } else if rem >= 60 {
+                format!("{}m", rem.div_ceil(60))
+            } else {
+                format!("{rem}s")
+            };
+            extras.push(format!("stops in {label}"));
+        }
+    }
+    if let Some(bps) = opts.rate_limit {
+        extras.push(format!("limit {}/s", crate::client::size(bps)));
+    }
+    let mode_line = if extras.is_empty() {
+        mode.to_owned()
+    } else {
+        format!("{mode} · {}", extras.join(" · "))
+    };
     println!(
-        "Jalantol  |  {mode}\nFolder: {}\nOpen: http://{}/\nAccess key: {key}\nClient: {client_hint}{local_hint}\nPress Ctrl+C to stop.",
+        "Jalantol  |  {mode_line}\nFolder: {}\nOpen: http://{}/\nAccess key: {key}\nClient: {client_hint}{local_hint}\nPress Ctrl+C to stop.",
         shown(&state.root),
         state.host,
     );
@@ -645,6 +685,8 @@ struct Params {
     bytes: Option<usize>,
     /// Inline preview flag for `GET /g/{ticket}?inline=1` (or `true`).
     inline: Option<String>,
+    /// Bypass server HashCache to re-hash files from disk (used by `jalantol verify`).
+    fresh: bool,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -709,14 +751,15 @@ async fn ping(Query(q): Query<Params>) -> Response {
 }
 
 /// Authenticated Server-Sent Events stream for live folder & stats updates.
-async fn share_events(State(s): State<Shared>) -> Response {
+async fn share_events(State(s): State<Shared>) -> Result<Response, Failure> {
+    let permit = s.sse_slots.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let mut rx = s.events.subscribe();
     let shutdown = s.shutdown.clone();
     let (tx, stream_rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(16);
     tokio::spawn(async move {
+        let _permit = permit;
         if tx
-            .send(Ok(Bytes::from_static(b": connected\n\n")))
-            .await
+            .try_send(Ok(Bytes::from_static(b": connected\n\n")))
             .is_err()
         {
             return;
@@ -729,21 +772,20 @@ async fn share_events(State(s): State<Shared>) -> Response {
                 () = tx.closed() => break,
                 () = shutdown.notified() => break,
                 _ = ping.tick() => {
-                    if tx.send(Ok(Bytes::from_static(b": ping\n\n"))).await.is_err() {
+                    if tx.try_send(Ok(Bytes::from_static(b": ping\n\n"))).is_err() {
                         break;
                     }
                 }
                 msg = rx.recv() => match msg {
                     Ok(payload) => {
                         let frame = format!("data: {payload}\n\n");
-                        if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                        if tx.try_send(Ok(Bytes::from(frame))).is_err() {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if tx
-                            .send(Ok(Bytes::from_static(b"data: {\"kind\":\"refresh\"}\n\n")))
-                            .await
+                            .try_send(Ok(Bytes::from_static(b"data: {\"kind\":\"refresh\"}\n\n")))
                             .is_err()
                         {
                             break;
@@ -754,14 +796,14 @@ async fn share_events(State(s): State<Shared>) -> Response {
             }
         }
     });
-    Response::builder()
+    Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache, no-store")
         .body(Body::from_stream(
             tokio_stream::wrappers::ReceiverStream::new(stream_rx),
         ))
-        .unwrap()
+        .unwrap())
 }
 
 async fn list(
@@ -797,19 +839,13 @@ async fn list(
             return web::page(&s, &q);
         }
         let source = files::Source::Confined(&s.dir);
+        let cache = (!q.fresh).then_some(&s.cache);
         let listing = if q.tree {
-            files::tree(&source, &s.root, &q.path, s.write, Some(&s.cache))
+            files::tree(&source, &s.root, &q.path, s.write, cache)
         } else {
-            files::list_from(
-                &source,
-                &s.root,
-                &q.path,
-                q.recursive,
-                s.write,
-                Some(&s.cache),
-            )
+            files::list_from(&source, &s.root, &q.path, q.recursive, s.write, cache)
         };
-        if heavy && q.path.is_empty() {
+        if !q.fresh && heavy && q.path.is_empty() {
             let _ = s.cache.save();
         }
         listing
@@ -1343,7 +1379,9 @@ fn pump_limited(
     };
     while left > 0 {
         let want = left.min(chunk_cap) as usize;
-        let mut chunk = Vec::with_capacity(want);
+        // +32 spare capacity avoids `default_read_to_end` reserving & doubling the
+        // 512 KiB Vec right before observing EOF on `Take`.
+        let mut chunk = Vec::with_capacity(want + 32);
         match file.by_ref().take(want as u64).read_to_end(&mut chunk) {
             Ok(0) => {
                 send(Err(io::Error::new(
@@ -1735,13 +1773,20 @@ async fn prepare(s: &Shared, q: &Params, incoming: u64) -> Result<files::Anchor,
     let (s, rel, replace) = (s.clone(), q.path.clone(), q.old.is_some());
     blocking(move || {
         let dest = files::resolve(&s.root, &rel).map_err(|_| INVALID)?;
-        let at = files::Anchor::new(&s.dir, &rel, true).map_err(|_| INVALID)?;
-        let exists = at.exists().map_err(|_| IO_ERROR)?;
-        if exists != replace {
-            return Err(CONFLICT);
-        }
         if space_for(&dest) < incoming.saturating_add(1 << 20) {
             return Err(NO_SPACE);
+        }
+        // For replacements, do not create missing parent directories only to return CONFLICT.
+        if replace {
+            let at = files::Anchor::new(&s.dir, &rel, false).map_err(|_| CONFLICT)?;
+            if !at.exists().map_err(|_| IO_ERROR)? {
+                return Err(CONFLICT);
+            }
+            return Ok(at);
+        }
+        let at = files::Anchor::new(&s.dir, &rel, true).map_err(|_| INVALID)?;
+        if at.exists().map_err(|_| IO_ERROR)? {
+            return Err(CONFLICT);
         }
         Ok(at)
     })

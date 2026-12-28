@@ -1,7 +1,7 @@
 // Minimal offline QR code SVG encoder (ISO/IEC 18004, Versions 1-4, ECC-L,
 // Byte mode). Encodes share URLs locally without any external dependency.
 "use strict";
-window.qrSvg = function qrSvg(text) {
+window.qrSvg = function qrSvg(text, label = "QR code for share address") {
   const bytes = Array.from(new TextEncoder().encode(text));
   // [version, size, dataCodewords, ecCodewords, alignmentCenter] (all single-block ECC-L)
   const specs = [
@@ -111,5 +111,6 @@ window.qrSvg = function qrSvg(text) {
   const q = 4, total = n + q * 2;
   let path = "";
   for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (m[r][c]) path += `M${c + q},${r + q}h1v1h-1z`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" width="168" height="168" role="img" aria-label="QR code for share address"><rect width="${total}" height="${total}" fill="#fff"/><path d="${path}" fill="#111"/></svg>`;
+  const safeLabel = String(label || "QR code").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" width="168" height="168" role="img" aria-label="${safeLabel}"><rect width="${total}" height="${total}" fill="#fff"/><path d="${path}" fill="#111"/></svg>`;
 };

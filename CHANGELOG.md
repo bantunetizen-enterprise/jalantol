@@ -7,6 +7,16 @@ Release notes for each tagged version. Older releases are described on the
 
 ### Security, leaks & reliability
 
+- Fixed Web Share logout (`forget()`) re-writing private audio paths into
+  `sessionStorage`, added wall-clock sleep-safe auto-lock in Desktop
+  (`Supervisor::lock_now`) and Drive OAuth (`Google::request` with automatic
+  `401` token refresh + retry), switched SSE `/events` to non-blocking
+  `try_send()` with a 32-tab permit cap, clamped `RateLimiter` negative debt,
+  protected active `.jalantol-sync.lock` via `files::Live`, prevented `prepare()`
+  from creating empty parent directories on rejected uploads, hardened
+  `keystore::forget`, `peer_tls` Windows ACL ordering, kit temp DB staging,
+  Desktop shutdown process/mutex races, `tailscale_devices` pipe draining,
+  `awake::Keeper` overlap, and lock-screen DOM/closure cleanup.
 - Hardened `POST /archive` with path deduplication, ancestor-folder folding, a
   `10,000`-path / `200,000`-entry cap, and non-blocking error reporting so
   stalled ZIP clients can never wedge server archive slots or blocking threads.
@@ -51,6 +61,20 @@ Release notes for each tagged version. Older releases are described on the
 
 ### Performance & system design
 
+- Eliminated `pump_limited()`'s 512 KiB `Vec` realloc per chunk, buffered CLI
+  uploads with `256 KiB` `BufReader`s, made `sync` temp sweeping respect
+  `.jalantolignore`/`--exclude-junk`, removed per-file heap allocations in
+  `merkle()`, offloaded `HashCache::save()` serialization off the mutex,
+  bounded `devices::probe_shares` to 32 workers, skipped healthy
+  `ready_snapshots` in Drive `compact()` `discard_scans`, deduplicated Drive
+  `audit()` metadata fetches + batched DB writes, read `backlog` directly in
+  `tray_summary`, and cached `Intl.DateTimeFormat` + memoized `storagePanel()`
+  in the Drive dashboard.
+- Added `jalantol get --replace`, true end-to-end `jalantol verify` (`?fresh=true`),
+  rich `(local · remote)` size/timestamp details on `--two-way` conflicts,
+  `jalantol ls --sort name|size|modified` + totals, `trash list` total size,
+  trimmed `JALANTOL_TOKEN` whitespace, `doctor --check`, `--json` on
+  `key list` / `service status`, and active flags in the `serve` banner.
 - Eliminated intermediate 512 KiB `memcpy` allocations in `pump_limited()`,
   parallelized TCP port probes in `service::installed()`, added Drive SQLite
   schema v6 (`j_marker` partial index, dropped redundant `remote` index),
@@ -87,6 +111,15 @@ Release notes for each tagged version. Older releases are described on the
 
 ### Web share UI, voice & audio
 
+- Hardened Voice Note recording (`AudioContext.resume()`, final Opus packet
+  flush, and 3s silent-mic detector), added **Audio A–B Loop**, **Video Grab
+  Frame (PNG)**, **clickable CSV column sorting**, **bulk "Upload all N as
+  numbered copies"** for multi-file conflicts, `Ctrl/Cmd+F` auto-routing to
+  `Find in file…`, click-to-expand `#miniTitle`, live upload `%` in tab title,
+  mobile Mini-Player wrapping + Sleep active highlight, dark-mode badge/warning
+  variants, Desktop Sync inline word-diff highlights + preserved "Keep both"
+  toast, Drive Activity log **"Warnings only"** filter, real error surfacing in
+  `connect_google`/`unlock`, and smarter Desktop tray status + **"Lock Jalantol"**.
 - Added pure DOM **Markdown preview** (`Formatted / Raw` for `.md`), **Pretty
   JSON** formatting for `.json`, **Find in file…** text search with match
   highlighting, **Photo Slideshow** (`4s`) + `R` / `+` / `-` / `0` preview

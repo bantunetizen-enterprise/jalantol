@@ -14,10 +14,12 @@ const waveCache = new Map();
 let sseAbort = null;
 const canRecordVoice = () => !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
-const WAVE_MAX_BYTES = 8 * 1024 * 1024;
+const WAVE_MAX_BYTES = 4 * 1024 * 1024;
+const SUBTLE_HASH_MAX = 32 * 1024 * 1024;
 const SMALL_UPLOAD_BYTES = 256 * 1024;
 const SMALL_UPLOAD_CONC = 4;
 const POS_KEY = 'jtAudioPos';
+const BASE_TITLE = document.title;
 function applyShareAppearance() {
   const theme = localStorage.jtShareTheme || 'system';
   document.documentElement.dataset.theme = theme === 'system' ? '' : theme;
@@ -53,7 +55,7 @@ function loadAudioPositions() {
   try { return JSON.parse(sessionStorage.getItem(POS_KEY) || '{}'); } catch { return {}; }
 }
 function saveAudioPosition(path, time, dur) {
-  if (!path || !Number.isFinite(dur) || dur < 120) return;
+  if (!key || !path || !Number.isFinite(dur) || dur < 120) return;
   try {
     const map = loadAudioPositions();
     if (time < 5 || time > dur - 8) delete map[path];
@@ -271,7 +273,6 @@ function forget() {
   lastListEtag = { query: '', etag: '' };
   lastRenderedQuery = '';
   waveCache.clear();
-  try { sessionStorage.removeItem(POS_KEY); localStorage.removeItem(POS_KEY); } catch {}
   for (const x of activeXhrs) { try { x.abort(); } catch {} }
   activeXhrs.clear();
   active?.abort();
@@ -279,6 +280,8 @@ function forget() {
   closeMiniPlayer();
   stopVoiceRecording(true);
   clearThumbs();
+  try { sessionStorage.removeItem(POS_KEY); localStorage.removeItem(POS_KEY); } catch {}
+  document.title = BASE_TITLE;
   if (el('noteModal')?.open) el('noteModal').close();
   picked.clear();
   sentThisSession.length = 0;
@@ -366,10 +369,12 @@ function render(data) {
   const nav = el('crumbs');
   nav.replaceChildren();
   const parts = current ? current.split('/') : [];
-  ['Home', ...parts].forEach((part, index) => {
+  const crumbs = ['Home', ...parts];
+  crumbs.forEach((part, index) => {
     const button = document.createElement('button');
     button.textContent = part;
     const targetPath = parts.slice(0, index).join('/');
+    if (index === crumbs.length - 1) button.setAttribute('aria-current', 'page');
     button.onclick = () => browse(targetPath);
     if (data.write) bindDropTarget(button, targetPath);
     if (index) nav.append(' / ');
@@ -634,6 +639,14 @@ if (el('miniSleep')) {
     }
   };
 }
+if (el('miniTitle')) {
+  el('miniTitle').title = 'Click to open full audio preview';
+  el('miniTitle').onclick = () => {
+    if (!miniCurrentPath || !listing?.entries) return;
+    const f = listing.entries.find(e => e.path === miniCurrentPath);
+    if (f) openPreview(f, 'audio');
+  };
+}
 if (el('miniPrev')) el('miniPrev').onclick = () => stepMini(-1);
 if (el('miniNext')) el('miniNext').onclick = () => stepMini(1);
 if (el('miniClose')) el('miniClose').onclick = closeMiniPlayer;
@@ -704,6 +717,67 @@ function buildMediaControls(mediaEl, fileName, streamUrl, allowMini, filePath = 
       el('noteText').focus();
     }));
   }
+  if (allowMini) {
+    let loopA = null, loopB = null;
+    const abBtn = mk('A–B', () => {
+      if (loopA === null) {
+        loopA = mediaEl.currentTime || 0;
+        abBtn.textContent = `A ${fmtClock(loopA)}–…`;
+        abBtn.classList.add('active');
+        flashStatus(`Loop start A set at ${fmtClock(loopA)} — click again to set B.`);
+      } else if (loopB === null) {
+        const cur = mediaEl.currentTime || 0;
+        if (cur <= loopA + 0.5) {
+          flashStatus('Move past point A before setting point B.', 3000);
+          return;
+        }
+        loopB = cur;
+        abBtn.textContent = `${fmtClock(loopA)}–${fmtClock(loopB)}`;
+        mediaEl.currentTime = loopA;
+        flashStatus(`Looping ${fmtClock(loopA)} → ${fmtClock(loopB)}.`);
+      } else {
+        loopA = loopB = null;
+        abBtn.textContent = 'A–B';
+        abBtn.classList.remove('active');
+        flashStatus('A–B loop cleared.');
+      }
+    });
+    abBtn.title = 'Set an A–B repeat loop for transcription or practice';
+    mediaEl.addEventListener('timeupdate', () => {
+      if (loopA !== null && loopB !== null && mediaEl.currentTime >= loopB) {
+        mediaEl.currentTime = loopA;
+      }
+    });
+    bar.append(abBtn);
+  } else {
+    const grabBtn = mk('Grab frame', async () => {
+      const vw = mediaEl.videoWidth, vh = mediaEl.videoHeight;
+      if (!vw || !vh) { flashStatus('Wait for video frame to load first.', 3000); return; }
+      try {
+        const c = document.createElement('canvas');
+        c.width = vw; c.height = vh;
+        c.getContext('2d').drawImage(mediaEl, 0, 0, vw, vh);
+        const blob = await new Promise(res => c.toBlob(res, 'image/png'));
+        if (!blob) throw new Error('encode failed');
+        if (navigator.clipboard?.write && window.ClipboardItem) {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          flashStatus(`Frame at ${fmtClock(mediaEl.currentTime)} copied to clipboard.`);
+        } else {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `frame-${fmtClock(mediaEl.currentTime).replace(/:/g, '')}.png`;
+          document.body.append(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 15000);
+          flashStatus('Saved video frame PNG.');
+        }
+      } catch {
+        flashStatus('Could not capture frame from this video.', 3500);
+      }
+    });
+    grabBtn.title = 'Copy or save the current video frame as PNG';
+    bar.append(grabBtn);
+  }
   if (allowMini && streamUrl && el('miniPlayer') && el('miniAudio')) {
     bar.append(mk('Play in bar', () => {
       const pos = mediaEl.currentTime || 0;
@@ -756,7 +830,7 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
   container.append(canvas);
   const g = canvas.getContext('2d');
   let peaks = waveCache.get(cacheKey) || null;
-  let lastDrawPx = -1, lastTheme = '';
+  let lastDrawPx = -1, lastTheme = '', cachedAccent = '#096848', cachedTrack = '#cdd7d2';
   const renderWave = (force = false) => {
     if (!peaks || !canvas.isConnected) return;
     const pct = audioEl.duration ? Math.min(1, Math.max(0, audioEl.currentTime / audioEl.duration)) : 0;
@@ -764,17 +838,19 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
     const theme = document.documentElement.dataset.theme || '';
     if (!force && px === lastDrawPx && theme === lastTheme) return;
     lastDrawPx = px;
-    lastTheme = theme;
-    const cs = getComputedStyle(document.documentElement);
-    const accent = cs.getPropertyValue('--accent').trim() || '#096848';
-    const track = cs.getPropertyValue('--line').trim() || '#cdd7d2';
+    if (theme !== lastTheme) {
+      lastTheme = theme;
+      const cs = getComputedStyle(document.documentElement);
+      cachedAccent = cs.getPropertyValue('--accent').trim() || '#096848';
+      cachedTrack = cs.getPropertyValue('--line').trim() || '#cdd7d2';
+    }
     canvas.hidden = false;
     g.clearRect(0, 0, canvas.width, canvas.height);
     canvas.setAttribute('aria-valuenow', String(Math.round(pct * 100)));
     const w = canvas.width / peaks.length;
     for (let i = 0; i < peaks.length; i++) {
       const h = Math.max(4, peaks[i] * (canvas.height - 8));
-      g.fillStyle = (i / peaks.length) <= pct ? accent : track;
+      g.fillStyle = (i / peaks.length) <= pct ? cachedAccent : cachedTrack;
       g.fillRect(i * w + 1, (canvas.height - h) / 2, Math.max(2, w - 2), h);
     }
   };
@@ -799,6 +875,24 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
     return canvas;
   }
   (async () => {
+    // Let <audio> buffer first so waveform decode does not compete with playback startup.
+    if (audioEl.readyState < 3) {
+      await new Promise(done => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(t);
+          audioEl.removeEventListener('canplay', finish);
+          signal?.removeEventListener('abort', finish);
+          done();
+        };
+        const t = setTimeout(finish, 800);
+        audioEl.addEventListener('canplay', finish, { once: true });
+        signal?.addEventListener('abort', finish, { once: true });
+      });
+    }
+    if (signal?.aborted || !canvas.isConnected) { canvas.remove(); return; }
     try {
       const res = await fetch(streamUrl, { signal });
       if (!res.ok || signal?.aborted) { canvas.remove(); return; }
@@ -844,7 +938,7 @@ function attachAudioVisualizer(audioEl, container) {
   canvas.height = 48;
   container.append(canvas);
   const g = canvas.getContext('2d');
-  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
+  let vizTheme = '', accent = '#096848';
   let ctx = null, analyser = null, data = null, hp = null, presence = null, comp = null, raf = 0, alive = true, boostWanted = false;
   const applyBoost = () => {
     if (!ctx || !hp || !presence || !comp) return;
@@ -879,6 +973,11 @@ function attachAudioVisualizer(audioEl, container) {
   };
   const drawFrame = () => {
     if (!alive || !analyser || !data || audioEl.paused || document.hidden) { raf = 0; return; }
+    const curTheme = document.documentElement.dataset.theme || '';
+    if (curTheme !== vizTheme) {
+      vizTheme = curTheme;
+      accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
+    }
     analyser.getByteFrequencyData(data);
     g.clearRect(0, 0, canvas.width, canvas.height);
     const bars = 40, step = Math.max(1, Math.floor(data.length / bars));
@@ -1118,7 +1217,7 @@ async function createGuestLink(file, fileName, maxDownloads = null, replacePrev 
     const box = el('guestQrBox');
     if (!box) return;
     box.replaceChildren();
-    const svg = typeof window.qrSvg === 'function' ? window.qrSvg(link) : '';
+    const svg = typeof window.qrSvg === 'function' ? window.qrSvg(link, 'QR code for single-file share link') : '';
     if (svg) {
       const qrWrap = document.createElement('div');
       qrWrap.className = 'qr-svg';
@@ -1443,22 +1542,49 @@ function attachFindInPre(pre, rawText, actions) {
           tbl.className = 'csv-table';
           const thead = document.createElement('thead');
           const hr = document.createElement('tr');
-          for (const h of csvRows[0]) {
-            const th = document.createElement('th');
-            th.textContent = h;
-            hr.append(th);
-          }
-          thead.append(hr);
           const tbody = document.createElement('tbody');
-          for (let r = 1; r < csvRows.length; r++) {
-            const tr = document.createElement('tr');
-            for (let c = 0; c < Math.max(csvRows[0].length, csvRows[r].length); c++) {
-              const td = document.createElement('td');
-              td.textContent = csvRows[r][c] ?? '';
-              tr.append(td);
+          const colCount = Math.max(...csvRows.map(r => r.length));
+          let dataRows = csvRows.slice(1);
+          let sortCol = -1, sortAsc = true;
+          const renderBody = () => {
+            const frag = document.createDocumentFragment();
+            for (const row of dataRows) {
+              const tr = document.createElement('tr');
+              for (let c = 0; c < colCount; c++) {
+                const td = document.createElement('td');
+                td.textContent = row[c] ?? '';
+                tr.append(td);
+              }
+              frag.append(tr);
             }
-            tbody.append(tr);
-          }
+            tbody.replaceChildren(frag);
+          };
+          const headers = csvRows[0].map((h, colIdx) => {
+            const th = document.createElement('th');
+            th.dataset.sort = '1';
+            th.title = 'Click to sort by ' + (h || `column ${colIdx + 1}`);
+            th.textContent = h;
+            th.onclick = () => {
+              sortAsc = sortCol === colIdx ? !sortAsc : true;
+              sortCol = colIdx;
+              dataRows = dataRows.slice().sort((a, b) => {
+                const va = (a[colIdx] ?? '').trim(), vb = (b[colIdx] ?? '').trim();
+                const na = Number(va), nb = Number(vb);
+                const cmp = (va !== '' && vb !== '' && !Number.isNaN(na) && !Number.isNaN(nb))
+                  ? na - nb
+                  : va.localeCompare(vb, undefined, { numeric: true, sensitivity: 'base' });
+                return sortAsc ? cmp : -cmp;
+              });
+              headers.forEach((node, i) => {
+                node.textContent = csvRows[0][i] + (i === sortCol ? (sortAsc ? ' ▲' : ' ▼') : '');
+              });
+              renderBody();
+            };
+            hr.append(th);
+            return th;
+          });
+          thead.append(hr);
+          renderBody();
           tbl.append(thead, tbody);
           wrap.append(tbl);
           const toggle = document.createElement('button');
@@ -2161,7 +2287,10 @@ function clearVoiceReview() {
   if (el('voiceReview')) el('voiceReview').hidden = true;
   if (el('voiceRecActions')) el('voiceRecActions').hidden = false;
 }
+let voiceStopGuard = null;
 function stopVoiceHardware() {
+  clearTimeout(voiceStopGuard);
+  voiceStopGuard = null;
   clearInterval(voiceClock);
   voiceClock = null;
   if (voiceRaf) { cancelAnimationFrame(voiceRaf); voiceRaf = 0; }
@@ -2175,6 +2304,15 @@ function stopVoiceRecording(discard = false) {
   voiceCancelled = discard;
   if (voiceRec && voiceRec.state !== 'inactive') {
     try { voiceRec.stop(); } catch {}
+    if (!discard) {
+      // Wait for MediaRecorder.onstop to flush the final Opus packet before
+      // releasing AudioContext/tracks, with a 1.5 s fallback guard.
+      clearInterval(voiceClock);
+      voiceClock = null;
+      clearTimeout(voiceStopGuard);
+      voiceStopGuard = setTimeout(stopVoiceHardware, 1500);
+      return;
+    }
   }
   stopVoiceHardware();
   if (discard) {
@@ -2216,39 +2354,64 @@ async function beginVoiceCapture() {
   if (window.AudioContext) {
     try {
       voiceCtx = new AudioContext();
-      const src = voiceCtx.createMediaStreamSource(voiceStream);
-      const hp = voiceCtx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.value = 80;
-      const comp = voiceCtx.createDynamicsCompressor();
-      comp.threshold.value = -24;
-      comp.ratio.value = 4;
-      const analyser = voiceCtx.createAnalyser();
-      analyser.fftSize = 64;
-      const dest = voiceCtx.createMediaStreamDestination();
-      src.connect(hp).connect(comp);
-      comp.connect(analyser);
-      comp.connect(dest);
-      recordStream = dest.stream;
-      if (el('voiceMeter')) {
-        const data = new Uint8Array(analyser.frequencyBinCount);
-        const canvas = el('voiceMeter'), g = canvas.getContext('2d');
-        const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
-        const drawMeter = () => {
-          if (!voiceCtx) return;
-          if (!document.hidden && voiceRec?.state !== 'paused') {
-            analyser.getByteFrequencyData(data);
-            g.clearRect(0, 0, canvas.width, canvas.height);
-            g.fillStyle = accent;
-            const bars = 24, w = canvas.width / bars;
-            for (let i = 0; i < bars; i++) {
-              const h = Math.max(4, (data[i % data.length] / 255) * (canvas.height - 6));
-              g.fillRect(i * w + 3, (canvas.height - h) / 2, Math.max(3, w - 6), h);
+      if (voiceCtx.state === 'suspended') {
+        await voiceCtx.resume().catch(() => {});
+      }
+      if (voiceCtx.state !== 'running') {
+        voiceCtx.close().catch(() => {});
+        voiceCtx = null;
+        recordStream = voiceStream;
+      } else {
+        const src = voiceCtx.createMediaStreamSource(voiceStream);
+        const hp = voiceCtx.createBiquadFilter();
+        hp.type = 'highpass';
+        hp.frequency.value = 80;
+        const comp = voiceCtx.createDynamicsCompressor();
+        comp.threshold.value = -24;
+        comp.ratio.value = 4;
+        const analyser = voiceCtx.createAnalyser();
+        analyser.fftSize = 64;
+        const dest = voiceCtx.createMediaStreamDestination();
+        src.connect(hp).connect(comp);
+        comp.connect(analyser);
+        comp.connect(dest);
+        recordStream = dest.stream;
+        if (el('voiceMeter')) {
+          const data = new Uint8Array(analyser.frequencyBinCount);
+          const canvas = el('voiceMeter'), g = canvas.getContext('2d');
+          const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#096848';
+          let silentSince = Date.now(), silentWarned = false;
+          const normalHint = 'Noise-filtered Opus audio (80 Hz cut + auto level)';
+          const drawMeter = () => {
+            if (!voiceCtx) return;
+            if (!document.hidden && voiceRec?.state === 'recording') {
+              analyser.getByteFrequencyData(data);
+              let peak = 0;
+              for (let i = 0; i < data.length; i++) if (data[i] > peak) peak = data[i];
+              if (peak >= 6) {
+                silentSince = Date.now();
+                if (silentWarned && el('voiceHint')) {
+                  silentWarned = false;
+                  el('voiceHint').textContent = normalHint;
+                }
+              } else if (!silentWarned && Date.now() - silentSince >= 3000 && el('voiceHint')) {
+                silentWarned = true;
+                el('voiceHint').textContent = 'No sound detected — check if your microphone is muted or another input is selected.';
+              }
+              g.clearRect(0, 0, canvas.width, canvas.height);
+              g.fillStyle = accent;
+              const bars = 24, w = canvas.width / bars;
+              for (let i = 0; i < bars; i++) {
+                const h = Math.max(4, (data[i % data.length] / 255) * (canvas.height - 6));
+                g.fillRect(i * w + 3, (canvas.height - h) / 2, Math.max(3, w - 6), h);
+              }
+            } else if (voiceRec?.state === 'paused') {
+              silentSince = Date.now();
             }
-          }
+            voiceRaf = requestAnimationFrame(drawMeter);
+          };
           voiceRaf = requestAnimationFrame(drawMeter);
-        };
-        voiceRaf = requestAnimationFrame(drawMeter);
+        }
       }
     } catch {
       if (voiceCtx) { voiceCtx.close().catch(() => {}); voiceCtx = null; }
@@ -2328,7 +2491,13 @@ if (el('recordVoice') && el('voiceModal')) {
 if (el('previewModal')) {
   let swipeX = null, swipeY = null;
   el('previewModal').addEventListener('touchstart', e => {
-    if (e.touches.length === 1) { swipeX = e.touches[0].clientX; swipeY = e.touches[0].clientY; }
+    if (e.touches.length !== 1) return;
+    if (e.target.closest?.('audio, video, canvas.audio-wave, .csv-wrap, pre, input, textarea')
+        || el('previewBody')?.querySelector('img.zoomed')) {
+      swipeX = swipeY = null;
+      return;
+    }
+    swipeX = e.touches[0].clientX; swipeY = e.touches[0].clientY;
   }, { passive: true });
   el('previewModal').addEventListener('touchend', e => {
     if (swipeX == null || !e.changedTouches.length) return;
@@ -2557,9 +2726,11 @@ async function upload(files, dir) {
   const batchStart = performance.now();
   const updateBatchBar = (extraBytes = 0) => {
     const moved = doneBytes + extraBytes;
-    el('progress').value = totalBytes > 0
+    const frac = totalBytes > 0
       ? Math.min(1, moved / totalBytes)
       : Math.min(1, (sent + failed.length + conflicts.length) / files.length);
+    el('progress').value = frac;
+    document.title = `${Math.round(frac * 100)}% · Uploading · ${BASE_TITLE}`;
     const secs = (performance.now() - batchStart) / 1000;
     if (secs >= 0.5 && moved > 0) {
       const rate = moved / secs;
@@ -2632,6 +2803,14 @@ async function upload(files, dir) {
     }
   }
   // Pipeline hashing of file N+1 in the Web Worker while file N uploads.
+  const hashLarge = async (f, onProg) => {
+    if (crypto?.subtle?.digest && f.size <= SUBTLE_HASH_MAX) {
+      const buf = await f.arrayBuffer();
+      const sum = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(sum), b => b.toString(16).padStart(2, '0')).join('');
+    }
+    return digest(f, onProg);
+  };
   let prefetched = null;
   for (let i = 0; i < largeQueue.length; i++) {
     const file = largeQueue[i];
@@ -2643,12 +2822,14 @@ async function upload(files, dir) {
     el('progressLabel').textContent = label + ' · checking';
     const hash = prefetched && prefetched.file === file
       ? await prefetched.promise
-      : await digest(file, () => {});
+      : await hashLarge(file, done => {
+          if (file.size > 0) el('progressLabel').textContent = `${label} · checking ${Math.round((done / file.size) * 100)}%`;
+        });
     prefetched = null;
     if (cancelled) { failed.push(file); continue; }
     if (i + 1 < largeQueue.length && !cancelled) {
       const nextFile = largeQueue[i + 1];
-      prefetched = { file: nextFile, promise: digest(nextFile, () => {}) };
+      prefetched = { file: nextFile, promise: hashLarge(nextFile, () => {}) };
     }
     el('progressLabel').textContent = label;
     const sending = (_attemptLoaded, totalDone) => updateBatchBar(totalDone);
@@ -2669,6 +2850,7 @@ async function upload(files, dir) {
     finally { active = null; }
   }
   el('rate').textContent = '';
+  document.title = BASE_TITLE;
   if (!key) return;
   el('cancel').hidden = el('progress').hidden = true;
   el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to /' + targetDir;
@@ -2678,6 +2860,24 @@ async function upload(files, dir) {
     const p = document.createElement('div');
     p.textContent = errors.join('\n');
     failBox.append(p);
+  }
+  const conflictRows = [];
+  if (conflicts.length >= 2) {
+    const bulkRow = document.createElement('div');
+    bulkRow.className = 'conflict-row';
+    const bulkBtn = document.createElement('button');
+    bulkBtn.type = 'button';
+    bulkBtn.textContent = `Upload all ${conflicts.length} as numbered copies`;
+    bulkBtn.onclick = async () => {
+      bulkBtn.disabled = true;
+      for (const item of conflictRows.slice()) {
+        if (!item.row.isConnected) continue;
+        await resolveConflict(item.c, item.nextName, item.row, targetDir, dir);
+      }
+      if (!failBox.querySelector('.conflict-row button')) bulkRow.remove();
+    };
+    bulkRow.append(bulkBtn);
+    failBox.append(bulkRow);
   }
   for (const c of conflicts) {
     const row = document.createElement('div');
@@ -2691,6 +2891,7 @@ async function upload(files, dir) {
     btn.onclick = () => resolveConflict(c, nextName, row, targetDir, dir);
     row.append(msg, btn);
     failBox.append(row);
+    conflictRows.push({ c, nextName, row });
   }
   if (failed.length) {
     el('retry').hidden = false;
@@ -2770,6 +2971,18 @@ document.ondrop = async event => {
 addEventListener('keydown', event => {
   if (el('browser').hidden) return;
   if (el('previewModal')?.open) {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+      const bar = el('previewBody')?.querySelector('.find-bar');
+      if (bar) {
+        event.preventDefault();
+        if (bar.hidden) {
+          el('previewBody')?.querySelector('.preview-meta-actions button.active')?.click();
+        }
+        bar.querySelector('input')?.focus();
+        bar.querySelector('input')?.select();
+        return;
+      }
+    }
     const focused = document.activeElement?.tagName;
     const inField = focused === 'INPUT' || focused === 'TEXTAREA' || focused === 'SELECT';
     if (!inField && event.key === 'ArrowLeft') { event.preventDefault(); stepPreview(-1); return; }
@@ -2801,10 +3014,10 @@ addEventListener('keydown', event => {
     event.preventDefault();
     el('filter').focus();
   } else if ((event.key === 'j' || event.key === 'k') && !typing && !listing?.drop_only) {
-    const items = Array.from(el('rows')?.querySelectorAll('.item') || []);
-    if (!items.length) return;
+    const items = el('rows')?.querySelectorAll('.item');
+    if (!items?.length) return;
     event.preventDefault();
-    items.forEach(n => n.classList.remove('kb-focus'));
+    if (kbIdx >= 0 && items[kbIdx]) items[kbIdx].classList.remove('kb-focus');
     kbIdx = event.key === 'j'
       ? Math.min(items.length - 1, kbIdx + 1)
       : Math.max(0, kbIdx <= 0 ? 0 : kbIdx - 1);

@@ -2431,6 +2431,41 @@ fn archive_dedup_max_downloads_send_replace_guest_cli_and_verify() {
     );
     assert!(same_out.contains("Unchanged"), "{same_out}");
 
+    // 2b. `jalantol get --replace`, `ls --sort size --human`, trimmed `JALANTOL_TOKEN`, `key list --json`, `doctor --json`.
+    let local_got = local.path().join("pulled-alpha.txt");
+    fs::write(&local_got, "stale-local-bytes").unwrap();
+    let get_rep = share.run(
+        local.path(),
+        "get",
+        &["alpha.txt", local_got.to_str().unwrap(), "--replace"],
+        true,
+    );
+    assert!(get_rep.contains("Saved"), "{get_rep}");
+    assert_eq!(fs::read_to_string(&local_got).unwrap(), "v2-updated");
+    let get_same = share.run(
+        local.path(),
+        "get",
+        &["alpha.txt", local_got.to_str().unwrap(), "--replace"],
+        true,
+    );
+    assert!(get_same.contains("Unchanged"), "{get_same}");
+    let ls_sorted = share.run(local.path(), "ls", &["--human", "--sort", "size"], true);
+    assert!(ls_sorted.contains("Total:"), "{ls_sorted}");
+    let trimmed_tok = Command::new(BIN)
+        .env("JALANTOL_TOKEN", format!("  {KEY}  "))
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["ls", share.1.trim_start_matches("http://")])
+        .output()
+        .unwrap();
+    assert!(trimmed_tok.status.success(), "{trimmed_tok:?}");
+    let keys_json_out = Command::new(BIN)
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["key", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(keys_json_out.status.success());
+    let _: serde_json::Value = serde_json::from_slice(&keys_json_out.stdout).unwrap();
+
     // 3. `jalantol guest create / list / revoke` CLI workflow.
     let guest_host = share.1.trim_start_matches("http://");
     let run_guest = |args: &[&str]| -> String {

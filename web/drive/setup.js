@@ -34,12 +34,17 @@ async function inspect(initial=false) {
   if (el("fromKit")) el("fromKit").hidden = !!state.locked;
   if (state.locked) {
     hideSecrets(true);
-    for (const id of ["device","source","restore","peers","tlsDir","kit","kitInto"]) {
+    for (const id of ["device","source","restore","peers","tlsDir","pairPeer","kit","kitInto"]) {
       if (el(id)) el(id).value = "";
     }
     if (el("kitSnapshot")) el("kitSnapshot").replaceChildren();
-    if (el("kitResult")) el("kitResult").textContent = "";
+    if (el("kitDevice")) { el("kitDevice").replaceChildren(); el("kitDevice").hidden = true; }
+    for (const id of ["kitResult","keyStatus","checks","message"]) {
+      if (el(id)) el(id).textContent = "";
+    }
     kitPath = "";
+  } else if (!state.available) {
+    el("message").textContent = "Agent executable is missing. Place the Jalantol executable next to the desktop app.";
   }
   el("agentStatus").textContent=state.locked?"Dashboard locked. Reopen with your operating system keyring.":"The agent is running on port "+state.port+".";
   el("verified").hidden=!state.signedIn;

@@ -158,7 +158,8 @@ function bytes(n) {
   }
   return Number(n.toFixed(2)) + " " + ["B", "KB", "MB", "GB", "TB", "PB"][unit];
 }
-const date = (t) => new Date(t * 1000).toLocaleString();
+const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+const date = (t) => dateFmt.format(new Date(t * 1000));
 let owner = "",
   overview,
   devices = [],
@@ -736,8 +737,17 @@ $("reset").onclick = async () => {
   if (typeof eventsAbort !== "undefined") eventsAbort?.abort();
   if ($("dialog")?.open) $("dialog").close();
   $("menu").hidden = $("main").hidden = $("prefs").hidden = true;
-  $("rows").replaceChildren();
-  $("who").textContent = "";
+  for (const id of ["quick", "bell", "collapse", "notice"]) {
+    if ($(id)) $(id).hidden = true;
+  }
+  for (const id of ["rows", "machines", "stats"]) {
+    if ($(id)) $(id).replaceChildren();
+  }
+  for (const id of ["who", "used", "error"]) {
+    if ($(id)) $(id).textContent = "";
+  }
+  if ($("search")) $("search").value = "";
+  if ($("logSearch")) $("logSearch").value = "";
   if (typeof clearThumbnails === "function") clearThumbnails();
   if (typeof dropStorageCache === "function") dropStorageCache();
   try {
@@ -778,6 +788,7 @@ $("close").onclick = () => $("dialog").close();
 $("dialog").addEventListener("close", () => {
   if ($("dialog").open) return;
   $("form").onclick = null;
+  $("form").onsubmit = null;
   $("form").replaceChildren();
 });
 function modal(title, html, label, submit) {
