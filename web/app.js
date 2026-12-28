@@ -2729,8 +2729,9 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) 
     active = null;
     resolvingConflict = false;
     el('cancel').hidden = el('progress').hidden = true;
-    const selector = opts.deferReload ? '.conflict-row button' : 'button';
-    el('failures').querySelectorAll(selector).forEach(b => b.disabled = false);
+    if (!opts.deferReload) {
+      el('failures').querySelectorAll('button').forEach(b => b.disabled = false);
+    }
   }
 }
 async function upload(files, dir) {
@@ -2922,7 +2923,7 @@ async function upload(files, dir) {
         else if (current === dir && key) await load(current);
       } finally {
         bulkRunning = false;
-        if (bulkBtn) bulkBtn.disabled = false;
+        el('failures').querySelectorAll('button').forEach(b => b.disabled = false);
       }
     };
     bulkRow.append(bulkBtn);

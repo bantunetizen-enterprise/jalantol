@@ -139,20 +139,11 @@ impl Google {
         self.forget_folders();
         Ok(())
     }
-    fn access_token(&self, failed_token: Option<&str>) -> Result<zeroize::Zeroizing<String>> {
+    fn access_token(&self) -> Result<zeroize::Zeroizing<String>> {
         let mut cache = self.token.lock().unwrap();
-        let rejected = failed_token.is_some_and(|t| cache.0.as_str() == t);
-        let expired = rejected
-            || cache.0.is_empty()
-            || Instant::now() >= cache.1
-            || SystemTime::now() >= cache.2;
-        if expired {
+        if cache.0.is_empty() || Instant::now() >= cache.1 || SystemTime::now() >= cache.2 {
             let creds = self.creds.lock().unwrap();
             let creds = creds.as_ref().context("missing account")?;
-            if rejected {
-                cache.1 = Instant::now();
-                cache.2 = SystemTime::UNIX_EPOCH;
-            }
             cache.0 = zeroize::Zeroizing::new(creds.refresh()?);
             let ttl = Duration::from_secs(3200);
             cache.1 = Instant::now() + ttl;
@@ -160,12 +151,33 @@ impl Google {
         }
         Ok(cache.0.clone())
     }
+    fn refresh_after_401(&self, failed_token: &str) -> Result<Option<zeroize::Zeroizing<String>>> {
+        let mut cache = self.token.lock().unwrap();
+        if cache.0.as_str() != failed_token
+            && !cache.0.is_empty()
+            && Instant::now() < cache.1
+            && SystemTime::now() < cache.2
+        {
+            return Ok(Some(cache.0.clone()));
+        }
+        let creds = self.creds.lock().unwrap();
+        let Some(creds) = creds.as_ref() else {
+            return Ok(None);
+        };
+        cache.1 = Instant::now();
+        cache.2 = SystemTime::UNIX_EPOCH;
+        cache.0 = zeroize::Zeroizing::new(creds.refresh()?);
+        let ttl = Duration::from_secs(3200);
+        cache.1 = Instant::now() + ttl;
+        cache.2 = SystemTime::now() + ttl;
+        Ok(Some(cache.0.clone()))
+    }
     fn request(&self, req: RequestBuilder) -> Result<Response> {
         let retry_req = req.try_clone();
-        let tok = self.access_token(None)?;
+        let tok = self.access_token()?;
         let res = req.bearer_auth(tok.as_str()).send().map_err(io_error)?;
         if res.status() == StatusCode::UNAUTHORIZED
-            && let Ok(tok2) = self.access_token(Some(tok.as_str()))
+            && let Some(tok2) = self.refresh_after_401(tok.as_str())?
         {
             if let Some(req2) = retry_req {
                 return req2.bearer_auth(tok2.as_str()).send().map_err(io_error);

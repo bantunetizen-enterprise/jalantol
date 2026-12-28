@@ -222,7 +222,7 @@ impl Keeper {
         }
         // Longer than a tick, spawned before replacing the old handle so there is no gap.
         let seconds = (TICK.as_secs() * 2).to_string();
-        if let Some(next) = crate::child::command("systemd-inhibit")
+        if let Ok(next) = crate::child::command("systemd-inhibit")
             .args([
                 "--what=sleep:idle",
                 "--who=Jalantol",
@@ -235,7 +235,6 @@ impl Keeper {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .ok()
         {
             // Let the previous inhibitor exit naturally on its 60s timer instead of
             // SIGKILLing systemd-inhibit and reparenting its `sleep` child to PID 1.
