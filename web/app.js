@@ -1866,8 +1866,9 @@ async function downscaleThumb(url, filePath, signal) {
     thumbBlobUrls.add(objUrl);
     return objUrl;
   };
-  const bmp = await createImageBitmap(blob);
+  let bmp = null;
   try {
+    bmp = await createImageBitmap(blob);
     const maxDim = Math.max(bmp.width, bmp.height);
     if (maxDim <= 360) return signal?.aborted ? url : trackBlob(blob);
     const scale = 360 / maxDim;
@@ -1876,6 +1877,7 @@ async function downscaleThumb(url, filePath, signal) {
     const c = document.createElement('canvas');
     c.width = w; c.height = h;
     const ctx = c.getContext('2d');
+    if (!ctx) return signal?.aborted ? url : trackBlob(blob);
     ctx.imageSmoothingQuality = 'medium';
     ctx.drawImage(bmp, 0, 0, w, h);
     // Preserve alpha transparency on PNG/WebP by encoding to WebP (fallback PNG) instead of JPEG.
@@ -1886,8 +1888,10 @@ async function downscaleThumb(url, filePath, signal) {
     }
     if (signal?.aborted) return url;
     return trackBlob(small && small.size < blob.size ? small : blob);
+  } catch {
+    return signal?.aborted ? url : trackBlob(blob);
   } finally {
-    bmp.close?.();
+    bmp?.close?.();
   }
 }
 function pumpThumbs() {

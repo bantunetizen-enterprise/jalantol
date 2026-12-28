@@ -2063,8 +2063,8 @@ async fn restore_from_kit(
         .map(|p| p.trim().replace('\\', "/"))
         .filter(|p| !p.is_empty());
     if let Some(p) = &clean_path
-        && (p.starts_with('-')
-            || p.starts_with('/')
+        && (p.starts_with('/')
+            || p.chars().any(char::is_control)
             || p.split('/').any(|s| s.is_empty() || s == "." || s == ".."))
     {
         return Err("Enter a valid relative file path from the backup.".into());
@@ -2098,7 +2098,7 @@ async fn restore_from_kit(
         .arg("--snapshot")
         .arg(snapshot.to_string());
     if let Some(p) = &clean_path {
-        cmd.arg("--path").arg(p);
+        cmd.arg(format!("--path={p}"));
     }
     if resuming {
         cmd.arg("--resume");
@@ -3047,13 +3047,14 @@ fn keep_args(
     match (keep, list.is_empty()) {
         (None, true) => Ok(Vec::new()),
         (Some(side @ ("local" | "remote")), false)
-            if mode == "two-way" && list.iter().all(|p| !p.is_empty() && !p.starts_with('-')) =>
+            if mode == "two-way"
+                && list
+                    .iter()
+                    .all(|p| !p.is_empty() && !p.chars().any(char::is_control)) =>
         {
-            let flag = format!("--keep-{side}");
-            let mut out = Vec::with_capacity(list.len() * 2);
+            let mut out = Vec::with_capacity(list.len());
             for p in list {
-                out.push(flag.clone());
-                out.push(p);
+                out.push(format!("--keep-{side}={p}"));
             }
             Ok(out)
         }
@@ -3584,10 +3585,10 @@ async fn sync_trash_restore(
             cmd.args(["--day", d]);
         } else if let Some(p) = path {
             let p = p.trim();
-            if p.is_empty() || p.starts_with('-') {
+            if p.is_empty() || p.chars().any(char::is_control) {
                 return Err("Choose a file path to restore.".into());
             }
-            cmd.arg(p);
+            cmd.arg("--").arg(p);
         } else {
             return Err("Choose a file path or trash day to restore.".into());
         }
@@ -4847,7 +4848,7 @@ mod tests {
         );
         assert_eq!(
             keep_args("two-way", Some("local"), Some("notes.md".into()), None).unwrap(),
-            vec!["--keep-local", "notes.md"]
+            vec!["--keep-local=notes.md"]
         );
         assert_eq!(
             keep_args(
@@ -4857,10 +4858,20 @@ mod tests {
                 Some(vec!["a.txt".into(), "dir/b.txt".into()]),
             )
             .unwrap(),
-            vec!["--keep-remote", "a.txt", "--keep-remote", "dir/b.txt"]
+            vec!["--keep-remote=a.txt", "--keep-remote=dir/b.txt"]
+        );
+        assert_eq!(
+            keep_args(
+                "two-way",
+                Some("local"),
+                Some("-drafts/note.txt".into()),
+                None
+            )
+            .unwrap(),
+            vec!["--keep-local=-drafts/note.txt"]
         );
         assert!(keep_args("two-way", Some("local"), Some("".into()), None).is_err());
-        assert!(keep_args("two-way", Some("local"), Some("-evil".into()), None).is_err());
+        assert!(keep_args("two-way", Some("local"), Some("bad\npath".into()), None).is_err());
         assert!(keep_args("pull", Some("local"), Some("a.txt".into()), None).is_err());
     }
 

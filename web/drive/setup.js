@@ -221,9 +221,10 @@ el("chooseKit").onclick=()=>task("",async()=>{
 });
 // Kits the lost computer kept on Drive ("Keep a recovery kit on Drive").
 async function fetchKit(device){
+  const nextKit=await invoke("fetch_drive_kit",{device});
   clearResumeFolder();
   el("kitSnapshot")?.replaceChildren();
-  kitPath=await invoke("fetch_drive_kit",{device});
+  kitPath=nextKit;
   el("kit").value=kitPath;
   el("kitResult").textContent="Downloaded the newest kit of "+device+" from Drive. Select Show snapshots.";
 }
@@ -260,6 +261,7 @@ el("kitPath")?.addEventListener("input", clearResumeFolder);
 const day=t=>new Date(t*1000).toLocaleString();
 el("readKit").onclick=()=>task("Opening the recovery kit…",async()=>{
   if(!kitPath)throw Error("Choose a recovery kit first.");
+  if(!el("kitRecovery").value.trim())throw Error("Enter your recovery key first.");
   clearResumeFolder();
   const summary=await invoke("kit_summary",{kit:kitPath,recovery:el("kitRecovery").value});
   const pick=el("kitSnapshot");
