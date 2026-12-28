@@ -147,18 +147,13 @@ impl Google {
             || Instant::now() >= cache.1
             || SystemTime::now() >= cache.2;
         if expired {
+            let creds = self.creds.lock().unwrap();
+            let creds = creds.as_ref().context("missing account")?;
             if rejected {
                 cache.1 = Instant::now();
                 cache.2 = SystemTime::UNIX_EPOCH;
             }
-            cache.0 = zeroize::Zeroizing::new(
-                self.creds
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .context("missing account")?
-                    .refresh()?,
-            );
+            cache.0 = zeroize::Zeroizing::new(creds.refresh()?);
             let ttl = Duration::from_secs(3200);
             cache.1 = Instant::now() + ttl;
             cache.2 = SystemTime::now() + ttl;
@@ -170,7 +165,6 @@ impl Google {
         let tok = self.access_token(None)?;
         let res = req.bearer_auth(tok.as_str()).send().map_err(io_error)?;
         if res.status() == StatusCode::UNAUTHORIZED
-            && self.creds.lock().unwrap().is_some()
             && let Ok(tok2) = self.access_token(Some(tok.as_str()))
         {
             if let Some(req2) = retry_req {

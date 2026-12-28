@@ -2162,6 +2162,7 @@ fn is_kit_stage_name(name: &str) -> bool {
     let base = name
         .strip_suffix("-wal")
         .or_else(|| name.strip_suffix("-shm"))
+        .or_else(|| name.strip_suffix("-journal"))
         .unwrap_or(name);
     base.strip_prefix(".jalantol-kit-")
         .is_some_and(|tail| tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -4706,15 +4707,17 @@ mod tests {
         let stage = dir.join(".jalantol-kit-Ab12Cd");
         let wal = dir.join(".jalantol-kit-Ab12Cd-wal");
         let shm = dir.join(".jalantol-kit-Ab12Cd-shm");
+        let journal = dir.join(".jalantol-kit-Ab12Cd-journal");
         let keep_user = dir.join("important.jtkit");
         let keep_other = dir.join(".jalantol-kit-toolong99");
-        for p in [&stage, &wal, &shm, &keep_user, &keep_other] {
+        for p in [&stage, &wal, &shm, &journal, &keep_user, &keep_other] {
             std::fs::write(p, "x").unwrap();
         }
         sweep_kit_staging(&dir);
         assert!(!stage.exists());
         assert!(!wal.exists());
         assert!(!shm.exists());
+        assert!(!journal.exists());
         assert!(keep_user.exists());
         assert!(keep_other.exists());
         let _ = std::fs::remove_dir_all(&dir);

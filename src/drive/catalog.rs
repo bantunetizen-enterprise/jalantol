@@ -373,7 +373,8 @@ impl Hub {
         let end: i64 =
             self.reader()?
                 .query_row("SELECT coalesce(max(id),0) FROM jobs", [], |r| r.get(0))?;
-        let mut meta_cache: HashMap<String, Option<Value>> = HashMap::new();
+        let mut meta_cache: std::collections::HashMap<String, Option<Value>> =
+            std::collections::HashMap::new();
         loop {
             if self
                 .runtime
@@ -842,6 +843,8 @@ pub fn restore_kit(
         .prefix(".jalantol-kit-")
         .tempfile_in(stage_parent)?;
     let mut db = sealed_db(file.path(), &auth::random()?)?;
+    // Throwaway scratch catalog: avoid creating `-journal`/`-wal` sidecars in `stage_parent`.
+    db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;")?;
     let tx = db.transaction()?;
     tx.execute_batch("CREATE TABLE copies(id INTEGER PRIMARY KEY,data TEXT);CREATE TABLE selected(id INTEGER PRIMARY KEY);")?;
     let mut account = None;

@@ -196,6 +196,7 @@ impl Hub {
                     let base = n
                         .strip_suffix("-wal")
                         .or_else(|| n.strip_suffix("-shm"))
+                        .or_else(|| n.strip_suffix("-journal"))
                         .unwrap_or(n);
                     base.strip_prefix(".jalantol-kit-")
                         .or_else(|| n.strip_prefix(".jalantol-"))

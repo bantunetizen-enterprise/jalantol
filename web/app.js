@@ -29,6 +29,7 @@ function applyShareAppearance() {
   const compact = localStorage.jtShareCompact === '1';
   document.body.classList.toggle('compact', compact);
   if (el('compactBtn')) el('compactBtn').setAttribute('aria-pressed', String(compact));
+  window.dispatchEvent(new Event('jt-theme'));
 }
 applyShareAppearance();
 if (el('themeBtn')) {
@@ -878,6 +879,11 @@ function attachAudioWaveform(audioEl, container, streamUrl, fileSize, filePath, 
   });
   audioEl.addEventListener('timeupdate', () => renderWave(false));
   audioEl.addEventListener('loadedmetadata', () => renderWave(true));
+  if (signal) {
+    const onTheme = () => renderWave(true);
+    window.addEventListener('jt-theme', onTheme, { signal });
+    window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener?.('change', onTheme, { signal });
+  }
   if (peaks) {
     renderWave(true);
     return canvas;
@@ -2711,8 +2717,9 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) 
       opts.onBump?.(again);
       const btn = row.querySelector('button');
       if (btn) {
+        const singleOpts = { ...opts, deferReload: false };
         btn.textContent = 'Upload as ' + again.split('/').pop();
-        btn.onclick = () => resolveConflict(c, again, row, targetDir, baseDir, opts);
+        btn.onclick = () => resolveConflict(c, again, row, targetDir, baseDir, singleOpts);
       }
       flashStatus(nextName + ' also exists — click again to try ' + again.split('/').pop());
     } else {
@@ -2722,7 +2729,8 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) 
     active = null;
     resolvingConflict = false;
     el('cancel').hidden = el('progress').hidden = true;
-    el('failures').querySelectorAll('button').forEach(b => b.disabled = false);
+    const selector = opts.deferReload ? '.conflict-row button' : 'button';
+    el('failures').querySelectorAll(selector).forEach(b => b.disabled = false);
   }
 }
 async function upload(files, dir) {
@@ -2894,20 +2902,28 @@ async function upload(files, dir) {
     bulkBtn = document.createElement('button');
     bulkBtn.type = 'button';
     bulkBtn.textContent = `Upload all ${conflicts.length} as numbered copies`;
+    let bulkRunning = false;
     bulkBtn.onclick = async () => {
+      if (bulkRunning) return;
+      bulkRunning = true;
       bulkBtn.disabled = true;
-      for (const item of conflictRows.slice()) {
-        if (!item.row.isConnected || !key) continue;
-        await resolveConflict(item.c, item.nextName, item.row, targetDir, dir, {
-          deferReload: true,
-          onBump: again => { item.nextName = again; },
-          onResolved: syncBulkBar,
-        });
-        if (cancelled) break;
+      try {
+        for (const item of conflictRows.slice()) {
+          if (!item.row.isConnected || !key) continue;
+          await resolveConflict(item.c, item.nextName, item.row, targetDir, dir, {
+            deferReload: true,
+            onBump: again => { item.nextName = again; },
+            onResolved: syncBulkBar,
+          });
+          if (cancelled) break;
+        }
+        syncBulkBar();
+        if (listing?.drop_only) draw();
+        else if (current === dir && key) await load(current);
+      } finally {
+        bulkRunning = false;
+        if (bulkBtn) bulkBtn.disabled = false;
       }
-      syncBulkBar();
-      if (listing?.drop_only) draw();
-      else if (current === dir && key) await load(current);
     };
     bulkRow.append(bulkBtn);
     failBox.append(bulkRow);
