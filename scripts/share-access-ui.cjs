@@ -114,7 +114,7 @@ const bin = path.resolve(process.argv[2]);
     // An upload goes on when the share comes back, from where it was.
     const big = path.join(root, "big.bin"), bytes = Buffer.alloc(30 << 20, "jalantol ");
     fs.writeFileSync(big, bytes);
-    start.env = { JALANTOL_TOKEN: "1234567890abcdef1234567890abcdef" };
+    start.env = { JALANTOL_TOKEN: "0123456789abcdef0123456789abcdef0123456789abcdef" };
     const first = await start("--write", "--limit", "10M");
     const up = await open(first.url + "#k=" + start.env.JALANTOL_TOKEN);
     await up.locator(".row", { hasText: "hello.txt" }).waitFor();
