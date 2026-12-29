@@ -28,6 +28,7 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
+use words::{either, tray};
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, String>;
@@ -919,13 +920,13 @@ impl Sharing {
     fn label(&self) -> String {
         let name = self.name();
         let access = if self.options.drop_only {
-            "drop-only inbox"
+            tray("drop-only inbox")
         } else if self.options.write {
-            "read + write"
+            tray("read + write")
         } else {
-            "read only"
+            tray("read only")
         };
-        format!("Stop sharing {name} ({access})")
+        format!("{} {name} ({access})", tray("Stop sharing"))
     }
 }
 impl Drop for Sharing {
@@ -4111,15 +4112,19 @@ fn hidden(handle: &tauri::AppHandle) -> bool {
 /// window closed, and offers to stop it.
 fn share_item(item: &MenuItem<tauri::Wry>, s: &Supervisor) {
     let (text, enabled) = match &s.share {
-        Some(_) if s.locked => ("Sharing a folder (locked)".into(), false),
+        Some(_) if s.locked => (tray("Sharing a folder (locked)").into(), false),
         Some(r) => (r.label(), true),
-        None if s.share_starting => ("Starting share…".into(), false),
-        None => ("Not sharing a folder".into(), false),
+        None if s.share_starting => (tray("Starting share…").into(), false),
+        None => (tray("Not sharing a folder").into(), false),
     };
-    if item.text().ok().as_deref() != Some(text.as_str()) {
+    say(item, &text);
+    let _ = item.set_enabled(enabled);
+}
+/// Sets the text of a menu item, if it has another one.
+fn say(item: &MenuItem<tauri::Wry>, text: &str) {
+    if item.text().ok().as_deref() != Some(text) {
         let _ = item.set_text(text);
     }
-    let _ = item.set_enabled(enabled);
 }
 /// Counts active Drive alerts (held uploads, Drive health/OAuth errors,
 /// outside deletions/invalid copies, and failing schedules) from an
@@ -4161,12 +4166,14 @@ struct TrayItems {
     open_restore: MenuItem<tauri::Wry>,
     reconnect_drive: MenuItem<tauri::Wry>,
     share: MenuItem<tauri::Wry>,
+    /// Items whose text only depends on the language.
+    fixed: Vec<(MenuItem<tauri::Wry>, &'static str)>,
 }
 
 fn monitor(
     app: tauri::AppHandle,
     state: Shared,
-    tray: Option<tauri::tray::TrayIcon<tauri::Wry>>,
+    icon: Option<tauri::tray::TrayIcon<tauri::Wry>>,
     items: TrayItems,
 ) {
     let TrayItems {
@@ -4178,6 +4185,7 @@ fn monitor(
         open_restore,
         reconnect_drive,
         share,
+        fixed,
     } = items;
     let mut probed: Option<Instant> = None;
     let mut idle_backoff = false;
@@ -4185,7 +4193,7 @@ fn monitor(
     let mut last_summary = Value::Null;
     let mut set_tip = |tip: &str| {
         if last_tip != tip {
-            if let Some(t) = &tray {
+            if let Some(t) = &icon {
                 let _ = t.set_tooltip(Some(tip));
             }
             last_tip.clear();
@@ -4201,6 +4209,9 @@ fn monitor(
             }
             s.reap_share();
             share_item(&share, &s);
+            for (item, text) in &fixed {
+                say(item, tray(text));
+            }
             let news = s
                 .share
                 .as_ref()
@@ -4261,7 +4272,7 @@ fn monitor(
             idle_backoff = false;
         }
         if let Some(cfg) = restart {
-            let _ = label.set_text("Restarting agent…");
+            say(&label, tray("Restarting agent…"));
             let _ = launch(&state, cfg, false);
             continue;
         }
@@ -4295,11 +4306,6 @@ fn monitor(
                         Duration::from_secs(5),
                     )
                 });
-            let set_label = |msg: String| {
-                if label.text().ok().as_deref() != Some(msg.as_str()) {
-                    let _ = label.set_text(msg);
-                }
-            };
             match res {
                 Ok(v) => {
                     let alerts = drive_alerts(&v);
@@ -4307,7 +4313,7 @@ fn monitor(
                     let uploading = v["uploading"].as_u64().unwrap_or(0);
                     let paused = v["paused"].as_bool().unwrap_or(false);
                     let drain = v["drain"].as_bool().unwrap_or(false);
-                    let power = v["power"].as_str().unwrap_or("").trim();
+                    let power = tray(v["power"].as_str().unwrap_or("").trim());
                     let health = v["info"]["health"]
                         .as_str()
                         .unwrap_or("")
@@ -4319,43 +4325,52 @@ fn monitor(
                     idle_backoff = count == 0 && uploading == 0 && alerts == 0;
                     let mb = v["info"]["remaining"].as_u64().unwrap_or(0) as f64 / 1e6;
                     let base = if drain {
-                        format!("Pausing after current file · {count} waiting")
+                        either(
+                            format!("Pausing after current file · {count} waiting"),
+                            format!("Dijeda setelah file ini · {count} menunggu"),
+                        )
                     } else if paused {
-                        format!("Paused · {count} waiting · port {port}")
+                        either(
+                            format!("Paused · {count} waiting · port {port}"),
+                            format!("Dijeda · {count} menunggu · port {port}"),
+                        )
                     } else if !power.is_empty() && count > 0 {
-                        format!("Paused ({power}) · {count} waiting")
+                        either(
+                            format!("Paused ({power}) · {count} waiting"),
+                            format!("Dijeda ({power}) · {count} menunggu"),
+                        )
                     } else if uploading > 0 {
-                        format!("Uploading {uploading} · {mb:.1} MB left · port {port}")
-                    } else {
-                        format!("{count} pending · {mb:.1} MB left · port {port}")
-                    };
-                    let msg = if alerts > 0 {
-                        format!(
-                            "{alerts} {} · {base}",
-                            if alerts == 1 { "alert" } else { "alerts" }
+                        either(
+                            format!("Uploading {uploading} · {mb:.1} MB left · port {port}"),
+                            format!("Mengunggah {uploading} · sisa {mb:.1} MB · port {port}"),
                         )
                     } else {
-                        base
-                    };
-                    set_label(msg);
-                    let open_text = if alerts > 0 {
-                        format!(
-                            "Open Jalantol ({alerts} {})",
-                            if alerts == 1 { "alert" } else { "alerts" }
+                        either(
+                            format!("{count} pending · {mb:.1} MB left · port {port}"),
+                            format!("{count} menunggu · sisa {mb:.1} MB · port {port}"),
                         )
-                    } else {
-                        "Open Jalantol".into()
                     };
-                    if open.text().ok().as_deref() != Some(open_text.as_str()) {
-                        let _ = open.set_text(open_text);
+                    let noted = either(
+                        format!("{alerts} {}", if alerts == 1 { "alert" } else { "alerts" }),
+                        format!("{alerts} peringatan"),
+                    );
+                    if alerts > 0 {
+                        say(&label, &format!("{noted} · {base}"));
+                        say(&open, &format!("{} ({noted})", tray("Open Jalantol")));
+                    } else {
+                        say(&label, &base);
+                        say(&open, tray("Open Jalantol"));
                     }
                     let tip = if alerts > 0 {
-                        format!(
-                            "Jalantol Drive · {alerts} {}",
-                            if alerts == 1 { "alert" } else { "alerts" }
-                        )
+                        format!("Jalantol Drive · {noted}")
                     } else if uploading > 0 {
-                        format!("Jalantol Drive · Uploading {uploading} ({mb:.1} MB left)")
+                        format!(
+                            "Jalantol Drive · {}",
+                            either(
+                                format!("Uploading {uploading} ({mb:.1} MB left)"),
+                                format!("Mengunggah {uploading} (sisa {mb:.1} MB)"),
+                            )
+                        )
                     } else {
                         "Jalantol Drive".into()
                     };
@@ -4365,9 +4380,7 @@ fn monitor(
                     } else {
                         "Pause Drive 1 hour"
                     };
-                    if pause_drive.text().ok().as_deref() != Some(pause_text) {
-                        let _ = pause_drive.set_text(pause_text);
-                    }
+                    say(&pause_drive, tray(pause_text));
                     let _ = pause_drive.set_enabled(true);
                     let _ = backup_now.set_enabled(!paused);
                     let _ = drain_drive.set_enabled(!paused && uploading > 0);
@@ -4375,17 +4388,14 @@ fn monitor(
                 }
                 Err(_) => {
                     // Keep the previous alert badge & tooltip across transient timeouts.
-                    set_label("Checking connection…".into());
+                    say(&label, tray("Checking connection…"));
                 }
             }
         } else {
             idle_backoff = true;
-            if label.text().ok().as_deref() != Some("Open setup to connect") {
-                let _ = label.set_text("Open setup to connect");
-            }
-            if open.text().ok().as_deref() != Some("Open Jalantol") {
-                let _ = open.set_text("Open Jalantol");
-            }
+            say(&label, tray("Open setup to connect"));
+            say(&open, tray("Open Jalantol"));
+            say(&pause_drive, tray("Pause Drive 1 hour"));
             let _ = pause_drive.set_enabled(false);
             let _ = backup_now.set_enabled(false);
             let _ = drain_drive.set_enabled(false);
@@ -4753,7 +4763,7 @@ fn main() {
                                 )
                                 .is_ok()
                             {
-                                let _ = pause_item.set_text("Resume Drive");
+                                let _ = pause_item.set_text(tray("Resume Drive"));
                             }
                         });
                     }
@@ -4826,7 +4836,7 @@ fn main() {
                             let currently_paused = pause_item
                                 .text()
                                 .ok()
-                                .is_some_and(|t| t.starts_with("Resume"));
+                                .is_some_and(|t| t != "Pause Drive 1 hour" && t != "Jeda Drive 1 jam");
                             let now_s = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map_or(0, |d| d.as_secs());
@@ -4836,11 +4846,11 @@ fn main() {
                                 json!({"op": "tray_pause", "paused": true, "pause_until": now_s + 3600, "drain": false})
                             };
                             if request(port, &key, &body, Duration::from_secs(5)).is_ok() {
-                                let _ = pause_item.set_text(if currently_paused {
+                                let _ = pause_item.set_text(tray(if currently_paused {
                                     "Pause Drive 1 hour"
                                 } else {
                                     "Resume Drive"
-                                });
+                                }));
                             }
                         });
                     }
@@ -4860,22 +4870,24 @@ fn main() {
                                 return;
                             };
                             let detail = if keep {
-                                format!(
-                                    "Stop sharing {name}? Everyone using it loses access. Your saved key will be kept for next time."
+                                either(
+                                    format!("Stop sharing {name}? Everyone using it loses access. Your saved key will be kept for next time."),
+                                    format!("Berhenti berbagi {name}? Semua yang memakainya kehilangan akses. Kunci Anda disimpan untuk lain kali."),
                                 )
                             } else {
-                                format!(
-                                    "Stop sharing {name}? Everyone using it loses access, and the next share gets a new key."
+                                either(
+                                    format!("Stop sharing {name}? Everyone using it loses access, and the next share gets a new key."),
+                                    format!("Berhenti berbagi {name}? Semua yang memakainya kehilangan akses, dan berbagi berikutnya mendapat kunci baru."),
                                 )
                             };
                             let stop = app
                                 .dialog()
                                 .message(detail)
-                                .title("Stop sharing")
+                                .title(tray("Stop sharing"))
                                 .kind(MessageDialogKind::Warning)
                                 .buttons(MessageDialogButtons::OkCancelCustom(
-                                    "Stop sharing".into(),
-                                    "Keep sharing".into(),
+                                    tray("Stop sharing").into(),
+                                    tray("Keep sharing").into(),
                                 ))
                                 .blocking_show();
                             if stop {
@@ -4939,6 +4951,15 @@ fn main() {
             let items = TrayItems {
                 open: show_item,
                 label: progress,
+                fixed: vec![
+                    (files, "Send files…"),
+                    (backup_now.clone(), "Back up now"),
+                    (drain_drive.clone(), "Pause after current file"),
+                    (open_restore.clone(), "Open restore folder"),
+                    (reconnect_drive.clone(), "Reconnect Google Drive"),
+                    (lock_item, "Lock Jalantol"),
+                    (quit, "Quit and stop agent"),
+                ],
                 backup_now,
                 pause_drive: pause_drive.clone(),
                 drain_drive,

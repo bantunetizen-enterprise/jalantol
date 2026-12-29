@@ -80,6 +80,9 @@ struct MediaTicket {
 /// to finish after a `max_downloads` guest link hits its limit (e.g. Safari/PDF viewers).
 const GUEST_CONT_GRACE: Duration = Duration::from_secs(60);
 
+/// How the access log names whoever uses a guest link.
+const GUEST: &str = "guest link";
+
 struct GuestTicket {
     path: String,
     expires_at: Instant,
@@ -199,7 +202,7 @@ pub const TRAILER: u64 = 64;
 pub const BATCH_FILES: usize = 1000;
 pub const BATCH_FILE: u64 = 1 << 20;
 /// Files of a batch written at once: their disk flushes overlap.
-const BATCH_WRITERS: usize = 32;
+const BATCH_WRITERS: usize = 96;
 /// Space an inbox leaves free, so a sender cannot fill the disk.
 const INBOX_RESERVE: u64 = 1 << 30;
 
@@ -867,6 +870,23 @@ impl Share {
         );
     }
 
+    /// Tells the owner that somebody downloaded a file through a link.
+    fn link_used(&self, caller: &Caller, path: &str) {
+        if caller.path.is_none() && caller.name != GUEST {
+            return;
+        }
+        let from = || devices::name_of(caller.ip);
+        match self.desk {
+            Desk::App => {
+                let left = self.access.left(&caller.name);
+                let note = serde_json::json!({"from": from(), "path": path, "left": left});
+                tell(&format!("Link used: {note}"));
+            }
+            Desk::Terminal => tell(&format!("{} downloaded {path} with a link", from())),
+            Desk::None => {}
+        }
+    }
+
     /// Says that a download was counted, and ends a share that reached its limit.
     fn downloaded(&self, downloads: u64, bytes_sent: u64) {
         notify_event(
@@ -1011,6 +1031,12 @@ async fn guard(State(s): State<Shared>, mut req: Request, next: Next) -> Result<
     }
     let mut response = next.run(req).await;
     let h = response.headers_mut();
+    if let Some((limit, _)) = &s.max_downloads {
+        // Lets a program tell the planned end of this share from a failure.
+        let used = s.downloads.load(Ordering::Relaxed) + s.limits.running();
+        let left = format!("{}/{limit}", limit.saturating_sub(used));
+        h.insert("x-jalantol-downloads", left.parse().unwrap());
+    }
     // Assets set their own revalidation policy; everything else is private.
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
@@ -1508,7 +1534,6 @@ async fn issue_media_ticket(
     getrandom::fill(&mut raw).map_err(|_| IO_ERROR)?;
     let ticket = hex::encode(raw);
     let mime = media_mime(&verified_path);
-    s.note(caller.ip, &caller.name, "preview", &verified_path, None);
     let now = Instant::now();
     {
         let mut map = s
@@ -1788,7 +1813,7 @@ async fn guest_download(
     // Guest link access always counts as a real download (never bypasses --once),
     // except HEAD / tiny probe / active continuation chunks of the same transfer.
     let caller = Caller {
-        name: "guest link".into(),
+        name: GUEST.into(),
         role: Role::Read,
         ip,
         path: None,
@@ -2147,22 +2172,23 @@ async fn stream_inner(
             .bytes_sent
             .fetch_add(delivered, Ordering::Relaxed)
             + delivered;
-        if count == Count::Preview {
-            return;
-        }
         let note = |what, bytes| {
             stats_share.note(caller.ip, &caller.name, what, &path, Some(bytes));
         };
         // Counted before the log is written: the client may have the whole
         // file already and ask again.
+        let view = count == Count::Preview;
         match place.finish(completed, to_end, delivered) {
             Went::Whole(downloads) => {
-                note("download", length);
+                note(if view { "preview" } else { "download" }, length);
+                if !view {
+                    stats_share.link_used(&caller, &path);
+                }
                 if let Some(downloads) = downloads {
                     stats_share.downloaded(downloads, bytes_sent);
                 }
             }
-            Went::Part(bytes) => note("part", bytes),
+            Went::Part(bytes) => note(if view { "preview" } else { "part" }, bytes),
             Went::Quiet => {}
         }
     });
@@ -2349,21 +2375,31 @@ async fn publish(
         let _guard = guard;
         files::resolve(&s.root, &rel).map_err(|_| INVALID)?;
         let at = files::Anchor::new(&s.dir, &rel, false).map_err(|_| INVALID)?;
-        let refused = |e: anyhow::Error| match e.downcast_ref::<CommitError>() {
-            Some(CommitError::Busy) => IN_USE,
-            _ => CONFLICT,
-        };
         if let Some(hash) = beside {
-            let name = at.commit_beside(tmp, hash.as_deref()).map_err(refused)?;
-            return Ok(match rel.rsplit_once('/') {
-                Some((folder, _)) => format!("{folder}/{name}"),
-                None => name,
-            });
+            let name = at
+                .commit_beside(tmp, hash.as_deref())
+                .map_err(not_published)?;
+            return Ok(in_folder_of(&rel, name));
         }
-        at.commit(tmp, expected.as_ref()).map_err(refused)?;
+        at.commit(tmp, expected.as_ref()).map_err(not_published)?;
         Ok(rel)
     })
     .await
+}
+
+fn not_published(e: anyhow::Error) -> Failure {
+    match e.downcast_ref::<CommitError>() {
+        Some(CommitError::Busy) => IN_USE,
+        _ => CONFLICT,
+    }
+}
+
+/// `name` in the folder that holds `rel`.
+fn in_folder_of(rel: &str, name: String) -> String {
+    match rel.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{name}"),
+        None => name,
+    }
 }
 
 fn declared(headers: &HeaderMap) -> Result<u64, Failure> {
@@ -2817,6 +2853,15 @@ async fn batch(
         .try_acquire_many_owned(LARGE_SLOTS)
         .map_err(|_| BUSY)?;
     let mut left = declared(&headers)?;
+    let reserve = if caller.role == Role::Drop {
+        INBOX_RESERVE
+    } else {
+        1 << 20
+    };
+    let folders = Arc::new(Folders {
+        need: left.saturating_add(reserve),
+        open: std::sync::Mutex::default(),
+    });
     let mut incoming = Incoming::new(body, s.idle, s.limiter.clone());
     let keep = q.keep || caller.role == Role::Drop;
     let writers = Arc::new(Semaphore::new(BATCH_WRITERS));
@@ -2835,17 +2880,19 @@ async fn batch(
             return Err(bad);
         }
         left = left.checked_sub(4 + n as u64 + item.size).ok_or(bad)?;
-        // Waits here while the disk is behind, so memory stays bounded.
+        // Waits here while the disk is behind, so memory stays bounded: a file
+        // of 1 MiB counts as three.
         let writing = writers
             .clone()
-            .acquire_owned()
+            .acquire_many_owned(1 + (item.size >> 19) as u32)
             .await
             .map_err(|_| IO_ERROR)?;
         let data = incoming.take(item.size as usize).await?;
         let (s, caller, offer) = (s.clone(), caller.clone(), q.offer.clone());
+        let folders = folders.clone();
         tasks.push(tokio::spawn(async move {
             let _writing = writing;
-            take_item(&s, &caller, offer.as_deref(), item, data, keep).await
+            take_item(&s, &caller, offer.as_deref(), item, data, keep, folders).await
         }));
     }
     incoming.finish().await?;
@@ -2867,7 +2914,49 @@ async fn batch(
             },
         });
     }
+    // Nobody is told that a file arrived before its name is on the disk.
+    blocking(move || {
+        folders.flush();
+        Ok(())
+    })
+    .await?;
     Ok(Json(done))
+}
+
+/// The folders one [`batch`] writes to. Each is checked and opened once, and
+/// flushed once at the end, instead of for every file.
+struct Folders {
+    /// Bytes that must be free, for the whole batch.
+    need: u64,
+    open: std::sync::Mutex<HashMap<String, files::Anchor>>,
+}
+
+impl Folders {
+    fn anchor(&self, s: &Share, rel: &str) -> Result<files::Anchor, Failure> {
+        files::validate(rel).map_err(|_| INVALID)?;
+        let (folder, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = open.get(folder) {
+            return Ok(at.sibling(name));
+        }
+        let dest = files::resolve(&s.root, rel).map_err(|_| INVALID)?;
+        if space_for(&dest) < self.need {
+            return Err(NO_SPACE);
+        }
+        let at = files::Anchor::new(&s.dir, rel, true).map_err(|_| INVALID)?;
+        open.insert(folder.to_owned(), at.sibling(name));
+        Ok(at)
+    }
+
+    fn flush(&self) {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let all: Vec<&files::Anchor> = open.values().collect();
+        std::thread::scope(|scope| {
+            for some in all.chunks(all.len().div_ceil(8).max(1)) {
+                scope.spawn(|| some.iter().for_each(|at| at.flush()));
+            }
+        });
+    }
 }
 
 async fn take_item(
@@ -2877,6 +2966,7 @@ async fn take_item(
     item: Item,
     data: Vec<u8>,
     keep: bool,
+    folders: Arc<Folders>,
 ) -> Result<Option<String>, Failure> {
     if item.dir {
         let paid = toll(s, caller, offer, 0)?;
@@ -2884,31 +2974,33 @@ async fn take_item(
         paid.arrived();
         return Ok(None);
     }
-    let asked = item.path.clone();
-    if hex::encode(Sha256::digest(&data)) != item.hash {
-        return Err(CHANGED);
-    }
-    let paid = toll(s, caller, offer, item.size)?;
-    let q = Params {
-        path: item.path,
-        keep,
-        ..Params::default()
-    };
-    let at = prepare(s, caller, &q, item.size).await?;
-    let tmp = blocking(move || {
+    let Item {
+        path: asked,
+        size,
+        hash,
+        ..
+    } = item;
+    let paid = toll(s, caller, offer, size)?;
+    let guard = lock_path(&s.locks, &asked).await;
+    let (share, rel) = (s.clone(), asked.clone());
+    let path = blocking(move || {
+        let _guard = guard;
+        if hex::encode(Sha256::digest(&data)) != hash {
+            return Err(CHANGED);
+        }
+        let at = folders.anchor(&share, &rel)?;
         let tmp = at.stage().map_err(|_| IO_ERROR)?;
         tmp.as_file().write_all(&data).map_err(|_| IO_ERROR)?;
-        Ok(tmp)
+        if !keep {
+            at.publish(tmp, None).map_err(not_published)?;
+            return Ok(rel);
+        }
+        let name = at.publish_beside(tmp, Some(&hash)).map_err(not_published)?;
+        Ok(in_folder_of(&rel, name))
     })
     .await?;
-    let how = if keep {
-        Precondition::Beside(Some(item.hash))
-    } else {
-        Precondition::New
-    };
-    let path = publish(s, q.path, tmp, how).await?;
     paid.arrived();
-    s.arrived(caller, &path, item.size);
+    s.arrived(caller, &path, size);
     Ok((path != asked).then_some(path))
 }
 

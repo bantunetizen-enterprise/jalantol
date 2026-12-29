@@ -197,7 +197,7 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Download a file to a local file (use `-` to stream to stdout).
+    /// Download a file, or a folder with everything in it (use `-` to stream a file to stdout).
     Get {
         host: String,
         path: String,

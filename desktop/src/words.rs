@@ -1,4 +1,4 @@
-//! Notifications in the language of the pages. A page tells which one it uses
+//! Notifications and the tray menu in the language of the pages. A page tells which one it uses
 //! when it opens, so both always agree.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,4 +49,41 @@ pub fn why(text: &str) -> String {
         id = id.replace(en, own);
     }
     either(text.to_owned(), id)
+}
+
+/// A fixed text of the tray menu.
+pub fn tray(text: &str) -> &str {
+    const TEXTS: [(&str, &str); 24] = [
+        ("Open Jalantol", "Buka Jalantol"),
+        ("Send files…", "Kirim file…"),
+        ("Checking connection…", "Memeriksa koneksi…"),
+        ("Open setup to connect", "Buka pengaturan untuk menyambung"),
+        ("Restarting agent…", "Memulai ulang agen…"),
+        ("Back up now", "Cadangkan sekarang"),
+        ("Pause Drive 1 hour", "Jeda Drive 1 jam"),
+        ("Resume Drive", "Lanjutkan Drive"),
+        ("Pause after current file", "Jeda setelah file ini"),
+        ("Open restore folder", "Buka folder pemulihan"),
+        ("Reconnect Google Drive", "Sambungkan ulang Google Drive"),
+        ("Not sharing a folder", "Tidak berbagi folder"),
+        ("Starting share…", "Mulai berbagi…"),
+        ("Sharing a folder (locked)", "Berbagi folder (terkunci)"),
+        ("Stop sharing", "Berhenti berbagi"),
+        ("Keep sharing", "Tetap berbagi"),
+        ("drop-only inbox", "hanya menerima"),
+        ("read + write", "baca + tulis"),
+        ("read only", "hanya baca"),
+        ("Lock Jalantol", "Kunci Jalantol"),
+        ("Quit and stop agent", "Keluar dan hentikan agen"),
+        ("On battery", "memakai baterai"),
+        ("Metered connection", "koneksi berkuota"),
+        ("GPU busy", "GPU sibuk"),
+    ];
+    if !INDONESIAN.load(Ordering::Relaxed) {
+        return text;
+    }
+    TEXTS
+        .iter()
+        .find(|(en, _)| *en == text)
+        .map_or(text, |(_, id)| id)
 }

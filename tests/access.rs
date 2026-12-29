@@ -605,6 +605,72 @@ fn a_share_with_a_download_limit_does_not_exceed_it() {
     panic!("the share still runs after its last download");
 }
 
+/// The bytes of a preview are the file, so it uses up a download; a player that
+/// reads the file in pieces uses up one, not many.
+#[test]
+fn a_preview_counts_on_a_share_with_a_download_limit() {
+    let size = 300_000;
+    let ticket = |s: &Share, name: &str| {
+        let post = client().post(format!("{}/media-ticket", s.url));
+        let made: Value = s
+            .send(KEY, post.json(&json!({"path": name})))
+            .json()
+            .unwrap();
+        format!("{}/stream/{}", s.url, made["ticket"].as_str().unwrap())
+    };
+    let read = |url: &str, range: &str| {
+        let got = client().get(url).header("range", range).send().unwrap();
+        (got.status().as_u16(), got.bytes().unwrap().len())
+    };
+    let mut s = Share::start(&["--max-downloads", "2"]);
+    for name in ["a.mp4", "b.mp4", "c.mp4"] {
+        fs::write(s.root.path().join(name), noise(size)).unwrap();
+    }
+    let left = |s: &Share| {
+        let answer = s.get(KEY, "/list?path=");
+        let left = answer.headers()["x-jalantol-downloads"].to_str().unwrap();
+        left.to_owned()
+    };
+    let a = ticket(&s, "a.mp4");
+    // The index at the end, then the rest: one viewing.
+    assert_eq!(read(&a, "bytes=290000-"), (206, 10_000));
+    assert_eq!(left(&s), "2/2");
+    assert_eq!(read(&a, "bytes=0-289999"), (206, 290_000));
+    s.log("preview", 1);
+    // Watching the same again costs nothing more.
+    assert_eq!(read(&a, "bytes=0-"), (206, size));
+    assert_eq!(left(&s), "1/2");
+    assert_eq!(read(&ticket(&s, "b.mp4"), "bytes=0-"), (206, size));
+    for _ in 0..200 {
+        if s.child.try_wait().unwrap().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the share still runs after its last download");
+}
+
+/// The desktop app turns this line into a notification.
+#[test]
+fn the_owner_hears_when_a_link_is_used() {
+    let s = Share::start(&["--desktop-child"]);
+    fs::write(s.root.path().join("a.txt"), "inside").unwrap();
+    let url = s.cli(&["link", s.folder(), "a.txt", "--downloads", "2"]);
+    let link = url
+        .trim()
+        .split_once("/#k=")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    // The owner's own key says nothing.
+    assert_eq!(s.get(KEY, "/file?path=a.txt").text().unwrap(), "inside");
+    assert_eq!(s.get(link, "/file?path=a.txt").text().unwrap(), "inside");
+    let used: Value = serde_json::from_str(&s.wait("Link used: ")).unwrap();
+    assert_eq!((&used["path"], &used["left"]), (&json!("a.txt"), &json!(1)));
+}
+
 #[test]
 fn many_small_files_come_in_one_answer() {
     let s = Share::start(&[]);

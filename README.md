@@ -120,7 +120,7 @@ This starts a **read-only** share. Keep the terminal open and the PC awake, and 
 Handy `serve` options:
 - `--write` — allow authenticated uploads and explicit replacements
 - `--drop-only` — upload-only inbox that hides existing files and blocks downloads
-- `--for 30m` — auto-stop after a duration (`--once` stops after 1 download; `--max-downloads 5` after 5; previews in the browser do not count)
+- `--for 30m` — auto-stop after a duration (`--once` stops after 1 download; `--max-downloads 5` after 5; opening a file in the browser counts too, and the page asks first)
 - `--limit 15M` — cap transfer speed (`500K`, `10M`, or `25` for 25 MB/s) so calls stay smooth
 - `--qr` — print a scannable QR code in the terminal (handy over SSH)
 
@@ -321,6 +321,7 @@ jalantol ping "$PC"                            # measure RTT & speed (flags slow
 jalantol ls "$PC" --human --sort modified      # human-readable listing with folder totals
 jalantol ls "$PC" --search report              # instant recursive filename search (no hashing)
 jalantol get "$PC" "Shot list.csv" ./shots.csv --replace --limit 20M
+jalantol get "$PC" Photos            # a whole folder; run it again to go on after a failure
 jalantol send "$PC" ./checkpoint.pt "Runs/checkpoint.pt" --replace   # FastCDC delta >= 8 MiB
 jalantol verify "$PC" ~/datasets               # end-to-end SHA-256 verification (read-only)
 
@@ -488,6 +489,7 @@ jalantol trash empty ~/Studio --older-than 7       # delete permanently
 - Agreed SHA-256 history lives in Jalantol's data folder (`~/.local/share/jalantol/sync`, `~/Library/Application Support/jalantol/sync`, `%LOCALAPPDATA%\.jalantol\sync`), never cluttering your synced folder. History follows the share itself whether you connect by name or IP, and dry runs leave it untouched.
 - Both sides cache file hashes by size, mtime and file identity, and Merkle folder hashes let an unchanged share finish in a single request.
 - Up to 4 files transfer concurrently, and small files under 256 KiB travel many per request in both directions. Every transfer is verified with SHA-256 and atomically staged.
+- When the other side restarts or sleeps, `send`, `get` and `sync` wait up to a minute for it and go on by themselves.
 - Interrupted transfers of `>= 4 MiB` resume from `.jalantol-*.part` files (kept for 7 days; stale temps older than 1 hour are swept automatically). Changed files of `>= 8 MiB` use FastCDC content-defined delta transfers.
 - A sync does not replicate empty folders (`send` does) or file metadata. New files receive standard local permissions; replaced files keep theirs. Dot-prefixed entries, symlinks, Windows reparse points, special files and unsupported names are skipped.
 - Use trusted folders without untrusted local writers or hard links to sensitive files. A writable share can consume the host's available disk space.

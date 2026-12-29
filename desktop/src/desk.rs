@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 const OFFER_LIFE: Duration = Duration::from_secs(300);
 /// Newest arrivals and warnings kept for the share page.
 const KEPT: usize = 30;
+/// The same file through the same link is told once in this time.
+const LINK_QUIET: Duration = Duration::from_secs(60);
 /// How long a copied key stays in the clipboard.
 const COPIED: Duration = Duration::from_secs(60);
 
@@ -46,6 +48,8 @@ pub struct Desk {
     unsaid: Vec<(String, usize)>,
     /// Said at once, because somebody waits or something is wrong.
     urgent: Vec<String>,
+    /// Who used a link for which file, lately.
+    used: Vec<((String, String), Instant)>,
 }
 impl Desk {
     /// Reads one line; false when it is not for the desk.
@@ -69,6 +73,23 @@ impl Desk {
                 }
                 self.received.push_front(note);
                 self.received.truncate(KEPT);
+            }
+        } else if let Some(note) = line.strip_prefix("Link used: ") {
+            if let Ok(note) = serde_json::from_str::<Value>(note) {
+                let from = note["from"].as_str().unwrap_or("A device").to_owned();
+                let path = note["path"].as_str().unwrap_or_default().to_owned();
+                // A browser may fetch one file through several requests.
+                self.used.retain(|(_, at)| at.elapsed() < LINK_QUIET);
+                let what = (from, path);
+                if !self.used.iter().any(|(w, _)| *w == what) {
+                    let (from, path) = &what;
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    self.urgent.push(either(
+                        format!("{from} downloaded {name} with your link"),
+                        format!("{from} mengunduh {name} lewat tautan Anda"),
+                    ));
+                    self.used.push((what, Instant::now()));
+                }
             }
         } else if let Some(alert) = line.strip_prefix("Alert: ") {
             let id = alert.replace(
@@ -363,6 +384,9 @@ mod tests {
             )));
         }
         assert!(desk.read("Alert: laptop tried several wrong access keys"));
+        for _ in 0..2 {
+            assert!(desk.read(r#"Link used: {"from":"mac","path":"a/b.txt","left":0}"#));
+        }
         assert!(desk.read("Offer: not json"), "a damaged line is dropped");
         let news = desk.news();
         assert_eq!(
@@ -370,6 +394,7 @@ mod tests {
             [
                 "phone wants to send 3 files. Open Jalantol to accept.",
                 "laptop tried several wrong access keys",
+                "mac downloaded b.txt with your link",
                 "Received 35 files from phone"
             ]
         );

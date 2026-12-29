@@ -13,11 +13,12 @@ const bin = path.resolve(process.argv[2]);
   fs.writeFileSync(path.join(dir, "hello.txt"), "hello");
   // Named like a text of the page: a translation must leave it alone.
   fs.mkdirSync(path.join(dir, "Read"));
+  fs.writeFileSync(path.join(dir, "Read", "inside.txt"), "in a folder");
   const env = { ...process.env, JALANTOL_STATE_DIR: path.join(root, "state"), JALANTOL_CACHE_DIR: path.join(root, "cache") };
   delete env.JALANTOL_TOKEN;
   const kids = [], errors = [];
   const start = (...args) => new Promise((ok, no) => {
-    const p = spawn(bin, ["serve", dir, "--port", "0", ...args], { env });
+    const p = spawn(bin, ["serve", dir, "--port", start.port || "0", ...args], { env: { ...env, ...start.env } });
     kids.push(p);
     let out = "";
     p.stdout.on("data", (d) => {
@@ -74,6 +75,28 @@ const bin = path.resolve(process.argv[2]);
       assert(await phone.locator("#sendNote").isVisible());
       assert(await phone.locator("#leave").isVisible());
       assert.equal((await seen()).over, 0, `${locale} ${width}: too wide with menus`);
+      // A preview: its buttons take little room, and Back closes only it.
+      await phone.locator(".row", { hasText: "Read" }).click();
+      const inside = phone.url();
+      await phone.locator(".row", { hasText: "inside.txt" }).click();
+      const modal = phone.locator("#previewModal[open]");
+      await modal.locator("pre", { hasText: "in a folder" }).waitFor();
+      const head = await phone.locator("#previewModal .preview-head").evaluate((e) => e.getBoundingClientRect().height);
+      assert(head < 115, `${locale} ${width}: the preview's buttons are ${head} px high`);
+      assert(await phone.locator("#previewCopy").isHidden());
+      await phone.click("#previewMoreBtn");
+      assert(await phone.locator("#previewCopy").isVisible());
+      assert.equal((await seen()).over, 0, `${locale} ${width}: too wide with a preview`);
+      await phone.goBack();
+      await modal.waitFor({ state: "detached" });
+      assert.equal(phone.url(), inside, "Back left the folder too");
+      await phone.locator(".row", { hasText: "inside.txt" }).click();
+      await modal.waitFor();
+      await phone.click("#previewClose");
+      await modal.waitFor({ state: "detached" });
+      await phone.waitForFunction(() => !history.state?.preview);
+      await phone.goBack();
+      await phone.locator(".row", { hasText: "hello.txt" }).waitFor();
       await context.close();
     }
 
@@ -87,6 +110,36 @@ const bin = path.resolve(process.argv[2]);
     await again.waitForSelector("#gate:not([hidden]) #error:not(:empty)");
     share.p.kill();
     await new Promise((r) => share.p.on("exit", r));
+
+    // An upload goes on when the share comes back, from where it was.
+    const big = path.join(root, "big.bin"), bytes = Buffer.alloc(30 << 20, "jalantol ");
+    fs.writeFileSync(big, bytes);
+    start.env = { JALANTOL_TOKEN: "1234567890abcdef1234567890abcdef" };
+    const first = await start("--write", "--limit", "10M");
+    const up = await open(first.url + "#k=" + start.env.JALANTOL_TOKEN);
+    await up.locator(".row", { hasText: "hello.txt" }).waitFor();
+    await up.setInputFiles("#picker", big);
+    await up.getByText(/ left$/).waitFor();
+    first.p.kill("SIGKILL");
+    await up.getByText("Reconnecting…").waitFor();
+    start.port = new URL(first.url).port;
+    const second = await start("--write");
+    start.port = "";
+    await up.getByText(/Uploaded 1 of 1/).waitFor({ timeout: 20000 });
+    assert(fs.readFileSync(path.join(dir, "big.bin")).equals(bytes));
+    second.p.kill();
+
+    // Where downloads are limited, a file opens only after a question.
+    const few = await start("--max-downloads", "1");
+    const once = await open(few.url + "#k=" + start.env.JALANTOL_TOKEN);
+    await once.locator(".row", { hasText: "hello.txt" }).click();
+    await once.getByText(/allows 1 more download, and opening a file counts/).waitFor();
+    assert.equal(few.p.exitCode, null);
+    const ended = new Promise((r) => few.p.on("exit", r));
+    await once.getByText("Open anyway").click();
+    await once.locator("#previewBody pre", { hasText: "hello" }).waitFor();
+    await ended;
+    start.env = {};
 
     const inbox = await start("--drop-only");
     const drop = await open(inbox.url + "#k=" + inbox.key);

@@ -53,6 +53,10 @@ const words = {
   "The other device did not accept these files": "Perangkat lain tidak menerima file ini",
   "Connection failed": "Koneksi gagal",
   "Connection lost": "Koneksi terputus",
+  "Reconnecting…": "Menyambung lagi…",
+  "Waiting for the other device…": "Menunggu perangkat lain…",
+  "Open anyway": "Tetap buka",
+  "This share allows 1 more download, and opening a file counts as one. The share ends after it.": "Berbagi ini mengizinkan 1 unduhan lagi, dan membuka file dihitung satu. Setelah itu berbagi berakhir.",
   "Upload failed": "Unggahan gagal",
   "Cancelled": "Dibatalkan",
 
@@ -489,6 +493,7 @@ const words = {
 // Texts with a number or a name inside. The name itself is passed on unchanged.
 const files = "(\\d+) files?";
 const forms = [
+  ["^This share allows (\\d+) more downloads, and opening a file counts as one\\.$", "Berbagi ini mengizinkan $1 unduhan lagi, dan membuka file dihitung satu."],
   [`^${files}$`, "$1 file"],
   // The longer text with empty folders comes first.
   [`^${files}, (.+?), (\\d+) empty folders?(?:\\. (\\d+) hidden, linked or unreadable not included)?$`, (_, n, size, empty, left) => `${n} file, ${size}, ${empty} folder kosong${left ? `. ${left} tersembunyi, tautan, atau tak terbaca tidak disertakan` : ""}`],

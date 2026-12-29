@@ -288,6 +288,134 @@ fn a_stopped_transfer_continues_where_it_was() {
     assert_eq!(count(&b.inbox()), 2, "nothing arrived twice");
 }
 
+/// Waits until `dir` holds a part file of at least `size` bytes.
+fn wait_for_part(dir: &Path, size: u64, child: &mut Child) {
+    let start = Instant::now();
+    loop {
+        let there = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .filter_map(|e| Some(fs::metadata(e.path()).ok()?.len()))
+            .sum::<u64>();
+        if there >= size {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "no part file");
+        assert!(child.try_wait().unwrap().is_none(), "finished too soon");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Nobody has to start a transfer again because the other side restarted.
+#[test]
+fn transfers_go_on_when_the_share_comes_back() {
+    let mut b = Bench::new(&["--write", "--limit", "20M"]);
+    let data = noise(40 << 20);
+    let large = b.mine("big.bin", &data);
+    let away = Duration::from_millis(1500);
+
+    let mut child = b.command(&["send", &b.host(), &large]).spawn().unwrap();
+    wait_for_part(&b.inbox(), 4 << 20, &mut child);
+    b.stop();
+    std::thread::sleep(away);
+    b.start(&["--write", "--limit", "20M"]);
+    assert!(child.wait().unwrap().success());
+    assert!(b.got("big.bin") == data);
+
+    let back = b.dir.path().join("back");
+    fs::create_dir(&back).unwrap();
+    let mut get = b.command(&["get", &b.host(), "big.bin"]);
+    let mut child = get.current_dir(&back).spawn().unwrap();
+    wait_for_part(&back, 4 << 20, &mut child);
+    b.stop();
+    std::thread::sleep(away);
+    b.start(&["--write"]);
+    assert!(child.wait().unwrap().success());
+    assert!(fs::read(back.join("big.bin")).unwrap() == data);
+    assert_eq!(count(&back), 1, "no part file is left");
+}
+
+#[test]
+fn a_transfer_gives_up_on_a_share_that_stays_away() {
+    let mut b = Bench::new(&["--write", "--limit", "10M"]);
+    let large = b.mine("big.bin", &noise(40 << 20));
+    let mut send = b.command(&["send", &b.host(), &large]);
+    let send = send.env("JALANTOL_PATIENCE", "2").stderr(Stdio::piped());
+    let mut child = send.spawn().unwrap();
+    wait_for_part(&b.inbox(), 1 << 20, &mut child);
+    b.stop();
+    let since = Instant::now();
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(since.elapsed() < Duration::from_secs(25), "{said}");
+    assert!(said.contains("Connection lost"), "{said}");
+    // The address of an upload holds its path and a token.
+    assert!(!said.contains("stream="), "{said}");
+    // One that never answered is not waited for.
+    let since = Instant::now();
+    b.refused(&["ls", &b.host()]);
+    assert!(since.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn get_takes_folders_and_says_why_it_cannot() {
+    let b = Bench::new(&["--write"]);
+    for (name, text) in [
+        ("trip/day 1/a.txt", "a"),
+        ("trip/b.txt", "b"),
+        ("c.txt", "c"),
+    ] {
+        let at = b.inbox().join(name);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, text).unwrap();
+    }
+    let here = b.dir.path().join("here");
+    fs::create_dir(&here).unwrap();
+    let get = |args: &[&str]| {
+        let mut command = b.command(&["get", &b.host()]);
+        let out = command.args(args).current_dir(&here).output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8(said).unwrap())
+    };
+    let read = |name: &str| fs::read_to_string(here.join(name)).unwrap();
+    let (ok, said) = get(&["trip"]);
+    assert!(ok, "{said}");
+    assert_eq!(
+        (read("trip/day 1/a.txt"), read("trip/b.txt")),
+        ("a".into(), "b".into())
+    );
+    assert!(!here.join("c.txt").exists());
+    // Again: what is missing comes, a changed file stays unless asked.
+    fs::remove_file(here.join("trip/b.txt")).unwrap();
+    fs::write(here.join("trip/day 1/a.txt"), "mine").unwrap();
+    let (ok, said) = get(&["trip"]);
+    assert!(ok, "{said}");
+    assert_eq!(
+        (read("trip/day 1/a.txt"), read("trip/b.txt")),
+        ("mine".into(), "b".into())
+    );
+    let (ok, said) = get(&["trip", "--replace"]);
+    assert!(ok, "{said}");
+    assert_eq!(read("trip/day 1/a.txt"), "a");
+    let (ok, said) = get(&["trip/day 1", "other"]);
+    assert!(ok, "{said}");
+    assert_eq!(read("other/a.txt"), "a");
+    assert_eq!(count(&here), 2);
+
+    let (ok, said) = get(&["nothing"]);
+    assert!(
+        !ok && said.contains("no file or folder named nothing"),
+        "{said}"
+    );
+    let (ok, said) = get(&["trip", "-"]);
+    assert!(!ok && said.contains("is a folder"), "{said}");
+    // Another file is not overwritten.
+    let (ok, said) = get(&["c.txt", "trip/b.txt"]);
+    assert!(!ok && said.contains("already exists"), "{said}");
+}
+
 /// The desktop's progress bar and time left come from these numbers.
 #[test]
 fn one_large_file_reports_its_progress() {

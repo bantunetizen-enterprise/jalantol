@@ -42,7 +42,7 @@ function applyShareAppearance() {
   window.dispatchEvent(new Event('jt-theme'));
 }
 applyShareAppearance();
-for (const [button, box] of [['menuBtn', document.querySelector('header')], ['moreBtn', el('browser')]]) {
+for (const [button, box] of [['menuBtn', document.querySelector('header')], ['moreBtn', el('browser')], ['previewMoreBtn', el('previewModal')]]) {
   if (el(button) && box) el(button).onclick = () => {
     const open = box.classList.toggle(button === 'menuBtn' ? 'open' : 'more');
     el(button).setAttribute('aria-expanded', String(open));
@@ -271,7 +271,9 @@ async function api(url) {
       redirect: 'error'
     });
   } catch {
-    throw new Error('Cannot reach ' + location.host + ' — check that Tailscale is connected and jalantol serve is still running.');
+    const error = new Error('Cannot reach ' + location.host + ' — check that Tailscale is connected and jalantol serve is still running.');
+    error.offline = true;
+    throw error;
   }
   if (res.status === 401) forget();
   if (!res.ok) throw new Error(await res.text() || 'Connection failed');
@@ -483,6 +485,24 @@ function previewKind(file) {
 
 const ticketCache = new Map();
 const ticketPending = new Map();
+// On a share with a download limit, looking at a file uses up a download, so
+// nothing is opened there that was not asked for.
+const limited = () => !!listing && (listing.once || listing.max_downloads != null);
+function askBeforeOpening(open) {
+  const left = Number(listing.downloads_remaining ?? 1);
+  const box = document.createElement('div');
+  box.className = 'preview-ask';
+  const text = document.createElement('p');
+  text.textContent = left === 1
+    ? 'This share allows 1 more download, and opening a file counts as one. The share ends after it.'
+    : `This share allows ${left} more downloads, and opening a file counts as one.`;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'Open anyway';
+  button.onclick = open;
+  box.append(text, button);
+  el('previewBody').replaceChildren(box);
+}
 async function issueMediaUrl(path, signal) {
   const cached = ticketCache.get(path);
   if (cached && cached.exp > Date.now() + 30000) return cached.url;
@@ -651,7 +671,7 @@ async function stepMini(delta, wrap = true) {
     ? miniQueue
     : previewableList().filter(x => x.kind === 'audio').map(x => x.file.path);
   const idx = tracks.indexOf(miniCurrentPath);
-  if (idx < 0 || tracks.length < 2) return;
+  if (idx < 0 || tracks.length < 2 || limited()) return;
   const raw = idx + delta;
   if (!wrap && (raw < 0 || raw >= tracks.length)) return;
   const nextPath = tracks[(raw + tracks.length) % tracks.length];
@@ -1169,7 +1189,14 @@ if (el('previewModal')) {
     previewCurrentPath = null;
     clearPreviewMedia();
     syncMediaSessionAfterPreview();
+    el('previewModal').classList.remove('more');
+    el('previewMoreBtn')?.setAttribute('aria-expanded', 'false');
+    // Closed by a button or Esc: take back the entry that opening it added.
+    if (key && history.state?.preview) history.back();
   });
+  addEventListener('popstate', () => { if (!history.state?.preview) closePreview(); });
+  // Reloaded while a preview was open.
+  if (history.state?.preview) history.replaceState(null, '', location.href);
 }
 function visibleEntries() {
   const entries = listing?.entries || [];
@@ -1462,7 +1489,7 @@ async function createGuestLink(file, fileName, maxDownloads = null, replacePrev 
     el('guestQrBox')?.querySelectorAll('button').forEach(b => { b.disabled = false; });
   }
 }
-async function openPreview(file, kind, { keepSlideshow = false } = {}) {
+async function openPreview(file, kind, { keepSlideshow = false, agreed = false } = {}) {
   const dlg = el('previewModal');
   if (!dlg) return download(file.path);
   const seq = ++previewSeq;
@@ -1487,7 +1514,16 @@ async function openPreview(file, kind, { keepSlideshow = false } = {}) {
     };
   }
   el('previewBody').textContent = 'Loading preview…';
-  if (!dlg.open) dlg.showModal();
+  if (!dlg.open) {
+    dlg.showModal();
+    // Back closes the preview instead of leaving the folder behind it.
+    history.pushState({ preview: true }, '', location.href);
+  }
+  if (limited() && !agreed) {
+    if (el('previewCopy')) el('previewCopy').hidden = true;
+    askBeforeOpening(() => openPreview(file, kind, { agreed: true }));
+    return;
+  }
   const controller = previewAbort = new AbortController();
   try {
     // Prefer scoped Range streaming for audio/video/pdf/raster images (instant start, 0 MB JS RAM).
@@ -1531,7 +1567,7 @@ async function openPreview(file, kind, { keepSlideshow = false } = {}) {
           // Prefetch the next raster image's ticket so stepping right is instantaneous.
           if (multi && pos >= 0) {
             const next = list[(pos + 1) % list.length];
-            if (next.kind === 'image' && !/\.svg$/i.test(next.file.path)) issueMediaUrl(next.file.path).catch(() => {});
+            if (next.kind === 'image' && !limited() && !/\.svg$/i.test(next.file.path)) issueMediaUrl(next.file.path).catch(() => {});
           }
         }
         el('previewDownload').onclick = () => download(file.path);
@@ -1951,7 +1987,7 @@ function renderCategories() {
     b.onclick = () => { catFilter = id; draw(); };
     return b;
   });
-  if (audioFiles.length >= 2 && el('miniPlayer') && el('miniAudio')) {
+  if (audioFiles.length >= 2 && !limited() && el('miniPlayer') && el('miniAudio')) {
     const playAll = document.createElement('button');
     playAll.type = 'button';
     playAll.className = 'cat-pill play-all';
@@ -2254,7 +2290,7 @@ function draw() {
       const thumb = document.createElement('button');
       thumb.type = 'button';
       thumb.className = 'tile-thumb';
-      if (!file.dir && kind === 'image' && !/\.svg$/i.test(file.path) && file.size <= THUMB_MAX_BYTES && !navigator.connection?.saveData) {
+      if (!file.dir && kind === 'image' && !limited() && !/\.svg$/i.test(file.path) && file.size <= THUMB_MAX_BYTES && !navigator.connection?.saveData) {
         const img = document.createElement('img');
         img.alt = name;
         img.loading = 'lazy';
@@ -3023,11 +3059,13 @@ function sendChunk(blob, query, offset, totalSize, sending, updateBar = true) {
   return new Promise((resolve, reject) => {
     const xhr = active = new XMLHttpRequest();
     activeXhrs.add(xhr);
+    movedAt = performance.now();
     const doneXhr = () => { activeXhrs.delete(xhr); if (active === xhr) active = null; };
     xhr.open('PUT', '/file?' + new URLSearchParams(offerId ? { ...query, offer: offerId } : query));
     xhr.setRequestHeader('Authorization', 'Bearer ' + key);
     xhr.upload.onprogress = e => {
       if (!e.lengthComputable || !totalSize) return;
+      movedAt = performance.now();
       const done = offset + e.loaded;
       if (updateBar) el('progress').value = Math.min(1, done / totalSize);
       sending(e.loaded, done);
@@ -3045,7 +3083,16 @@ function sendChunk(blob, query, offset, totalSize, sending, updateBar = true) {
     xhr.send(blob);
   });
 }
+// Bytes that nobody confirmed for a while are no speed worth showing.
+let movedAt = 0;
+setInterval(() => {
+  if (activeXhrs.size && performance.now() - movedAt > 3000) el('rate').textContent = 'Waiting for the other device…';
+}, 1000);
+// How long an upload waits for a share that went away: restarting, or back
+// from sleep or another network.
+const RECONNECT_MS = 60000;
 async function sendFile(file, path, hash, sending, onAttempt, updateBar = true) {
+  let lost = 0, best = -1, refused = 0;
   for (let attempt = 0; ; attempt++) {
     if (cancelled) throw new Error('Cancelled');
     onAttempt?.();
@@ -3056,7 +3103,14 @@ async function sendFile(file, path, hash, sending, onAttempt, updateBar = true) 
         const r = await api('/resume?' + new URLSearchParams({ path, hash }));
         const data = await r.json();
         if (data.offset > 0 && data.offset <= file.size) offset = data.offset;
-      } catch {}
+      } catch (error) {
+        // Still away. Sending from the start now would throw away what is there.
+        if (error.offline && lost) {
+          if (cancelled || performance.now() - lost > RECONNECT_MS) throw new Error('Connection lost');
+          await pause(2000, uploadAbort?.signal);
+          continue;
+        }
+      }
       if (offset > 0 && attempt === 0) {
         flashStatus(`Resuming ${file.name} from ${size(offset)}…`, 3000);
       }
@@ -3069,8 +3123,17 @@ async function sendFile(file, path, hash, sending, onAttempt, updateBar = true) 
       await sendChunk(slice, query, offset, file.size, sending, updateBar);
       return;
     } catch (err) {
-      if (!err.retry || attempt >= 3 || cancelled) throw err;
-      await pause(1000 * 2 ** attempt, uploadAbort?.signal);
+      if (!err.retry || cancelled) throw err;
+      if (err.status) {
+        if (++refused > 3) throw err;
+      } else {
+        // Counted from the last time this file got further.
+        if (offset > best) { best = offset; lost = 0; }
+        lost ||= performance.now();
+        if (performance.now() - lost > RECONNECT_MS) throw err;
+        el('rate').textContent = 'Reconnecting…';
+      }
+      await pause(Math.min(1000 * 2 ** attempt, 4000), uploadAbort?.signal);
     }
   }
 }

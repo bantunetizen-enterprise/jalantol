@@ -5,6 +5,7 @@
 //! leaving out the last byte does not make a copy free.
 
 use super::*;
+use std::collections::HashSet;
 
 /// A one-time link that is used up, or was started from another device.
 const LINK_USED: Failure = (
@@ -34,7 +35,8 @@ pub(super) enum Count {
     Download,
     /// Goes on with a download that was counted before.
     Again,
-    /// Looking at a file in the browser.
+    /// Looking at a file in the browser. Uses up `--max-downloads` like a
+    /// download, once per device and file, because the bytes are the same.
     Preview,
 }
 
@@ -47,8 +49,16 @@ struct Inner {
     running: u64,
     /// Devices that use a link with a download limit, by the link's name.
     links: HashMap<String, Vec<Claim>>,
-    pieces: HashMap<(IpAddr, String, String), Pieces>,
+    pieces: HashMap<Key, Pieces>,
+    /// Previews under way on a limited share. A player reads one file through
+    /// several requests at once, which share one place.
+    viewing: HashMap<Key, u32>,
+    /// Previews that were counted.
+    viewed: HashSet<Key>,
 }
+
+/// A device, its key and a file.
+type Key = (IpAddr, String, String);
 
 struct Claim {
     ip: IpAddr,
@@ -81,12 +91,18 @@ pub(super) struct Place {
     size: u64,
     count: Count,
     slot: bool,
+    viewing: bool,
     claimed: bool,
 }
 
 impl Limits {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Downloads under way that will count.
+    pub(super) fn running(&self) -> u64 {
+        self.lock().running
     }
 }
 
@@ -108,12 +124,37 @@ impl Place {
             size,
             count,
             slot: false,
+            viewing: false,
             claimed: false,
         };
-        if count != Count::Download {
+        if count == Count::Again {
             return Ok(place);
         }
         let mut inner = share.limits.lock();
+        if count == Count::Preview {
+            let key = place.key();
+            let Some((limit, _)) = &share.max_downloads else {
+                return Ok(place);
+            };
+            if inner.viewed.contains(&key) {
+                return Ok(place);
+            }
+            if let Some(n) = inner.viewing.get_mut(&key) {
+                *n += 1;
+            } else {
+                let done = share.downloads.load(Ordering::Relaxed);
+                if done >= *limit {
+                    return Err(LIMIT_REACHED);
+                }
+                if done + inner.running >= *limit {
+                    return Err(LAST_RUNNING);
+                }
+                inner.running += 1;
+                inner.viewing.insert(key, 1);
+            }
+            place.viewing = true;
+            return Ok(place);
+        }
         if let Some((limit, _)) = &share.max_downloads {
             let done = share.downloads.load(Ordering::Relaxed);
             if done >= *limit {
@@ -159,13 +200,19 @@ impl Place {
         Ok(place)
     }
 
+    fn key(&self) -> Key {
+        (self.caller.ip, self.caller.name.clone(), self.path.clone())
+    }
+
     /// Notes that `sent` bytes left; `completed` when that is all of the range
     /// that was asked for.
     pub(super) fn finish(&mut self, completed: bool, to_end: bool, sent: u64) -> Went {
         {
             let mut inner = self.share.limits.lock();
-            let key = (self.caller.ip, self.caller.name.clone(), self.path.clone());
-            if !(completed && to_end) {
+            let key = self.key();
+            // A player often reads only the end of a file, so for a preview the
+            // last byte says nothing: it is a copy once most of it was read.
+            if self.count == Count::Preview || !(completed && to_end) {
                 if inner.pieces.len() >= PIECES_CAP {
                     inner.pieces.retain(|_, p| p.at.elapsed() < PIECES_FOR);
                     if inner.pieces.len() >= PIECES_CAP {
@@ -188,7 +235,7 @@ impl Place {
                 } else {
                     pieces.sent >= self.size.saturating_add(self.size / 2)
                 };
-                if !(copy && self.count == Count::Download) {
+                if !copy || self.count == Count::Again {
                     // A file read in many small ranges gets a few entries.
                     if pieces.unlogged > 0 && (new || pieces.unlogged >= self.size / 2) {
                         return Went::Part(std::mem::take(&mut pieces.unlogged));
@@ -202,6 +249,13 @@ impl Place {
                     inner.running -= 1;
                 }
                 self.share.downloads.fetch_add(1, Ordering::Relaxed);
+            }
+            if std::mem::take(&mut self.viewing) && inner.viewing.remove(&key).is_some() {
+                inner.running -= 1;
+                inner.viewed.insert(key);
+                return Went::Whole(Some(
+                    self.share.downloads.fetch_add(1, Ordering::Relaxed) + 1,
+                ));
             }
         }
         if self.claimed
@@ -223,7 +277,7 @@ impl Place {
             return;
         }
         let mut inner = self.share.limits.lock();
-        let key = (self.caller.ip, self.caller.name.clone(), self.path.clone());
+        let key = self.key();
         let got = inner.pieces.get(&key).map_or(0, |p| p.sent);
         if let Some(claims) = inner.links.get_mut(&self.caller.name) {
             // Someone who got little may leave the link to another device.
@@ -243,6 +297,18 @@ impl Drop for Place {
     fn drop(&mut self) {
         if std::mem::take(&mut self.slot) {
             self.share.limits.lock().running -= 1;
+        }
+        if std::mem::take(&mut self.viewing) {
+            let mut inner = self.share.limits.lock();
+            let key = self.key();
+            // Gone when another request of the same preview counted it.
+            if let Some(n) = inner.viewing.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    inner.viewing.remove(&key);
+                    inner.running -= 1;
+                }
+            }
         }
         self.release(false);
     }

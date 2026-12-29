@@ -40,9 +40,30 @@ Release notes for each tagged version. Older releases are described on the
   count at all. This affected one-time links, `serve --once`,
   `--max-downloads` and `guest --max-downloads`. A download now takes its place
   when it starts, and a one-time link belongs to the first device that uses it.
+- On a share with a download limit, opening a file in the browser counts as a
+  download too, because the bytes are the same. The page asks before it does,
+  and shows no thumbnails there. The access log notes how much was viewed.
+- A notification says when somebody downloads a file with your link.
 - The access log also shows downloads that stopped partway, with their size.
 - `jalantol link` makes a link to one file that expires, optionally after one
   download (`--once`) or several (`--downloads 3`). `guest` links stay for people without the page. `--qr` shows a share or link as a QR code.
+
+### Transfers that finish by themselves
+
+- When the other side restarts, sleeps or changes networks, `send`, `get` and
+  `sync` wait up to a minute for it and go on from where they were; before,
+  most stopped with "nothing is listening". The browser page does the same and
+  says **Reconnecting…** instead of showing the last speed.
+- `jalantol get HOST FOLDER` downloads a whole folder. Files that are there
+  already stay, so running it again goes on after a failure.
+- `get` says why it cannot: no such file, or a folder where a file is needed.
+  A share that ended at its download limit is reported as that.
+
+### On a phone
+
+- The browser page fits: less used buttons are behind **Menu** and **More**,
+  also in a preview, and names no longer break in the middle.
+- Back closes a preview instead of leaving the folder behind it.
 
 ### Fewer leaks
 
@@ -66,12 +87,15 @@ Release notes for each tagged version. Older releases are described on the
   and a file is read once while it is sent. Older hosts still work.
 - Downloading many small files takes far fewer round trips: `pull` and `sync`
   fetch them in batches, as uploads already did.
+- Many small files are written with one folder flush per batch instead of one
+  per file. On a DGX Spark, over loopback, sending 30,000 files of about 100
+  bytes went from 12 to 3 seconds and getting 60,000 from 23 to 4 (single runs).
 - `send` moves up to four large files at once, the browser page three.
 
 ### Also
 
 - Every page is available in Indonesian: the browser share page, the desktop
-  app and the Drive dashboard.
+  app with its tray menu and notifications, and the Drive dashboard.
 - Right-clicking a row in the dashboard opens a menu.
 - **Key QR** in the desktop app now opens the share with its key in one scan.
 - Device keys and links cannot make guest links, and a preview link stops

@@ -31,12 +31,17 @@ pub const WORKERS: usize = 4;
 /// Small downloads spend their time waiting for the disk to flush, and flushes
 /// that overlap are committed together, so more of them run at once.
 const SMALL_WORKERS: usize = 32;
+/// Writers for files that come many to an answer; see [`SMALL_WORKERS`].
+const SAVERS: usize = 96;
 /// New files up to this size travel many to a request when the host takes that.
 pub const SMALL: u64 = files::SMALL;
 /// Files at least this large are uploaded and downloaded resumably.
 const RESUME_MIN: u64 = 4 << 20;
 /// A transfer fails when no bytes arrive for this long.
 const IDLE: Duration = Duration::from_secs(120);
+/// How long a transfer waits for a host that answered before and went away:
+/// restarting, or back from sleep or another network.
+const PATIENCE: Duration = Duration::from_secs(60);
 const CACHE_FILE: &str = ".jalantol-hashes.json";
 const LOCK_FILE: &str = ".jalantol-sync.lock";
 /// Progress is printed for transfers at least this large, this often.
@@ -205,6 +210,89 @@ impl fmt::Display for Unreachable {
 }
 impl std::error::Error for Unreachable {}
 
+/// A connection that broke while something was on its way.
+#[derive(Debug)]
+struct Interrupted(String);
+impl fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Interrupted {}
+
+/// True for a broken connection, as opposed to an answer or a local problem.
+fn broken(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.is::<Interrupted>() || c.is::<Unreachable>() || c.is::<reqwest::Error>())
+}
+
+fn patience() -> Duration {
+    // For the tests, which cannot wait a minute.
+    std::env::var("JALANTOL_PATIENCE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(PATIENCE, Duration::from_secs)
+}
+
+/// The tries of one request or transfer.
+#[derive(Default)]
+struct Tries {
+    /// When it first failed without getting further since.
+    since: Option<Instant>,
+    /// Failures in a row that got no further, of a host that does answer.
+    stuck: u32,
+    at: u64,
+    /// Whether anything was tried again, so an earlier try may have worked.
+    again: bool,
+}
+
+impl Tries {
+    /// Notes that `at` bytes are there now.
+    fn got(&mut self, at: u64) {
+        if at > self.at {
+            *self = Self {
+                at,
+                again: self.again,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// Waits as long as makes sense after `e`. False: give up.
+    fn again(&mut self, peer: &Peer, e: &anyhow::Error) -> bool {
+        let since = self.since.get_or_insert_with(Instant::now).elapsed();
+        if since >= patience() || crate::runlog::stopping() {
+            return false;
+        }
+        if !unreachable_error(e) {
+            self.stuck += 1;
+            if self.stuck > 4 {
+                return false;
+            }
+        }
+        self.again = true;
+        if broken(e) || status(e) == Some(StatusCode::RANGE_NOT_SATISFIABLE) {
+            return peer.await_host(e);
+        }
+        if retryable(e) {
+            std::thread::sleep(Duration::from_millis(250) * (1 << self.stuck.min(4)));
+            return true;
+        }
+        false
+    }
+}
+
+/// Whether the host answers, over all requests to it.
+#[derive(Default)]
+struct Contact {
+    /// It answered at least once.
+    ever: bool,
+    /// Since when it does not.
+    lost: Option<Instant>,
+    /// Downloads left and allowed, of a share with `--max-downloads`.
+    downloads: Option<(u64, u64)>,
+}
+
 /// A sync that `--max-change` stopped before it wrote anything.
 #[derive(Debug)]
 pub struct TooManyChanges(String);
@@ -303,7 +391,9 @@ fn unreachable(e: reqwest::Error) -> anyhow::Error {
             "could not reach {at}. Check that the host is awake and Tailscale is connected on both machines (try `tailscale ping`)"
         )))
     } else {
-        anyhow!("could not reach Jalantol at {at}: {e}")
+        // Without the address, which holds the path and a token.
+        let e = e.without_url();
+        anyhow::Error::new(Interrupted(format!("the connection to {at} broke: {e}")))
     }
 }
 
@@ -415,6 +505,10 @@ pub struct Peer {
     features: Mutex<Option<Features>>,
     json_out: AtomicBool,
     limiter: Option<std::sync::Arc<crate::server::RateLimiter>>,
+    contact: Mutex<Contact>,
+    /// The folder of the share that paths are relative to, for `get` of a
+    /// folder; unset for the whole share.
+    base: std::sync::OnceLock<String>,
 }
 
 /// An HTTP error status from the peer.
@@ -425,7 +519,11 @@ struct HttpError {
 }
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.status, self.message)
+        // An answer to HEAD has no text.
+        match self.message.trim() {
+            "" => write!(f, "{}", self.status),
+            why => write!(f, "{}: {why}", self.status),
+        }
     }
 }
 impl std::error::Error for HttpError {}
@@ -447,39 +545,10 @@ fn retryable(e: &anyhow::Error) -> bool {
     })
 }
 
-/// A broken connection or a temporary refusal, as opposed to a definite "no".
-fn transient(e: &anyhow::Error) -> bool {
-    status(e).is_none() || retryable(e) || status(e) == Some(StatusCode::RANGE_NOT_SATISFIABLE)
-}
-
 fn failed(response: Response) -> anyhow::Error {
     let status = response.status();
     let message = response.text().unwrap_or_default();
     HttpError { status, message }.into()
-}
-
-fn checked(req: RequestBuilder) -> Result<Response> {
-    let response = req.send().map_err(unreachable)?;
-    if !response.status().is_success() {
-        return Err(failed(response));
-    }
-    Ok(response)
-}
-
-/// Send, retrying a few times with backoff while the host is busy.
-fn retrying(mut make: impl FnMut() -> Result<RequestBuilder>) -> Result<Response> {
-    let mut delay = Duration::from_millis(500);
-    let mut attempt = 0;
-    loop {
-        match checked(make()?) {
-            Err(e) if attempt < 4 && retryable(&e) => {
-                attempt += 1;
-                std::thread::sleep(delay);
-                delay *= 2;
-            }
-            result => return result,
-        }
-    }
 }
 
 fn header_str<'a>(r: &'a Response, name: &str) -> Option<&'a str> {
@@ -523,6 +592,12 @@ fn verify_old(cache: &HashCache, rel: &str, dest: &Path, old: &str) -> Result<St
     }
 }
 
+/// Where a large download with this hash is collected.
+fn part_of(dest: &Path, hash: &str) -> PathBuf {
+    let short = hash.get(..16).unwrap_or(hash);
+    dest.with_file_name(format!(".jalantol-{short}.part"))
+}
+
 /// Publish a verified download, replacing `old` only if it is still there, and
 /// seed `HashCache` so the next sync does not re-hash every downloaded file.
 fn finish(
@@ -533,9 +608,22 @@ fn finish(
     cache: &HashCache,
     hash: Option<&str>,
 ) -> Result<()> {
+    publish(tmp, dest, old, rel, cache, hash)?;
+    files::sync_parent(dest)
+}
+
+/// [`finish`] without making the name durable, which is done once per folder.
+fn publish(
+    tmp: tempfile::NamedTempFile,
+    dest: &Path,
+    old: Option<&str>,
+    rel: &str,
+    cache: &HashCache,
+    hash: Option<&str>,
+) -> Result<()> {
     match old {
-        Some(old) => files::commit_over(tmp, dest, &verify_old(cache, rel, dest, old)?)?,
-        None => files::commit_new(tmp, dest)?,
+        Some(old) => files::publish_over(tmp, dest, &verify_old(cache, rel, dest, old)?)?,
+        None => files::publish_new(tmp, dest)?,
     }
     if let (Some(hash), Ok(stamp)) = (hash, Stamp::of_path(dest)) {
         cache.put(rel, stamp, hash.to_owned());
@@ -554,7 +642,7 @@ fn save_small(root: &Path, job: &Job, data: &[u8], cache: &HashCache) -> Result<
     );
     let mut tmp = files::stage_content(&dest)?;
     tmp.write_all(data)?;
-    finish(tmp, &dest, old, &job.path, cache, Some(&job.hash))
+    publish(tmp, &dest, old, &job.path, cache, Some(&job.hash))
 }
 
 fn eta_text(secs: u64) -> String {
@@ -593,7 +681,7 @@ fn receive_with_progress(
                 if prev_len > 0 {
                     eprintln!();
                 }
-                return Err(anyhow!(e).context("transfer interrupted"));
+                return Err(Interrupted(format!("transfer interrupted: {e}")).into());
             }
         };
         if let Some(lim) = limiter {
@@ -829,12 +917,11 @@ impl Peer {
     /// Asks the host whether it takes the key. Not by listing the folder: an
     /// inbox key or a link may not do that.
     pub fn check(&self) -> Result<()> {
-        let answer = self
-            .client
-            .get(format!("{}/whoami", self.url))
-            .bearer_auth(&*self.token)
-            .send()
-            .map_err(unreachable)?;
+        let answer = self.answer(
+            self.client
+                .get(format!("{}/whoami", self.url))
+                .bearer_auth(&*self.token),
+        )?;
         if answer.status() == StatusCode::NOT_FOUND {
             // A host from before keys had roles.
             return self.list("", false).map(drop);
@@ -856,7 +943,12 @@ impl Peer {
             // The blocking client applies its timeout to waiting for the
             // response head and then to each body read separately, which makes
             // it an idle watchdog for downloads that may take hours in total.
-            Client::builder()
+            let builder = Client::builder();
+            // Data nobody confirms ends an upload too, for example after the
+            // host fell asleep; the system would wait a quarter of an hour.
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            let builder = builder.tcp_user_timeout(Duration::from_secs(60));
+            builder
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
@@ -875,7 +967,111 @@ impl Peer {
             features: Mutex::new(None),
             json_out: AtomicBool::new(false),
             limiter: None,
+            contact: Mutex::default(),
+            base: std::sync::OnceLock::new(),
         })
+    }
+
+    fn contact(&self) -> std::sync::MutexGuard<'_, Contact> {
+        self.contact.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends a request and returns whatever the host answers.
+    fn answer(&self, req: RequestBuilder) -> Result<Response> {
+        let response = req.send().map_err(|e| self.explain(unreachable(e)))?;
+        let mut contact = self.contact();
+        contact.ever = true;
+        if contact.lost.take().is_some() {
+            eprintln!("Connected again");
+        }
+        contact.downloads = header_str(&response, "x-jalantol-downloads").and_then(|v| {
+            let (left, limit) = v.split_once('/')?;
+            Some((left.parse().ok()?, limit.parse().ok()?))
+        });
+        Ok(response)
+    }
+
+    /// Sends a request; an answer other than success is an error.
+    fn ask(&self, req: RequestBuilder) -> Result<Response> {
+        let response = self.answer(req)?;
+        if !response.status().is_success() {
+            return Err(failed(response));
+        }
+        Ok(response)
+    }
+
+    /// Like [`Self::ask`], trying again while the host is busy or away.
+    fn retrying(&self, mut make: impl FnMut() -> Result<RequestBuilder>) -> Result<Response> {
+        let mut tries = Tries::default();
+        loop {
+            match self.ask(make()?) {
+                Err(e) if tries.again(self, &e) => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// The downloads a share allowed, once they are used up.
+    fn used_up(&self) -> Option<u64> {
+        let (left, limit) = self.contact().downloads?;
+        (left == 0).then_some(limit)
+    }
+
+    /// A share that reached its download limit ends, which is no failure of
+    /// the network.
+    fn explain(&self, e: anyhow::Error) -> anyhow::Error {
+        match self.used_up() {
+            Some(limit) if unreachable_error(&e) => unreachable_because(format!(
+                "this share has ended: it allowed {}",
+                count(limit as usize, "download", "downloads")
+            )),
+            _ => e,
+        }
+    }
+
+    /// Waits a moment for a host that went away. False when it never answered,
+    /// has been away for too long, or ended.
+    fn await_host(&self, e: &anyhow::Error) -> bool {
+        let wait = {
+            let mut contact = self.contact();
+            if !contact.ever || contact.downloads.is_some_and(|(left, _)| left == 0) {
+                return false;
+            }
+            if contact.lost.is_none() {
+                eprintln!(
+                    "Connection lost ({e:#}); trying again for up to {}",
+                    eta_text(patience().as_secs())
+                );
+            }
+            let away = contact.lost.get_or_insert_with(Instant::now).elapsed();
+            if away >= patience() {
+                return false;
+            }
+            (away / 2).clamp(Duration::from_millis(500), Duration::from_secs(5))
+        };
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if crate::runlog::stopping() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    }
+
+    /// `path` as the host knows it.
+    fn remote(&self, path: &str) -> String {
+        match self.base.get() {
+            Some(base) => format!("{base}/{path}"),
+            None => path.to_owned(),
+        }
+    }
+
+    /// Whether the host has exactly this content at `path`: true after a try
+    /// that worked, but whose answer was lost.
+    fn has(&self, path: &str, hash: &str) -> bool {
+        self.remote_sha256(path)
+            .is_ok_and(|h| h.as_deref() == Some(hash))
     }
 
     /// Remember the host's features from a response that reached a handler
@@ -899,12 +1095,11 @@ impl Peer {
         if let Ok(forced) = std::env::var("JALANTOL_FEATURES") {
             return Features::parse(&forced);
         }
-        match self
-            .client
-            .get(format!("{}/features", self.url))
-            .bearer_auth(&*self.token)
-            .send()
-        {
+        match self.answer(
+            self.client
+                .get(format!("{}/features", self.url))
+                .bearer_auth(&*self.token),
+        ) {
             Ok(r) if r.status().is_success() || r.status() == StatusCode::NOT_FOUND => {
                 self.learn(&r)
             }
@@ -917,7 +1112,7 @@ impl Peer {
         self.client
             .get(format!("{}/file", self.url))
             .bearer_auth(&*self.token)
-            .query(&[("path", path)])
+            .query(&[("path", self.remote(path))])
     }
 
     fn list_with(&self, path: &str, flag: (&str, bool)) -> Result<Listing> {
@@ -927,7 +1122,7 @@ impl Peer {
             .bearer_auth(&*self.token)
             .query(&[("path", path)])
             .query(&[flag]);
-        let response = checked(req)?;
+        let response = self.ask(req)?;
         self.learn(&response);
         Ok(response.json()?)
     }
@@ -943,7 +1138,7 @@ impl Peer {
             .bearer_auth(&*self.token)
             .query(&[("path", path)])
             .query(&[("recursive", recursive), ("fresh", true)]);
-        let response = checked(req)?;
+        let response = self.ask(req)?;
         self.learn(&response);
         Ok(response.json()?)
     }
@@ -958,8 +1153,8 @@ impl Peer {
             .client
             .get(format!("{}/chunks", self.url))
             .bearer_auth(&*self.token)
-            .query(&[("path", path)]);
-        Ok(checked(req)?.json()?)
+            .query(&[("path", self.remote(path))]);
+        Ok(self.ask(req)?.json()?)
     }
 
     /// Fetch only the subtrees whose Merkle hash differs from the local tree;
@@ -1062,7 +1257,7 @@ impl Peer {
                     ("deep", "true"),
                     ("limit", "500"),
                 ]);
-            let response = checked(req)?;
+            let response = self.ask(req)?;
             self.learn(&response);
             response.json::<Listing>()?
         } else if recursive {
@@ -1072,7 +1267,7 @@ impl Peer {
                 .bearer_auth(&*self.token)
                 .query(&[("path", path.as_str())])
                 .query(&[("recursive", true), ("hashes", false)]);
-            let response = checked(req)?;
+            let response = self.ask(req)?;
             self.learn(&response);
             response.json::<Listing>()?
         } else {
@@ -1184,7 +1379,7 @@ impl Peer {
             if i == 0 && res.status() == StatusCode::NOT_FOUND {
                 supports_ping = false;
                 let retry_start = Instant::now();
-                checked(
+                self.ask(
                     self.client
                         .get(format!("{}/features", self.url))
                         .bearer_auth(&*self.token),
@@ -1206,7 +1401,7 @@ impl Peer {
         if supports_ping {
             const PROBE: usize = 4 * 1024 * 1024;
             let started = Instant::now();
-            let mut res = checked(
+            let mut res = self.ask(
                 self.client
                     .get(format!("{}/ping", self.url))
                     .bearer_auth(&*self.token)
@@ -1260,13 +1455,84 @@ impl Peer {
         Ok(())
     }
 
+    /// Downloads a file, or a folder with everything in it.
     pub fn get(&self, path: &str, output: Option<PathBuf>, replace: bool) -> Result<()> {
-        use std::io::IsTerminal;
         let path = normalize_remote(path);
         let path = path.as_str();
         files::validate(path)?;
+        let e = match self.get_one(path, output.clone(), replace) {
+            Err(e) => e,
+            done => return done,
+        };
+        match status(&e) {
+            Some(StatusCode::NOT_FOUND) => bail!("the share has no file or folder named {path}"),
+            // Asking for a folder as a file is refused; so are odd names.
+            Some(StatusCode::BAD_REQUEST) => match self.list(path, true) {
+                Ok(_) if output.as_deref() == Some(Path::new("-")) => {
+                    bail!("{path} is a folder, which cannot be written to stdout")
+                }
+                Ok(all) => self.get_folder(path, all, output, replace),
+                Err(_) => Err(e),
+            },
+            _ => Err(e),
+        }
+    }
+
+    fn get_folder(
+        &self,
+        path: &str,
+        mut all: Listing,
+        output: Option<PathBuf>,
+        replace: bool,
+    ) -> Result<()> {
+        let leaf = path.rsplit('/').next().unwrap();
+        let origin = format!("{}/{path}", self.url);
+        let unfinished = |dir: &Path| {
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+            crate::state::folder(&dir).join("unfinished-get")
+        };
+        let dest = match output {
+            // Left unfinished by this same command: go on there.
+            Some(out) if fs::read_to_string(unfinished(&out)).is_ok_and(|o| o == origin) => out,
+            Some(out) if out.is_dir() || out.to_string_lossy().ends_with(['/', '\\']) => {
+                out.join(leaf)
+            }
+            Some(out) => out,
+            None => PathBuf::from(leaf),
+        };
+        let inside = format!("{path}/");
+        all.entries.retain(|e| !e.dir);
+        for entry in &mut all.entries {
+            let rel = entry.path.strip_prefix(&inside);
+            entry.path = rel.context("the host listed another folder")?.to_owned();
+        }
+        if all.skipped > 0 {
+            eprintln!("Hidden or unsupported entries skipped: {}", all.skipped);
+        }
+        for path in &all.unreadable {
+            eprintln!("UNREADABLE  {path}  (in use, vanished or changing; skipped)");
+        }
+        fs::create_dir_all(&dest).with_context(|| format!("create {}", dest.display()))?;
+        let root = dest.canonicalize()?;
+        // Files that are there already are kept, so this also goes on with a
+        // download that stopped.
+        let cache = HashCache::memory();
+        let here = files::list_cached_filtered(&root, "", true, true, Some(&cache), None)?;
+        let _ = self.base.set(path.to_owned());
+        crate::state::create(&root)?;
+        fs::write(unfinished(&root), &origin)?;
+        self.one_way(&root, here, all, false, replace, false, &cache, None, false)?;
+        let _ = fs::remove_file(unfinished(&root));
+        // Only when nothing else is remembered about this folder.
+        let _ = fs::remove_dir(crate::state::folder(&root));
+        println!("Saved {}", dest.display());
+        Ok(())
+    }
+
+    fn get_one(&self, path: &str, output: Option<PathBuf>, replace: bool) -> Result<()> {
+        use std::io::IsTerminal;
         if output.as_deref() == Some(Path::new("-")) {
-            let mut response = retrying(|| Ok(self.get_file(path)))?;
+            let mut response = self.retrying(|| Ok(self.get_file(path)))?;
             let size = response.content_length().context("missing file size")?;
             let claimed = header_str(&response, "x-jalantol-sha256").map(str::to_owned);
             let mut digest = Sha256::new();
@@ -1303,15 +1569,10 @@ impl Peer {
         };
         let exists = dest.try_exists()?;
         if !replace {
+            // A folder may be meant to go on with; the host knows what it is.
             ensure!(
-                !exists,
+                !exists || dest.is_dir(),
                 "destination already exists: {} (add --replace to update it, or choose another output path)",
-                dest.display()
-            );
-        } else if exists {
-            ensure!(
-                dest.is_file(),
-                "cannot replace non-file destination: {}",
                 dest.display()
             );
         }
@@ -1322,7 +1583,7 @@ impl Peer {
                 eprint!("\r{checking}");
                 let _ = io::stderr().flush();
             }
-            let head_res = checked(
+            let head_res = self.ask(
                 self.client
                     .head(format!("{}/file", self.url))
                     .bearer_auth(&*self.token)
@@ -1339,8 +1600,17 @@ impl Peer {
                 header_str(&head, "content-length").and_then(|v| v.parse().ok()),
             )
         } else {
+            // The answer to a download says it as well, without the bytes.
+            if dest.is_dir() {
+                drop(self.ask(self.get_file(path))?);
+            }
             (None, None)
         };
+        ensure!(
+            !dest.is_dir(),
+            "there is a folder named {} already; choose another output path",
+            dest.display()
+        );
         let cache = HashCache::memory();
         let rel = dest.to_string_lossy().into_owned();
         let old = if replace && exists {
@@ -1408,6 +1678,32 @@ impl Peer {
         cache: &HashCache,
         progress: bool,
     ) -> Result<()> {
+        let mut tries = Tries::default();
+        loop {
+            let result = self.download_once(path, dest, expected, size, old, rel, cache, progress);
+            let Err(e) = result else { return Ok(()) };
+            // A large file goes on from what is there.
+            if let Some(part) = expected.and_then(|hash| fs::metadata(part_of(dest, hash)).ok()) {
+                tries.got(part.len());
+            }
+            if !tries.again(self, &e) {
+                return Err(e);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_once(
+        &self,
+        path: &str,
+        dest: &Path,
+        expected: Option<&str>,
+        size: Option<u64>,
+        old: Option<&str>,
+        rel: &str,
+        cache: &HashCache,
+        progress: bool,
+    ) -> Result<()> {
         ensure!(
             old.is_some() || !dest.try_exists()?,
             "destination already exists"
@@ -1446,7 +1742,7 @@ impl Peer {
         cache: &HashCache,
         progress: bool,
     ) -> Result<()> {
-        let mut response = retrying(|| Ok(self.get_file(path)))?;
+        let mut response = self.retrying(|| Ok(self.get_file(path)))?;
         let size = response.content_length().context("missing file size")?;
         let claimed = header_str(&response, "x-jalantol-sha256").map(str::to_owned);
         if let Some(hash) = expected {
@@ -1471,7 +1767,7 @@ impl Peer {
             out.flush()?;
             count
         };
-        ensure!(count == size, "incomplete transfer");
+        ensure!(count == size, Interrupted("incomplete transfer".into()));
         let computed = hex::encode(digest.finalize());
         if let Some(hash) = expected.or(claimed.as_deref()) {
             ensure!(computed == hash, "source changed during transfer");
@@ -1512,7 +1808,7 @@ impl Peer {
                 Err(fs::TryLockError::Error(e)) => Err(e.into()),
             }
         };
-        let shared = dest.with_file_name(format!(".jalantol-{}.part", &hash[..16]));
+        let shared = part_of(dest, hash);
         let (part, mut file) = match open(&shared)? {
             Some(file) => (shared, file),
             None => {
@@ -1545,14 +1841,14 @@ impl Peer {
         if have > 0 {
             req = req.header(header::RANGE, format!("bytes={have}-"));
         }
-        let mut response = match req.send() {
+        let mut response = match self.answer(req) {
             Ok(r) => r,
             Err(e) => {
                 if have == 0 {
                     drop(file);
                     let _ = fs::remove_file(&part);
                 }
-                return Err(unreachable(e));
+                return Err(e);
             }
         };
         let total = match response.status() {
@@ -1640,7 +1936,7 @@ impl Peer {
         };
         ensure!(
             have + received == total,
-            "incomplete transfer; it will resume"
+            Interrupted("incomplete transfer; it will resume".into())
         );
         if hex::encode(digest.finalize()) != hash {
             drop(file);
@@ -1717,7 +2013,7 @@ impl Peer {
                     .checked_add(bytes)
                     .and_then(|v| v.checked_sub(1))
                     .ok_or_else(|| anyhow!("invalid remote chunk range"))?;
-                let mut response = checked(
+                let mut response = self.ask(
                     self.get_file(path)
                         .header(header::RANGE, format!("bytes={start}-{end}"))
                         .header(header::IF_MATCH, etag(hash)),
@@ -1765,27 +2061,29 @@ impl Peer {
         if !self.features().offer {
             return Ok(None);
         }
-        let made: Offered = retrying(|| {
-            Ok(self
-                .client
-                .post(format!("{}/offer", self.url))
-                .bearer_auth(&*self.token)
-                .json(want))
-        })?
-        .json()?;
+        let made: Offered = self
+            .retrying(|| {
+                Ok(self
+                    .client
+                    .post(format!("{}/offer", self.url))
+                    .bearer_auth(&*self.token)
+                    .json(want))
+            })?
+            .json()?;
         Ok(Some((made.id, made.state)))
     }
 
     /// The owner's answer; the host holds the request until there is one.
     pub fn offer_state(&self, id: &str) -> Result<Answer> {
-        let state: Offered = retrying(|| {
-            Ok(self
-                .client
-                .get(format!("{}/offer", self.url))
-                .bearer_auth(&*self.token)
-                .query(&[("offer", id)]))
-        })?
-        .json()?;
+        let state: Offered = self
+            .retrying(|| {
+                Ok(self
+                    .client
+                    .get(format!("{}/offer", self.url))
+                    .bearer_auth(&*self.token)
+                    .query(&[("offer", id)]))
+            })?
+            .json()?;
         Ok(state.state)
     }
 
@@ -1800,7 +2098,7 @@ impl Peer {
                 .into_iter()
                 .map(|(item, data)| {
                     self.can_keep(how)?;
-                    let sent = retrying(|| {
+                    let sent = self.retrying(|| {
                         Ok(self
                             .uploader
                             .put(format!("{}/file", self.url))
@@ -1826,19 +2124,20 @@ impl Peer {
             body.extend(data);
         }
         let body: std::sync::Arc<[u8]> = body.into();
-        let outcomes: Vec<Outcome> = retrying(|| {
-            let len = body.len() as u64;
-            Ok(self
-                .uploader
-                .post(format!("{}/batch", self.url))
-                .bearer_auth(&*self.token)
-                .query(&how.query())
-                .body(Body::sized(
-                    Counted::new(io::Cursor::new(body.clone()), self.limiter.clone()),
-                    len,
-                )))
-        })?
-        .json()?;
+        let outcomes: Vec<Outcome> = self
+            .retrying(|| {
+                let len = body.len() as u64;
+                Ok(self
+                    .uploader
+                    .post(format!("{}/batch", self.url))
+                    .bearer_auth(&*self.token)
+                    .query(&how.query())
+                    .body(Body::sized(
+                        Counted::new(io::Cursor::new(body.clone()), self.limiter.clone()),
+                        len,
+                    )))
+            })?
+            .json()?;
         ensure!(outcomes.len() == count, "the host answered for other files");
         Ok(outcomes
             .into_iter()
@@ -2014,13 +2313,14 @@ impl Peer {
         if let Some(max) = max_downloads {
             body["max_downloads"] = serde_json::json!(max);
         }
-        let info: serde_json::Value = checked(
-            self.client
-                .post(format!("{}/guest-link", self.url))
-                .bearer_auth(&*self.token)
-                .json(&body),
-        )?
-        .json()?;
+        let info: serde_json::Value = self
+            .ask(
+                self.client
+                    .post(format!("{}/guest-link", self.url))
+                    .bearer_auth(&*self.token)
+                    .json(&body),
+            )?
+            .json()?;
         let rel_url = info["url"]
             .as_str()
             .context("missing url in guest-link response")?;
@@ -2057,12 +2357,13 @@ impl Peer {
     }
 
     pub fn guest_list(&self, json_out: bool) -> Result<()> {
-        let info: serde_json::Value = checked(
-            self.client
-                .get(format!("{}/guest-links", self.url))
-                .bearer_auth(&*self.token),
-        )?
-        .json()?;
+        let info: serde_json::Value = self
+            .ask(
+                self.client
+                    .get(format!("{}/guest-links", self.url))
+                    .bearer_auth(&*self.token),
+            )?
+            .json()?;
         if json_out {
             println!("{}", serde_json::to_string(&info)?);
             return Ok(());
@@ -2228,27 +2529,29 @@ impl Peer {
             self.upload(file, path, &files::hash(file)?, None)?;
             return Ok(None);
         }
-        let mut attempt = 0;
+        let mut tries = Tries::default();
         loop {
             let mut input = File::open(file)?;
             let stamp = Stamp::of(&input.metadata()?);
             let size = stamp.size;
             let resumable = size >= RESUME_MIN;
             let offset = if resumable {
-                let have = retrying(|| {
-                    Ok(self
-                        .client
-                        .get(format!("{}/resume", self.url))
-                        .bearer_auth(&*self.token)
-                        .query(&[("path", path), ("stream", token)]))
-                })?
-                .json::<Offset>()?
-                .offset;
+                let have = self
+                    .retrying(|| {
+                        Ok(self
+                            .client
+                            .get(format!("{}/resume", self.url))
+                            .bearer_auth(&*self.token)
+                            .query(&[("path", path), ("stream", token)]))
+                    })?
+                    .json::<Offset>()?
+                    .offset;
                 if have > size { 0 } else { have }
             } else {
                 0
             };
-            if offset > 0 && attempt == 0 {
+            tries.got(offset);
+            if offset > 0 && !tries.again {
                 item!("RESUME  {path}  ({offset} of {size} bytes kept)");
             }
             // The checksum covers the whole file, also what is there already.
@@ -2272,16 +2575,20 @@ impl Peer {
             if resumable {
                 req = req.query(&[("offset", offset)]);
             }
-            match checked(
+            match self.ask(
                 req.header("content-length", len)
                     .body(Body::sized(Counted::new(body, self.limiter.clone()), len)),
             ) {
                 Ok(r) => return Ok(saved_elsewhere(&r, path)),
-                Err(e) if attempt < 3 && transient(&e) => {
-                    attempt += 1;
-                    eprintln!("Upload of {path} interrupted ({e:#}); trying again");
-                    std::thread::sleep(Duration::from_secs(1 << attempt));
+                // An earlier try arrived, only its answer did not.
+                Err(e)
+                    if tries.again
+                        && status(&e) == Some(StatusCode::CONFLICT)
+                        && files::hash(file).is_ok_and(|hash| self.has(path, &hash)) =>
+                {
+                    return Ok(None);
                 }
+                Err(e) if tries.again(self, &e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -2322,7 +2629,9 @@ impl Peer {
         if features.resume && size >= RESUME_MIN {
             return self.upload_resumable(file, path, hash, old, size, progress);
         }
-        retrying(|| {
+        let mut tried = 0;
+        let sent = self.retrying(|| {
+            tried += 1;
             let mut req = self
                 .uploader
                 .put(format!("{}/file", self.url))
@@ -2339,8 +2648,17 @@ impl Peer {
                 SendProgress::new(buffered, len, 0, progress, self.limiter.clone()),
                 len,
             )))
-        })?;
-        Ok(())
+        });
+        match sent {
+            Err(e)
+                if tried > 1
+                    && status(&e) == Some(StatusCode::CONFLICT)
+                    && self.has(path, hash) =>
+            {
+                Ok(())
+            }
+            sent => sent.map(drop),
+        }
     }
 
     fn upload_resumable(
@@ -2352,18 +2670,21 @@ impl Peer {
         size: u64,
         progress: bool,
     ) -> Result<()> {
-        let mut attempt = 0;
+        let mut tries = Tries::default();
         loop {
-            let offset = checked(
-                self.client
-                    .get(format!("{}/resume", self.url))
-                    .bearer_auth(&*self.token)
-                    .query(&[("path", path), ("hash", hash)]),
-            )?
-            .json::<Offset>()?
-            .offset;
+            let offset = self
+                .retrying(|| {
+                    Ok(self
+                        .client
+                        .get(format!("{}/resume", self.url))
+                        .bearer_auth(&*self.token)
+                        .query(&[("path", path), ("hash", hash)]))
+                })?
+                .json::<Offset>()?
+                .offset;
             let offset = if offset > size { 0 } else { offset };
-            if offset > 0 && attempt == 0 && !self.json_out.load(Ordering::Relaxed) {
+            tries.got(offset);
+            if offset > 0 && !tries.again && !self.json_out.load(Ordering::Relaxed) {
                 item!("RESUME  {path}  ({offset} of {size} bytes kept)");
             }
             let mut input = File::open(file)?;
@@ -2384,13 +2705,16 @@ impl Peer {
                 SendProgress::new(buffered, size, offset, progress, self.limiter.clone()),
                 len,
             ));
-            match checked(req) {
+            match self.ask(req) {
                 Ok(_) => return Ok(()),
-                Err(e) if attempt < 3 && transient(&e) => {
-                    attempt += 1;
-                    eprintln!("Upload of {path} interrupted ({e:#}); resuming");
-                    std::thread::sleep(Duration::from_secs(1 << attempt));
+                Err(e)
+                    if tries.again
+                        && status(&e) == Some(StatusCode::CONFLICT)
+                        && self.has(path, hash) =>
+                {
+                    return Ok(());
                 }
+                Err(e) if tries.again(self, &e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -2443,7 +2767,7 @@ impl Peer {
             ranges,
             left: 0,
         };
-        checked(
+        self.ask(
             self.uploader
                 .post(format!("{}/delta", self.url))
                 .bearer_auth(&*self.token)
@@ -2627,6 +2951,34 @@ impl Peer {
             groups.push(group);
             rest = later;
         }
+        // What is still open of a group, and what was saved of it.
+        type Open<'a> = Mutex<(usize, Vec<&'a Job>)>;
+        let open: Vec<Open<'a>> = groups
+            .iter()
+            .map(|group| Mutex::new((group.len(), vec![])))
+            .collect();
+        // Reported once a group is through and its folders are flushed: a sync
+        // that remembers a file must find it, also after a power cut.
+        let settle = |group: usize, job: Option<&'a Job>| {
+            let saved = {
+                let mut open = open[group].lock().unwrap_or_else(PoisonError::into_inner);
+                open.0 -= 1;
+                open.1.extend(job);
+                if open.0 > 0 {
+                    return;
+                }
+                std::mem::take(&mut open.1)
+            };
+            let folders: BTreeSet<&str> = saved
+                .iter()
+                .map(|j| j.path.rsplit_once('/').map_or("", |(folder, _)| folder))
+                .collect();
+            for folder in folders {
+                // The files are there either way; some file systems cannot.
+                let _ = files::sync_parent(&root.join(folder).join("-"));
+            }
+            saved.into_iter().for_each(done);
+        };
         let next = AtomicUsize::new(0);
         let missed = Mutex::new(vec![]);
         let miss = |job| {
@@ -2634,41 +2986,52 @@ impl Peer {
             missed.push(job);
         };
         // Few connections, many writers: each file waits for its own flush.
-        let (send, got) = std::sync::mpsc::sync_channel::<(&'a Job, Vec<u8>)>(SMALL_WORKERS);
+        let (send, got) = std::sync::mpsc::sync_channel::<(usize, &'a Job, Vec<u8>)>(SMALL_WORKERS);
         let got = Mutex::new(got);
         std::thread::scope(|scope| {
-            for _ in 0..SMALL_WORKERS.min(pulls.len()) {
+            for _ in 0..SAVERS.min(pulls.len()) {
                 scope.spawn(|| {
                     loop {
                         let item = got.lock().unwrap_or_else(PoisonError::into_inner).recv();
-                        let Ok((job, data)) = item else { return };
+                        let Ok((group, job, data)) = item else {
+                            return;
+                        };
                         match save_small(root, job, &data, cache) {
                             Ok(()) => {
-                                done(job);
                                 finished.fetch_add(1, Ordering::Relaxed);
+                                settle(group, Some(job));
                             }
                             // Tried once more on its own, which reports why.
-                            Err(_) => miss(job),
+                            Err(_) => {
+                                miss(job);
+                                settle(group, None);
+                            }
                         }
                     }
                 });
             }
             for _ in 0..WORKERS.min(groups.len()) {
                 let send = send.clone();
-                let (next, groups, miss) = (&next, &groups, &miss);
+                let (next, groups, miss, settle) = (&next, &groups, &miss, &settle);
                 scope.spawn(move || {
-                    while !crate::runlog::stopping()
-                        && let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed))
-                    {
+                    while !crate::runlog::stopping() {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(group) = groups.get(at) else { return };
                         let mut read = 0;
                         let _ = self.fetch_small(group, |job, data| {
                             read += 1;
                             match data {
-                                Some(data) => drop(send.send((job, data))),
-                                None => miss(job),
+                                Some(data) => drop(send.send((at, job, data))),
+                                None => {
+                                    miss(job);
+                                    settle(at, None);
+                                }
                             }
                         });
-                        group[read..].iter().for_each(|job| miss(job));
+                        for job in &group[read..] {
+                            miss(job);
+                            settle(at, None);
+                        }
                     }
                 });
             }
@@ -2688,8 +3051,8 @@ impl Peer {
         group: &[&'a Job],
         mut each: impl FnMut(&'a Job, Option<Vec<u8>>),
     ) -> Result<()> {
-        let paths: Vec<&str> = group.iter().map(|j| j.path.as_str()).collect();
-        let mut response = retrying(|| {
+        let paths: Vec<String> = group.iter().map(|j| self.remote(&j.path)).collect();
+        let mut response = self.retrying(|| {
             Ok(self
                 .client
                 .post(format!("{}/files", self.url))
@@ -2772,6 +3135,13 @@ impl Peer {
                         for (job, result) in sent.into_iter().zip(results) {
                             match result {
                                 Ok(_) => done(job),
+                                // The answer to an earlier try got lost.
+                                Err(e)
+                                    if status(&e) == Some(StatusCode::CONFLICT)
+                                        && self.has(&job.path, &job.hash) =>
+                                {
+                                    done(job)
+                                }
                                 Err(e) => fail(job, &e),
                             }
                         }
@@ -2838,7 +3208,7 @@ impl Peer {
 
     /// Moves `path` into the share's trash, if it still has `hash` there.
     fn trash(&self, path: &str, hash: &str) -> Result<()> {
-        retrying(|| {
+        self.retrying(|| {
             Ok(self
                 .uploader
                 .delete(format!("{}/file", self.url))
@@ -3443,6 +3813,16 @@ impl Peer {
                 item!("{line}");
             }
         }
+        if let Some((left, _)) = self.contact().downloads
+            && !push
+            && left < jobs.len() as u64
+        {
+            eprintln!(
+                "This share allows {} more, so not all of the {} can be copied",
+                count(left as usize, "download", "downloads"),
+                count(jobs.len(), "file", "files")
+            );
+        }
         let began = Instant::now();
         let before_moved = MOVED.load(Ordering::Relaxed);
         let failures = if dry_run {
@@ -3487,11 +3867,26 @@ impl Peer {
             }
         }
         allowed?;
-        ensure!(
-            failures.is_empty(),
-            "{} will be retried on the next sync",
-            count(failures.len(), "failed transfer", "failed transfers")
-        );
+        if !failures.is_empty() {
+            let n = failures.len();
+            if let Some(limit) = self.used_up() {
+                bail!(
+                    "{} not copied: this share allowed {} and has ended",
+                    count(n, "file was", "files were"),
+                    count(limit as usize, "download", "downloads")
+                );
+            }
+            if self.base.get().is_some() {
+                bail!(
+                    "{} not copied. Run the same command again to go on",
+                    count(n, "file was", "files were")
+                );
+            }
+            bail!(
+                "{} will be retried on the next sync",
+                count(n, "failed transfer", "failed transfers")
+            );
+        }
         Ok(())
     }
 }

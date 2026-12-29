@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1325,22 +1325,33 @@ pub fn commit(tmp: NamedTempFile, dest: &Path, old: Option<&str>) -> Result<()> 
 
 /// Publish `tmp` at a new path, never replacing an existing file.
 pub fn commit_new(tmp: NamedTempFile, dest: &Path) -> Result<()> {
-    tmp.as_file().sync_all()?;
-    persist(tmp, dest, None)?;
+    publish_new(tmp, dest)?;
     sync_parent(dest)
+}
+
+/// [`commit_new`] without [`sync_parent`], which the caller does once for all
+/// files of the folder.
+pub fn publish_new(tmp: NamedTempFile, dest: &Path) -> Result<()> {
+    tmp.as_file().sync_all()?;
+    persist(tmp, dest, None)
 }
 
 /// Replace `dest`, but only if it still has the identity it had when its old
 /// content was verified.
 pub fn commit_over(tmp: NamedTempFile, dest: &Path, expected: &Stamp) -> Result<()> {
+    publish_over(tmp, dest, expected)?;
+    sync_parent(dest)
+}
+
+/// [`commit_over`] without [`sync_parent`].
+pub fn publish_over(tmp: NamedTempFile, dest: &Path, expected: &Stamp) -> Result<()> {
     // The new content keeps the old file's permissions, as an edit would.
     #[cfg(unix)]
     if let Ok(meta) = fs::metadata(dest) {
         let _ = tmp.as_file().set_permissions(meta.permissions());
     }
     tmp.as_file().sync_all()?;
-    persist(tmp, dest, Some(expected))?;
-    sync_parent(dest)
+    persist(tmp, dest, Some(expected))
 }
 
 /// The folder that holds `rel` inside a share, opened through the share's
@@ -1348,7 +1359,7 @@ pub fn commit_over(tmp: NamedTempFile, dest: &Path, expected: &Stamp) -> Result<
 /// run relative to this handle, so a component swapped for a link after the
 /// path was validated cannot redirect them outside the share.
 pub struct Anchor {
-    dir: cap_std::fs::Dir,
+    dir: Arc<cap_std::fs::Dir>,
     name: String,
 }
 
@@ -1399,7 +1410,7 @@ fn sync_folder(dir: &cap_std::fs::Dir) -> io::Result<()> {
 
 /// A staging file inside an [`Anchor`]'s folder, removed unless committed.
 pub struct Staged {
-    dir: cap_std::fs::Dir,
+    dir: Arc<cap_std::fs::Dir>,
     name: String,
     file: Option<File>,
     _live: Live,
@@ -1458,9 +1469,28 @@ impl Anchor {
             share.open_dir(folder)?
         };
         Ok(Self {
-            dir,
+            dir: Arc::new(dir),
             name: name.to_owned(),
         })
+    }
+
+    /// Another file of the same folder. `name` must be a validated file name.
+    pub fn sibling(&self, name: &str) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            name: name.to_owned(),
+        }
+    }
+
+    /// Makes what was published in this folder durable. The files are there
+    /// either way, so a failure is reported once per process and is no reason
+    /// to refuse an upload.
+    pub fn flush(&self) {
+        #[cfg(unix)]
+        if let Err(e) = sync_folder(&self.dir) {
+            static REPORTED: std::sync::Once = std::sync::Once::new();
+            REPORTED.call_once(|| eprintln!("Folder sync after publishing: {e}"));
+        }
     }
 
     /// Metadata of `name` in this folder, never following a link.
@@ -1500,7 +1530,7 @@ impl Anchor {
             match self.dir.open_with(&name, &options) {
                 Ok(file) => {
                     return Ok(Staged {
-                        dir: self.dir.try_clone()?,
+                        dir: self.dir.clone(),
                         _live: Live::new(&name),
                         name,
                         file: Some(file.into_std()),
@@ -1517,7 +1547,7 @@ impl Anchor {
     pub fn adopt(&self, name: &str) -> io::Result<Staged> {
         let file = self.part(name)?;
         Ok(Staged {
-            dir: self.dir.try_clone()?,
+            dir: self.dir.clone(),
             name: name.to_owned(),
             file: Some(file),
             _live: Live::new(name),
@@ -1527,7 +1557,15 @@ impl Anchor {
     /// Publishes `staged` as this name. With `expected`, the existing file is
     /// replaced only if it still has that stamp; without, an existing file is
     /// never replaced.
-    pub fn commit(&self, mut staged: Staged, expected: Option<&Stamp>) -> Result<()> {
+    pub fn commit(&self, staged: Staged, expected: Option<&Stamp>) -> Result<()> {
+        self.publish(staged, expected)?;
+        self.flush();
+        Ok(())
+    }
+
+    /// [`Self::commit`] without [`Self::flush`], which the caller does once
+    /// for all files of the folder.
+    pub fn publish(&self, mut staged: Staged, expected: Option<&Stamp>) -> Result<()> {
         if let Some(file) = staged.file.take() {
             file.sync_all()?;
         }
@@ -1559,20 +1597,20 @@ impl Anchor {
                 Err(e) => return Err(e.into()),
             }
         }
-        // The file is published either way, so a failed sync is not an upload
-        // failure; it is reported once per process, not once per upload.
-        #[cfg(unix)]
-        if let Err(e) = sync_folder(&self.dir) {
-            static REPORTED: std::sync::Once = std::sync::Once::new();
-            REPORTED.call_once(|| eprintln!("Folder sync after publishing: {e}"));
-        }
         Ok(())
     }
 
     /// Publishes `staged` under this name, or under `name (2)`, `name (3)`… when
     /// it is taken. The same file sent again (`hash` matches) is not kept twice.
     /// Returns the name it has.
-    pub fn commit_beside(&self, mut staged: Staged, hash: Option<&str>) -> Result<String> {
+    pub fn commit_beside(&self, staged: Staged, hash: Option<&str>) -> Result<String> {
+        let name = self.publish_beside(staged, hash)?;
+        self.flush();
+        Ok(name)
+    }
+
+    /// [`Self::commit_beside`] without [`Self::flush`].
+    pub fn publish_beside(&self, mut staged: Staged, hash: Option<&str>) -> Result<String> {
         let size = match staged.file.take() {
             Some(file) => {
                 file.sync_all()?;
@@ -1582,15 +1620,9 @@ impl Anchor {
         };
         for n in 1..10_000 {
             let name = beside(&self.name, n);
-            let at = Self {
-                dir: self.dir.try_clone()?,
-                name: name.clone(),
-            };
-            match at.link_new(&staged) {
+            match self.sibling(&name).link_new(&staged) {
                 Ok(()) => {
                     staged.name.clear();
-                    #[cfg(unix)]
-                    let _ = sync_folder(&self.dir);
                     return Ok(name);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
