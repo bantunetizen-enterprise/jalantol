@@ -189,6 +189,20 @@ fn partial_put(addr: &str, query: &str, declared: usize, body: &[u8]) {
     let _ = socket.read_to_end(&mut vec![]);
 }
 
+/// `/stats` once `count` downloads are in it, or after five seconds. A client
+/// has the last byte just before the share counts the download.
+fn stats_after_downloads(c: &Client, url: &str, count: u64) -> serde_json::Value {
+    let asked = Instant::now();
+    loop {
+        let request = c.get(format!("{url}/stats")).bearer_auth(KEY);
+        let stats: serde_json::Value = request.send().unwrap().json().unwrap();
+        if stats["downloads"].as_u64() >= Some(count) || asked.elapsed() > Duration::from_secs(5) {
+            return stats;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn two_way_sync_handles_new_edits_and_conflicts() {
     let client = tempdir().unwrap();
@@ -1732,13 +1746,7 @@ fn multi_folder_deep_search_zip_and_preview_csp() {
         .collect();
     names.sort();
     assert_eq!(names, ["a/deep/one.txt", "b/two.txt"]);
-    let st: serde_json::Value = c
-        .get(format!("{}/stats", share.1))
-        .bearer_auth(KEY)
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
+    let st = stats_after_downloads(&c, &share.1, 1);
     assert_eq!(st["downloads"], 1);
     assert!(st["bytes_sent"].as_u64().unwrap() > 0);
 }
@@ -2564,13 +2572,7 @@ fn archive_dedup_max_downloads_send_replace_guest_cli_and_verify() {
             .unwrap(),
         "v2-updated"
     );
-    let st1: serde_json::Value = c
-        .get(format!("{cap_url}/stats"))
-        .bearer_auth(KEY)
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
+    let st1 = stats_after_downloads(&c, &cap_url, 1);
     assert_eq!(st1["max_downloads"].as_u64(), Some(2));
     assert_eq!(st1["downloads_remaining"].as_u64(), Some(1));
     let page1: serde_json::Value = c

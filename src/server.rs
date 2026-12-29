@@ -2117,13 +2117,15 @@ async fn stream_inner(
         // A delta download asks for many small ranges; only the one that
         // reaches the end counts as a download.
         if completed && reached_eof && is_download {
-            stats_share.note(caller.ip, &caller.name, "download", &path, Some(count));
+            // The client may have the whole file already: end a one-time link
+            // and count first, the log can follow.
             if caller.once
                 && let Err(e) = stats_share.access.revoke(&caller.name)
             {
                 eprintln!("Could not end a one-time link: {e:#}");
             }
             let downloads = stats_share.downloads.fetch_add(1, Ordering::Relaxed) + 1;
+            stats_share.note(caller.ip, &caller.name, "download", &path, Some(count));
             notify_event(
                 &stats_share,
                 serde_json::json!({
