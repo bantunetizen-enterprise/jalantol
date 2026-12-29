@@ -116,9 +116,12 @@ pub(crate) fn fragile_exe(exe: &Path) -> bool {
         lasting.extend(dirs::data_local_dir().map(|d| d.join("Programs")));
         lasting.extend(std::env::var_os("ProgramFiles").map(PathBuf::from));
     }
-    // Windows paths ignore case.
+    // Windows paths ignore case, and `canonicalize()` adds a `\\?\` verbatim prefix.
     let fold = |p: &Path| match cfg!(windows) {
-        true => p.to_string_lossy().to_lowercase(),
+        true => {
+            let s = p.to_string_lossy().to_lowercase();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+        }
         false => p.to_string_lossy().into_owned(),
     };
     let exe = fold(exe);
@@ -1363,6 +1366,18 @@ mod tests {
         assert!(!fragile_exe(Path::new("/opt/jalantol/jalantol")));
         let home = dirs::home_dir().unwrap();
         assert!(!fragile_exe(&home.join(".local/bin/jalantol")));
+        assert!(!fragile_exe(&home.join(".cargo/bin/jalantol")));
+        #[cfg(windows)]
+        {
+            let verbatim = PathBuf::from(format!(
+                r"\\?\{}",
+                home.join(".cargo")
+                    .join("bin")
+                    .join("jalantol.exe")
+                    .display()
+            ));
+            assert!(!fragile_exe(&verbatim));
+        }
         assert!(fragile_exe(&home.join("Downloads/Jalantol-0.8.4/jalantol")));
         assert!(fragile_exe(Path::new("/tmp/jalantol")));
     }
