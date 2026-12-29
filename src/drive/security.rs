@@ -111,15 +111,20 @@ fn device_owner(reason: &str) -> Option<bool> {
     use objc2_foundation::{NSError, NSString};
     use objc2_local_authentication::{LAContext, LAError, LAPolicy};
     let policy = LAPolicy::DeviceOwnerAuthentication;
+    // SAFETY: a plain constructor without arguments.
     let context = unsafe { LAContext::new() };
+    // SAFETY: `context` is alive and `policy` is one of the framework's constants.
     unsafe { context.canEvaluatePolicy_error(policy) }.ok()?;
     let (send, answer) = std::sync::mpsc::channel();
     // Runs once, on a queue of the framework: only the answer crosses over.
     let reply = RcBlock::new(move |ok: Bool, error: *mut NSError| {
+        // SAFETY: the framework passes null or an error that lives for this call.
         let code = unsafe { error.as_ref() }.map(|e| e.code());
         let _ = send.send((ok.as_bool(), code));
     });
     let reason = NSString::from_str(reason);
+    // SAFETY: the framework copies `reply`, which owns all it uses and may run
+    // on any thread; `reason` is a valid string for the whole call.
     unsafe { context.evaluatePolicy_localizedReason_reply(policy, &reason, &reply) };
     match answer.recv_timeout(std::time::Duration::from_secs(120)) {
         Ok((true, _)) => Some(true),
@@ -127,6 +132,7 @@ fn device_owner(reason: &str) -> Option<bool> {
         Ok(_) => Some(false),
         Err(_) => {
             // Nobody answered: close the dialog rather than leave it open.
+            // SAFETY: `context` is alive; invalidating may happen at any time.
             unsafe { context.invalidate() };
             Some(false)
         }
