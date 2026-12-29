@@ -216,7 +216,7 @@ fn device_keys_stop_the_moment_they_are_revoked() {
     assert!(!list.contains(&reader));
     s.cli(&["access", "revoke", s.folder(), "mac"]);
     assert_eq!(s.get(&reader, "/file?path=a.txt").status(), 401);
-    assert_eq!(s.get(&writer, "/file?path=a.txt").status(), 200);
+    assert_eq!(s.get(&writer, "/file?path=a.txt").text().unwrap(), "a");
     assert_eq!(s.log("download", 2)[0]["key"], "mac");
 }
 
