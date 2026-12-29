@@ -213,7 +213,8 @@ fn files_for_a_device_that_is_away_wait_in_the_outbox() {
 
 #[test]
 fn a_stopped_transfer_continues_where_it_was() {
-    let mut b = Bench::new(&["--inbox"]);
+    // Slow enough to be stopped halfway.
+    let mut b = Bench::new(&["--inbox", "--limit", "60M"]);
     let host = b.host();
     let (small, big) = (b.mine("a.txt", b"small"), noise(300 << 20));
     let large = b.mine("big.bin", &big);
@@ -227,7 +228,8 @@ fn a_stopped_transfer_continues_where_it_was() {
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
-            .filter_map(|e| Some(e.metadata().ok()?.len()))
+            // Not the entry's own size: Windows updates that one late.
+            .filter_map(|e| Some(fs::metadata(e.path()).ok()?.len()))
             .sum()
     };
     // Stopped as the desktop app pauses it, once part of the file arrived.
@@ -246,7 +248,8 @@ fn a_stopped_transfer_continues_where_it_was() {
     // Also across a restart of the receiving side.
     b.stop();
     let kept = part(&b);
-    assert!(kept > 0 && kept < 300 << 20, "{kept}");
+    let there: Vec<_> = fs::read_dir(b.inbox()).unwrap().flatten().collect();
+    assert!(kept > 0 && kept < 300 << 20, "{kept} bytes, {there:?}");
     let listed = b.ok(&["outbox", "list"]);
     assert!(listed.contains("1 of 2 files sent"), "{listed}");
     b.start(&["--inbox"]);
