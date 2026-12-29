@@ -53,6 +53,30 @@ const bin = path.resolve(process.argv[2]);
     await local.click("#lang");
     await local.getByText("Upload files").waitFor();
 
+    // A phone: nothing is cut off, the files are on the first screen, and what
+    // is used less is behind two buttons.
+    for (const [locale, width] of [["en-US", 390], ["id-ID", 360], ["id-ID", 620]]) {
+      const context = await browser.newContext({ locale, viewport: { width, height: 740 }, isMobile: width < 500, hasTouch: width < 500 });
+      const phone = await context.newPage();
+      await phone.goto(share.url + "#k=" + share.key);
+      await phone.locator(".row", { hasText: "hello.txt" }).waitFor();
+      const seen = () => phone.evaluate(() => ({
+        over: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        top: document.querySelector("#rows").getBoundingClientRect().top,
+      }));
+      const now = await seen();
+      assert.equal(now.over, 0, `${locale} ${width}: too wide`);
+      assert(now.top < 460, `${locale} ${width}: files start at ${now.top}`);
+      if (width < 500) assert(await phone.locator("#drop").isHidden(), "a phone cannot drop files");
+      assert(await phone.locator("#sendNote").isHidden());
+      await phone.click("#moreBtn");
+      await phone.click("#menuBtn");
+      assert(await phone.locator("#sendNote").isVisible());
+      assert(await phone.locator("#leave").isVisible());
+      assert.equal((await seen()).over, 0, `${locale} ${width}: too wide with menus`);
+      await context.close();
+    }
+
     const made = execFileSync(bin, ["link", dir, "hello.txt", "--once"], { env }).toString();
     const link = await open(made.match(/http:\S+/)[0]);
     await link.waitForSelector("#link:not([hidden])");

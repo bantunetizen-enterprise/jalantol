@@ -19,6 +19,9 @@ Release notes for each tagged version. Older releases are described on the
   after a restart. **Undo** takes a transfer back in its first five seconds.
 - A notification says when a transfer failed, not only when it finished, and
   this computer stays awake while it sends.
+- The window keeps the last 50 transfers, with **Send again**. It says which
+  name a file got when its own was taken, and when a waiting file is gone.
+- `send` creates empty folders too, instead of leaving them out silently.
 - The sync page lists every synced folder, with a button to stop each one.
 - `jalantol send` takes folders and several files, with `--keep-both`,
   `--strip-location`, `--later` and `--paths-from`; `jalantol outbox` lists,
@@ -32,8 +35,14 @@ Release notes for each tagged version. Older releases are described on the
 - `jalantol access add` gives each device its own key, with a role, an expiry
   and optionally one Tailscale device it works from; `access revoke` turns off
   one key at once, `access log` shows who opened, downloaded or sent what.
+- **Fixed: download limits could be exceeded.** Several downloads at the same
+  time each counted as the last one, and a copy without its last byte did not
+  count at all. This affected one-time links, `serve --once`,
+  `--max-downloads` and `guest --max-downloads`. A download now takes its place
+  when it starts, and a one-time link belongs to the first device that uses it.
+- The access log also shows downloads that stopped partway, with their size.
 - `jalantol link` makes a link to one file that expires, optionally after one
-  download. `guest` links stay for people without the page. `--qr` shows a share or link as a QR code.
+  download (`--once`) or several (`--downloads 3`). `guest` links stay for people without the page. `--qr` shows a share or link as a QR code.
 
 ### Fewer leaks
 
@@ -55,6 +64,8 @@ Release notes for each tagged version. Older releases are described on the
   3000 files of 4 KB from about 13.5 to 2.7 seconds (medians of 5 and 6 runs
   on a machine doing other work). Small files travel in batches,
   and a file is read once while it is sent. Older hosts still work.
+- Downloading many small files takes far fewer round trips: `pull` and `sync`
+  fetch them in batches, as uploads already did.
 - `send` moves up to four large files at once, the browser page three.
 
 ### Also

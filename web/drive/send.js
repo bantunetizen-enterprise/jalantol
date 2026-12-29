@@ -30,18 +30,25 @@ const list = (node, items) => {
   node.replaceChildren(...items.slice(0, 5).map(t => make("li", t)));
   if (items.length > 5) node.append(make("li", tr("and " + (items.length - 5) + " more")));
 };
+// Counts what was said, so a long task does not wipe a newer message.
+let said = 0, dropped = [];
+function tell(text) {
+  el("message").textContent = text;
+  return ++said;
+}
 async function task(text, run) {
   if (busy) return;
   busy = true;
-  el("message").textContent = text;
+  const mine = tell(text);
   ready();
-  try { const said = await run(); el("message").textContent = said || ""; }
-  catch (e) { el("message").textContent = String(e); }
+  try { const end = await run(); if (end || said === mine) tell(end || ""); }
+  catch (e) { tell(String(e)); }
   finally { busy = false; ready(); }
+  if (dropped.length) await select([...paths, ...dropped.splice(0)]);
 }
 
 /* What is selected. */
-const blocked = () => busy || !survey || !survey.files || (survey.secrets.length > 0 && !el("allowSecrets").checked)
+const blocked = () => busy || !survey || !(survey.files || survey.folders) || (survey.secrets.length > 0 && !el("allowSecrets").checked)
   || (el("cleanPhotos").checked && survey.uncleanable.length > 0);
 function ready() {
   document.querySelectorAll("#what button,#more button,#footer button").forEach(b => (b.disabled = busy));
@@ -77,8 +84,9 @@ async function select(next, tell = true) {
   if (seq !== looked) return;
   survey = result;
   const left = survey.skipped + survey.unreadable.length;
-  el("summary").textContent = survey.files
-    ? plural(survey.files, "file") + ", " + size(survey.bytes) + (left ? ". " + left + " hidden, linked or unreadable not included" : "")
+  const folders = survey.folders ? plural(survey.folders, "empty folder") : "";
+  el("summary").textContent = survey.files || folders
+    ? (survey.files ? plural(survey.files, "file") + ", " + size(survey.bytes) + (folders && ", " + folders) : folders) + (left ? ". " + left + " hidden, linked or unreadable not included" : "")
     : "There are no files to send here.";
   el("secrets").hidden = !survey.secrets.length;
   list(el("secretNames"), survey.secrets.map(([path, why]) => path + " (" + why + ")"));
@@ -191,15 +199,18 @@ const says = {
   away: () => "Waiting for the device to be back",
   paused: () => "Paused",
   stopped: j => j.why,
-  done: j => "Sent " + plural(j.files, "file") + ", " + size(j.bytes),
+  gone: () => "These files are no longer on this computer.",
+  done: j => ["Sent " + plural(j.files, "file") + ", " + size(j.bytes),
+    j.at && new Date(j.at * 1000).toLocaleString(document.documentElement.lang, { dateStyle: "medium", timeStyle: "short" }),
+    j.renamed?.length && "Saved as " + j.renamed.join(", ")].filter(Boolean).join(" · "),
   sending: j => size(j.done) + " of " + size(j.bytes) + (j.speed ? " · " + size(j.speed) + "/s · " + time((j.bytes - j.done) / j.speed) : ""),
 };
 function row(job) {
   let r = rows.get(job.id);
   if (!r) {
-    r = { box: make("div", undefined, "job"), name: make("span", "", "name"), act: make("button"), drop: make("button"), bar: make("progress"), note: make("small") };
+    r = { box: make("div", undefined, "job"), name: make("span", "", "name"), act: make("button"), again: make("button", "Send again"), drop: make("button"), bar: make("progress"), note: make("small") };
     const top = make("div", undefined, "top");
-    top.append(r.name, r.act, r.drop);
+    top.append(r.name, r.act, r.again, r.drop);
     r.box.append(top, r.bar, r.note);
     rows.set(job.id, r);
   }
@@ -212,24 +223,45 @@ function row(job) {
   r.bar.setAttribute("aria-label", job.name);
   const act = (button, text, cmd) => {
     if (button.textContent !== text) button.textContent = text;
-    button.onclick = () => invoke(cmd, { id: job.id }).catch(e => (el("message").textContent = String(e))).then(jobs);
+    button.onclick = () => invoke(cmd, { id: job.id }).catch(e => tell(String(e))).then(jobs);
   };
   r.act.hidden = done && !job.shown;
   const verb = { done: ["Show in folder", "send_reveal"], soon: ["Send now", "send_retry"], paused: ["Resume", "send_retry"] }[job.state]
     || (running ? ["Pause", "send_pause"] : ["Retry", "send_retry"]);
   act(r.act, ...verb);
-  act(r.drop, done ? "Clear" : job.state === "soon" ? "Undo" : "Cancel", "send_remove");
-  if (job.state === "soon") r.drop.onclick = () => task("", async () => {
-    await invoke("send_remove", { id: job.id });
-    await jobs();
-    if (newest.id === job.id && !paths.length) await select(newest.paths);
-    return "Taken back. Nothing was sent.";
+  act(r.drop, done ? "Clear" : job.state === "soon" ? "Undo" : job.state === "gone" ? "Remove" : "Cancel", "send_remove");
+  if (!done) r.drop.onclick = () => take(job);
+  r.again.hidden = !job.again;
+  r.again.onclick = () => task("", async () => {
+    await select(await invoke("send_again", { id: job.id }));
+    scrollTo(0, 0);
   });
   return r.box;
 }
+// Also while something else runs: a transfer does not wait for it.
+async function take(job) {
+  try {
+    const was = await invoke("send_remove", { id: job.id });
+    await jobs();
+    if (!was.started) {
+      tell("Taken back. Nothing was sent.");
+      if (newest.id === job.id && !paths.length) await select(newest.paths);
+    } else if (was.sent) tell("Stopped. Already there: " + plural(was.sent, "file") + ".");
+    else tell("Stopped before a file had arrived.");
+  } catch (e) { tell(String(e)); }
+}
+let full = false;
+const SHOWN = 5;
+el("older").onclick = () => { full = !full; jobs(); };
+el("clearDone").onclick = () => invoke("send_clear").then(jobs).catch(e => tell(String(e)));
 async function jobs() {
-  const all = await invoke("send_jobs");
+  let all = await invoke("send_jobs");
   el("transfers").hidden = !all.length;
+  const old = all.filter(j => j.state === "done");
+  el("clearDone").hidden = !old.length;
+  el("older").hidden = old.length <= SHOWN;
+  el("older").textContent = full ? "Show less" : "Show " + (old.length - SHOWN) + " older";
+  if (!full) all = all.filter(j => !old.slice(SHOWN).includes(j));
   const boxes = all.map(row);
   for (const id of rows.keys()) if (!all.some(j => j.id === id)) rows.delete(id);
   if (boxes.length !== el("jobs").children.length || boxes.some((b, i) => el("jobs").children[i] !== b)) el("jobs").replaceChildren(...boxes);
@@ -254,7 +286,10 @@ el("menu").onchange = async () => {
 
 window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
   el("send").classList.toggle("over", payload.type === "over" || payload.type === "enter");
-  if (payload.type === "drop" && !busy) select([...paths, ...payload.paths]);
+  if (payload.type !== "drop") return;
+  if (!busy) return select([...paths, ...payload.paths]);
+  dropped.push(...payload.paths);
+  tell("These files are added in a moment.");
 });
 (async () => {
   menu();

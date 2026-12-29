@@ -130,6 +130,9 @@ fn a_folder_and_files_arrive_whole() {
         b.mine(&format!("trip/day {}/n{i}.txt", i % 3), &[i as u8; 40]);
     }
     let folder = b.dir.path().join("mine/trip");
+    for empty in ["later", "a/b"] {
+        fs::create_dir_all(folder.join(empty)).unwrap();
+    }
     let one = b.mine("one.txt", b"1");
     let host = b.host();
     b.ok(&["send", &host, folder.to_str().unwrap(), "--add", &one]);
@@ -141,12 +144,19 @@ fn a_folder_and_files_arrive_whole() {
         (vec![], vec![b'1'])
     );
     assert_eq!(count(&b.inbox().join("trip/day 0")), 100);
+    for empty in ["trip/later", "trip/a/b"] {
+        assert!(b.inbox().join(empty).is_dir(), "{empty}");
+    }
 
     // A taken name is refused, unless both are to be kept.
     let two = b.mine("other/one.txt", b"2");
     let error = b.refused(&["send", &host, &two]);
     assert!(error.contains("already exists"), "{error}");
-    b.ok(&["send", &host, &two, "--keep-both"]);
+    let said = b.ok(&["send", &host, &two, "--keep-both"]);
+    assert!(
+        said.contains("Sent one.txt  (saved as one (2).txt)"),
+        "{said}"
+    );
     assert_eq!(b.got("one.txt"), b"1");
     assert_eq!(b.got("one (2).txt"), b"2");
     b.ok(&["send", &host, &two, "in/renamed.txt"]);
@@ -208,6 +218,25 @@ fn files_for_a_device_that_is_away_wait_in_the_outbox() {
     b.start(&["--inbox"]);
     b.ok(&["outbox", "run"]);
     assert_eq!(b.got("late.txt"), b"later");
+    assert!(b.ok(&["outbox", "list"]).contains("empty"));
+
+    // A file that is gone meanwhile is named, and the job can be removed.
+    b.stop();
+    let path = b.mine("gone.txt", b"x");
+    b.ok(&["send", &host, &path, "--later"]);
+    fs::remove_file(&path).unwrap();
+    let list = b.ok(&["outbox", "list"]);
+    assert!(
+        list.contains("1 file is no longer on this computer"),
+        "{list}"
+    );
+    let jobs: serde_json::Value =
+        serde_json::from_str(&b.ok(&["outbox", "list", "--json"])).unwrap();
+    assert_eq!(jobs[0]["missing"], 1);
+    assert!(jobs[0]["picked"][0].as_str().unwrap().ends_with("gone.txt"));
+    let error = b.refused(&["outbox", "run"]);
+    assert!(error.contains("no longer on this computer"), "{error}");
+    b.ok(&["outbox", "remove", jobs[0]["id"].as_str().unwrap()]);
     assert!(b.ok(&["outbox", "list"]).contains("empty"));
 }
 

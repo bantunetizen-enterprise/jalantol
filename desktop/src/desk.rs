@@ -1,7 +1,10 @@
 //! What a running share tells its owner, and what the owner may do with it:
 //! answer offers, hand out keys and links, and see who used them.
 
-use crate::{Log, Result, Shared, error, executable, record, reveal};
+use crate::{
+    Log, Result, Shared, error, executable, record, reveal,
+    words::{either, files},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -50,10 +53,10 @@ impl Desk {
         if let Some(offer) = line.strip_prefix("Offer: ") {
             if let Ok(mut offer) = serde_json::from_str::<Offer>(offer) {
                 offer.at = Some(Instant::now());
-                self.urgent.push(format!(
-                    "{} wants to send {}. Open Jalantol to accept.",
-                    offer.from,
-                    count(offer.files as usize)
+                let (from, what) = (&offer.from, files(offer.files as usize));
+                self.urgent.push(either(
+                    format!("{from} wants to send {what}. Open Jalantol to accept."),
+                    format!("{from} ingin mengirim {what}. Buka Jalantol untuk menerima."),
                 ));
                 self.offers.push(offer);
             }
@@ -68,7 +71,11 @@ impl Desk {
                 self.received.truncate(KEPT);
             }
         } else if let Some(alert) = line.strip_prefix("Alert: ") {
-            self.urgent.push(alert.to_owned());
+            let id = alert.replace(
+                "tried several wrong access keys",
+                "beberapa kali mencoba kunci akses yang salah",
+            );
+            self.urgent.push(either(alert.to_owned(), id));
             self.alerts.push_front(alert.to_owned());
             self.alerts.truncate(KEPT);
         } else {
@@ -91,16 +98,15 @@ impl Desk {
         news.extend(
             std::mem::take(&mut self.unsaid)
                 .into_iter()
-                .map(|(from, n)| format!("Received {} from {from}", count(n))),
+                .map(|(from, n)| {
+                    let what = files(n);
+                    either(
+                        format!("Received {what} from {from}"),
+                        format!("Menerima {what} dari {from}"),
+                    )
+                }),
         );
         news
-    }
-}
-fn count(files: usize) -> String {
-    if files == 1 {
-        "1 file".into()
-    } else {
-        format!("{files} files")
     }
 }
 
@@ -234,7 +240,7 @@ pub async fn make_link(
     state: tauri::State<'_, Shared>,
     file: PathBuf,
     expires: String,
-    once: bool,
+    downloads: Option<u32>,
 ) -> Result<String> {
     let file = file
         .to_str()
@@ -242,8 +248,8 @@ pub async fn make_link(
         .to_owned();
     let out = ask(state.inner(), "link", move |f| {
         let mut all = words(&["link", &format!("--expires={expires}")]);
-        if once {
-            all.push("--once".into());
+        if let Some(n) = downloads {
+            all.push(format!("--downloads={n}"));
         }
         all.extend(words(&["--", f, &file]));
         all

@@ -42,6 +42,12 @@ function applyShareAppearance() {
   window.dispatchEvent(new Event('jt-theme'));
 }
 applyShareAppearance();
+for (const [button, box] of [['menuBtn', document.querySelector('header')], ['moreBtn', el('browser')]]) {
+  if (el(button) && box) el(button).onclick = () => {
+    const open = box.classList.toggle(button === 'menuBtn' ? 'open' : 'more');
+    el(button).setAttribute('aria-expanded', String(open));
+  };
+}
 if (el('themeBtn')) {
   el('themeBtn').onclick = () => {
     const order = ['system', 'dark', 'light'];
@@ -2440,7 +2446,7 @@ async function enter() {
   el('linkName').textContent = me.path.split('/').pop();
   el('linkInfo').textContent = me.size === null ? 'This file is no longer there.' : size(me.size);
   el('linkGet').disabled = me.size === null;
-  el('linkNote').textContent = me.once ? 'This link works for one download.' : '';
+  el('linkNote').textContent = me.once ? 'This link works for one download.' : me.left ? `This link works for ${me.left} more downloads.` : '';
   return false;
 }
 el('linkGet').onclick = () => {

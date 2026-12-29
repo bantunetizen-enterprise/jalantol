@@ -488,3 +488,160 @@ fn a_send_only_key_hears_of_changes_without_names() {
     assert!(!blind.contains("private"), "{blind}");
     assert!(seen.contains("private.txt"), "{seen}");
 }
+
+fn noise(len: usize) -> Vec<u8> {
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+/// The bytes `from..=to` of a file.
+fn part(s: &Share, key: &str, name: &str, from: usize, to: usize) -> Response {
+    let request = client()
+        .get(format!("{}/file?path={name}", s.url))
+        .header("range", format!("bytes={from}-{to}"));
+    s.send(key, request)
+}
+/// Four whole downloads at the same time: how many got the whole file.
+fn four_at_once(s: &Share, key: &str, size: usize) -> usize {
+    let gate = std::sync::Barrier::new(4);
+    let url = format!("{}/file?path=big.bin", s.url);
+    std::thread::scope(|scope| {
+        let all: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    gate.wait();
+                    let res = client().get(&url).bearer_auth(key).send().unwrap();
+                    let good = res.status() == 200;
+                    good && res.bytes().is_ok_and(|b| b.len() == size)
+                })
+            })
+            .collect();
+        all.into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|g| *g)
+            .count()
+    })
+}
+
+#[test]
+fn a_one_time_link_gives_one_copy_however_it_is_asked() {
+    let s = Share::start(&["--limit", "8M"]);
+    let size = 4 << 20;
+    fs::write(s.root.path().join("big.bin"), noise(size)).unwrap();
+    let link = |args: &[&str]| {
+        let url = s.cli(&[&["link", s.folder(), "big.bin"], args].concat());
+        url.trim().split_once("/#k=").unwrap().1.to_owned()
+    };
+    let key = link(&["--once"]);
+    assert_eq!(four_at_once(&s, &key, size), 1);
+    assert_eq!(s.get(&key, "/file?path=big.bin").status(), 401);
+
+    // All but the last byte is a copy too.
+    let key = link(&["--once"]);
+    let most = part(&s, &key, "big.bin", 0, size - 2);
+    assert_eq!(most.bytes().unwrap().len(), size - 1);
+    s.log("download", 2);
+    assert_eq!(s.get(&key, "/file?path=big.bin").status(), 401);
+
+    // A download that stops halfway goes on where it was.
+    let key = link(&["--once"]);
+    let half = part(&s, &key, "big.bin", 0, size / 2 - 1);
+    assert_eq!(half.bytes().unwrap().len(), size / 2);
+    let noted = s.log("part", 1);
+    assert_eq!(noted[0]["bytes"], json!(size / 2));
+    #[cfg(target_os = "linux")]
+    {
+        let other = Client::builder()
+            .no_proxy()
+            .local_address(std::net::IpAddr::from([127, 0, 0, 2]))
+            .build()
+            .unwrap();
+        let request = other.get(format!("{}/file?path=big.bin", s.url));
+        assert_eq!(s.send(&key, request).status(), 403, "another device");
+    }
+    let rest = part(&s, &key, "big.bin", size / 2, size - 1);
+    assert_eq!(rest.bytes().unwrap().len(), size / 2);
+    s.log("download", 3);
+    assert_eq!(s.get(&key, "/file?path=big.bin").status(), 401);
+
+    // A limit above one counts down.
+    let key = link(&["--downloads", "2"]);
+    for left in [2, 1] {
+        let who: Value = s.get(&key, "/whoami").json().unwrap();
+        assert_eq!(who["left"], json!(left));
+        let whole = s.get(&key, "/file?path=big.bin");
+        assert_eq!(whole.bytes().unwrap().len(), size);
+        s.log("download", 6 - left);
+    }
+    assert_eq!(s.get(&key, "/file?path=big.bin").status(), 401);
+}
+
+#[test]
+fn a_share_with_a_download_limit_does_not_exceed_it() {
+    let s = Share::start(&["--max-downloads", "1", "--limit", "8M"]);
+    let size = 4 << 20;
+    fs::write(s.root.path().join("big.bin"), noise(size)).unwrap();
+    assert_eq!(four_at_once(&s, KEY, size), 1);
+
+    let mut s = Share::start(&["--max-downloads", "1"]);
+    fs::write(s.root.path().join("big.bin"), noise(size)).unwrap();
+    // Many files in one answer would each need a place.
+    let many = client().post(format!("{}/files", s.url));
+    assert_eq!(s.send(KEY, many.json(&["big.bin"])).status(), 409);
+    let most = part(&s, KEY, "big.bin", 0, size - 2);
+    assert_eq!(most.bytes().unwrap().len(), size - 1);
+    for _ in 0..100 {
+        if s.child.try_wait().unwrap().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the share still runs after its last download");
+}
+
+#[test]
+fn many_small_files_come_in_one_answer() {
+    let s = Share::start(&[]);
+    fs::write(s.root.path().join("a.txt"), "first").unwrap();
+    fs::write(s.root.path().join("empty"), "").unwrap();
+    fs::write(s.root.path().join("big.bin"), noise(2 << 20)).unwrap();
+    let ask = |key: &str, paths: &[&str]| {
+        let request = client().post(format!("{}/files", s.url)).json(paths);
+        s.send(key, request)
+    };
+    let paths = ["a.txt", "../a.txt", "gone", "empty", "big.bin", "a.txt"];
+    let raw = ask(KEY, &paths).bytes().unwrap();
+    let mut rest = &raw[..];
+    let mut got = vec![];
+    while !rest.is_empty() {
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        let head: Value = serde_json::from_slice(&rest[4..4 + len]).unwrap();
+        let size = head["size"].as_u64().unwrap() as usize;
+        rest = &rest[4 + len..];
+        got.push((
+            head["error"] == "",
+            String::from_utf8(rest[..size].to_vec()).unwrap(),
+        ));
+        rest = &rest[size..];
+    }
+    let good: Vec<_> = got.iter().map(|(ok, text)| (*ok, text.as_str())).collect();
+    let no = (false, "");
+    assert_eq!(
+        good,
+        [(true, "first"), no, no, (true, ""), no, (true, "first")]
+    );
+    assert_eq!(s.log("download", 3).len(), 3);
+    assert_eq!(ask(KEY, &[]).status(), 400);
+    // Neither a link nor a key that only sends opens other files this way.
+    let url = s.cli(&["link", s.folder(), "a.txt"]);
+    let link = url.trim().split_once("/#k=").unwrap().1;
+    assert_eq!(ask(link, &["empty"]).status(), 403);
+    let sender = s.add_key("phone", &["--role", "drop"]);
+    assert_eq!(ask(&sender, &["a.txt"]).status(), 403);
+}

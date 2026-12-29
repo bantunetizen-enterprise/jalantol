@@ -1,6 +1,7 @@
 "use strict";
 const el = id => document.getElementById(id);
 const invoke = window.__TAURI__.core.invoke;
+const tr = window.jtSay || (text => text);
 let busy = false, client = "", state;
 async function task(text, run) {
   if (busy) return;
@@ -203,7 +204,7 @@ for(const [name,id,btn] of [["backup","backupKey","storeBackup"],["recovery","re
       // A different stored key, or not the key this computer's backups use.
       const why=String(e);
       if(!why.includes("--replace"))throw e;
-      if(!confirm(why.replace(/\.? ?(Add --replace|Check it in your password manager, or add --replace).*$/,".")+"\n\nStore this key anyway?"))return;
+      if(!confirm(tr(why.replace(/\.? ?(Add --replace|Check it in your password manager, or add --replace).*$/,"."))+"\n\n"+tr("Store this key anyway?")))return;
       done=await invoke("store_key",payload(true));
     }
     clearTimeout(genMaskTimer);
@@ -217,7 +218,7 @@ for(const [name,id,btn] of [["backup","backupKey","storeBackup"],["recovery","re
 el("forgetPair").onclick=()=>task("Authenticate to remove the pairing key…",async()=>{
   const peer=el("pairPeer").value.trim();
   const label=peer?"the stored pairing key for "+peer:"the stored shared pairing key";
-  if(!confirm("Remove "+label+" from this computer?"))return;
+  if(!confirm(tr("Remove "+label+" from this computer?")))return;
   const done=await invoke("forget_key",peer?{name:"pair",peer}:{name:"pair"});
   el("pairKey").value="";
   el("pairPeer").value="";

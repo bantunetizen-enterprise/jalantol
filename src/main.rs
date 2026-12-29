@@ -164,8 +164,11 @@ enum Action {
         #[arg(long, value_name = "TIME", value_parser = runlog::duration, default_value = "1d")]
         expires: std::time::Duration,
         /// The link stops working after one complete download.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "downloads")]
         once: bool,
+        /// The link stops working after N complete downloads.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        downloads: Option<u32>,
         /// Only this Tailscale device can use the link.
         #[arg(long)]
         device: Option<String>,
@@ -1051,9 +1054,17 @@ fn run(action: Action) -> Result<()> {
             file,
             expires,
             once,
+            downloads,
             device,
             qr,
-        } => make_link(&folder, &file, expires, once, device, qr),
+        } => make_link(
+            &folder,
+            &file,
+            expires,
+            downloads.or(once.then_some(1)),
+            device,
+            qr,
+        ),
         Action::Ls {
             host,
             path,
@@ -1397,7 +1408,7 @@ fn access_command(action: AccessAction) -> Result<()> {
                 address,
                 lasts: expires,
                 path: None,
-                once: false,
+                downloads: None,
             })?;
             println!("Key for {name} ({}): {}", role.says(), &*key);
             println!(
@@ -1427,7 +1438,8 @@ fn access_command(action: AccessAction) -> Result<()> {
                     .iter()
                     .map(|g| {
                         serde_json::json!({"name": g.name, "role": g.role, "address": g.address,
-                            "expires": g.expires, "expired": g.expired(), "path": g.path, "once": g.once})
+                            "expires": g.expires, "expired": g.expired(), "path": g.path,
+                            "once": g.left() == Some(1), "left": g.left()})
                     })
                     .collect();
                 println!(
@@ -1447,8 +1459,10 @@ fn access_command(action: AccessAction) -> Result<()> {
                 if let Some(a) = g.address {
                     line += &format!(", only from {a}");
                 }
-                if g.once {
-                    line += ", once";
+                match g.left() {
+                    Some(1) => line += ", once",
+                    Some(n) => line += &format!(", {n} downloads left"),
+                    None => {}
                 }
                 match g.expires {
                     Some(_) if g.expired() => line += ", expired",
@@ -1512,7 +1526,7 @@ fn make_link(
     folder: &std::path::Path,
     file: &std::path::Path,
     expires: std::time::Duration,
-    once: bool,
+    downloads: Option<u32>,
     device: Option<String>,
     qr: bool,
 ) -> Result<()> {
@@ -1544,7 +1558,7 @@ fn make_link(
         address: device_address(device.as_deref())?,
         lasts: Some(expires),
         path: Some(rel),
-        once,
+        downloads,
     })?;
     // After the #, a browser keeps the key to itself: it is in no request line.
     let url = Secret::from(format!("http://{host}/#k={}", &*key));
@@ -1556,7 +1570,11 @@ fn make_link(
     eprintln!(
         "Works on your tailnet while the folder is shared, until {}{}. Turn it off with: jalantol access revoke {} {name}",
         when(access::now() + expires.as_secs() as i64),
-        if once { " or after one download" } else { "" },
+        match downloads {
+            Some(1) => " or after one download".to_owned(),
+            Some(n) => format!(" or after {n} downloads"),
+            None => String::new(),
+        },
         schedule::quote(&folder.to_string_lossy()),
     );
     Ok(())
@@ -1587,7 +1605,7 @@ impl SendHow {
             .collect()
     }
 
-    fn job(&self, host: String, pieces: Vec<send::Piece>) -> send::Job {
+    fn job(&self, host: String, pieces: Vec<send::Piece>, picked: &[PathBuf]) -> send::Job {
         send::Job {
             host,
             created: access::now(),
@@ -1595,6 +1613,7 @@ impl SendHow {
             clean: self.strip_location,
             limit: None,
             pieces,
+            picked: (picked.iter().filter_map(|p| std::path::absolute(p).ok())).collect(),
         }
     }
 }
@@ -1605,8 +1624,12 @@ impl send::Report for Lines {
     fn waiting(&self) {
         eprintln!("Waiting for someone on the other device to accept…");
     }
-    fn arrived(&self, _: usize, piece: &send::Piece) {
-        runlog::item!("Sent {}", piece.path);
+    fn arrived(&self, _: usize, piece: &send::Piece, at: &str) {
+        if at == piece.path {
+            runlog::item!("Sent {}", piece.path);
+        } else {
+            runlog::item!("Sent {}  (saved as {at})", piece.path);
+        }
     }
     fn failed(&self, piece: &send::Piece, why: &str) {
         eprintln!("FAILED  {}  ({why})", piece.path);
@@ -1629,8 +1652,8 @@ impl send::Report for Json {
     fn waiting(&self) {
         self.say(serde_json::json!({"event": "waiting"}));
     }
-    fn arrived(&self, _: usize, piece: &send::Piece) {
-        self.say(serde_json::json!({"event": "arrived", "path": piece.path}));
+    fn arrived(&self, _: usize, piece: &send::Piece, at: &str) {
+        self.say(serde_json::json!({"event": "arrived", "path": piece.path, "at": at}));
     }
     fn failed(&self, piece: &send::Piece, why: &str) {
         self.say(serde_json::json!({"event": "failed", "path": piece.path, "error": why}));
@@ -1709,7 +1732,7 @@ fn send_command(
         peer.set_limit(limit);
         return peer.send(&file, remote, true);
     }
-    let mut job = how.job(host.clone(), pieces);
+    let mut job = how.job(host.clone(), pieces, &paths);
     job.limit = limit;
     let count = job.pieces.len();
     let failed = if later {
@@ -1756,6 +1779,14 @@ fn outbox_command(action: OutboxAction) -> Result<()> {
                 println!("The outbox is empty.");
             }
             for job in all {
+                if job.missing > 0 {
+                    println!(
+                        "{}: {} no longer on this computer. To give up on this: jalantol outbox remove {}",
+                        job.id,
+                        client::count(job.missing, "file is", "files are"),
+                        job.id
+                    );
+                }
                 println!(
                     "{}  {}  to {}  {} of {} files sent, {}  {}",
                     job.id,
@@ -1775,7 +1806,8 @@ fn outbox_command(action: OutboxAction) -> Result<()> {
             Ok(())
         }
         OutboxAction::Add { host, file, how } => {
-            let (pieces, survey) = send::gather(&how.paths(file)?, None)?;
+            let paths = how.paths(file)?;
+            let (pieces, survey) = send::gather(&paths, None)?;
             ensure!(!pieces.is_empty(), "there are no files to send");
             ensure!(
                 survey.secrets.is_empty() || how.allow_secrets,
@@ -1785,7 +1817,7 @@ fn outbox_command(action: OutboxAction) -> Result<()> {
                 !how.strip_location || survey.uncleanable.is_empty(),
                 "location data cannot be removed from some of these files; leave them out or send them unchanged"
             );
-            println!("{}", outbox.add(&how.job(host, pieces))?);
+            println!("{}", outbox.add(&how.job(host, pieces, &paths))?);
             Ok(())
         }
         OutboxAction::Survey { file, how } => {

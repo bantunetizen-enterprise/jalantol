@@ -1,4 +1,6 @@
+mod limits;
 pub(crate) mod web;
+use limits::{Count, Place, Went};
 
 use crate::{
     access::{self, Access, Answer, Caller, Event, Offers, Proposal, Refusals, Role},
@@ -53,8 +55,8 @@ pub fn shown(path: &Path) -> String {
 
 /// Advertised on every response so newer clients can use optional protocol
 /// features while older peers keep working.
-pub const FEATURES: &str =
-    "tree,range,resume,delta,small,trash,ping,media,events,guest,stream,batch,keep,offer";
+pub const FEATURES: &str = "tree,range,resume,delta,small,trash,ping,media,events,guest,stream,batch,keep,offer,\
+     files,dirs";
 /// Scoped single-file media stream ticket limits.
 const MEDIA_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
 const MEDIA_TICKET_MAX_LIFE: Duration = Duration::from_secs(4 * 3600);
@@ -84,6 +86,8 @@ struct GuestTicket {
     max_downloads: Option<u32>,
     downloads: u32,
     last_download: Option<Instant>,
+    /// The device that started the last download.
+    last_ip: Option<IpAddr>,
 }
 
 impl GuestTicket {
@@ -248,6 +252,7 @@ struct Share {
     asked: std::sync::Mutex<VecDeque<String>>,
     /// Who was logged as having opened the share, and when.
     opened: std::sync::Mutex<HashMap<(IpAddr, String), Instant>>,
+    limits: limits::Limits,
     ask: bool,
     desk: Desk,
     paused: Arc<AtomicBool>,
@@ -384,6 +389,7 @@ pub async fn serve(
         offers: Offers::default(),
         asked: Default::default(),
         opened: Default::default(),
+        limits: Default::default(),
         ask,
         desk,
         paused,
@@ -633,6 +639,7 @@ pub async fn serve(
         .route("/stream/{ticket}", get(stream_ticket))
         .route("/guest-link", post(issue_guest_link))
         .route("/guest-links", get(list_guest_links))
+        .route("/files", post(small_files))
         .route("/guest-link/{ticket}", delete(revoke_guest_link))
         .route("/g/{ticket}", get(guest_download))
         .layer(web::compression())
@@ -799,7 +806,7 @@ fn authorize(s: &Share, key: &str, ip: IpAddr) -> Result<Caller, Failure> {
             role: own,
             ip,
             path: None,
-            once: false,
+            left: None,
         }
     } else if let Some(grant) = s.access.find(key, ip) {
         Caller {
@@ -811,10 +818,10 @@ fn authorize(s: &Share, key: &str, ip: IpAddr) -> Result<Caller, Failure> {
                 Role::Drop => return Err(READ_ONLY),
                 _ => Role::Read,
             },
+            left: grant.left(),
             name: grant.name,
             ip,
             path: grant.path,
-            once: grant.once,
         }
     } else {
         if s.refusals.count(ip) {
@@ -858,6 +865,23 @@ impl Share {
                 ..Event::default()
             },
         );
+    }
+
+    /// Says that a download was counted, and ends a share that reached its limit.
+    fn downloaded(&self, downloads: u64, bytes_sent: u64) {
+        notify_event(
+            self,
+            serde_json::json!({
+                "kind": "download",
+                "downloads": downloads,
+                "bytes_sent": bytes_sent,
+            }),
+        );
+        if let Some((limit, notify)) = &self.max_downloads
+            && downloads >= *limit
+        {
+            notify.notify_one();
+        }
     }
 
     fn arrived(&self, caller: &Caller, path: &str, bytes: u64) {
@@ -928,7 +952,7 @@ fn permitted(caller: &Caller, method: &Method, path: &str) -> Result<(), Failure
     // Answered without names for keys that only send.
     let watches = get && matches!(path, "/list" | "/stats" | "/events");
     let reads = get && matches!(path, "/file" | "/chunks")
-        || method == Method::POST && path == "/media-ticket";
+        || method == Method::POST && matches!(path, "/media-ticket" | "/files");
     let changes =
         method == Method::POST && path == "/delta" || method == Method::DELETE && path == "/file";
     let allowed = match caller.role {
@@ -1022,7 +1046,8 @@ async fn whoami(
         "ask": s.ask && caller.role == Role::Drop && !s.access.trusts(caller.ip),
         "path": caller.path,
         "size": size,
-        "once": caller.once,
+        "once": caller.left == Some(1),
+        "left": caller.left,
     }))
 }
 
@@ -1430,7 +1455,7 @@ async fn browser_download(
         false,
         None,
         false,
-        true,
+        Count::Download,
     )
     .await
 }
@@ -1559,7 +1584,7 @@ async fn stream_ticket(
         method == axum::http::Method::HEAD,
         Some(mime),
         false,
-        false,
+        Count::Preview,
     )
     .await
 }
@@ -1615,6 +1640,7 @@ async fn issue_guest_link(
                 max_downloads,
                 downloads: 0,
                 last_download: None,
+                last_ip: None,
             },
         );
     }
@@ -1718,7 +1744,9 @@ async fn guest_download(
                 let within_grace = entry.downloads > 0
                     && entry
                         .last_download
-                        .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE);
+                        .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE)
+                    // Going on is for the device that started.
+                    && entry.last_ip == Some(ip);
                 // Only treat `Range: bytes=N-` (N > 0) as a non-counting continuation
                 // after an initial download has already been counted within the grace window.
                 let continuation = is_continuation && within_grace;
@@ -1739,6 +1767,7 @@ async fn guest_download(
                 } else if counts {
                     entry.downloads = entry.downloads.saturating_add(1);
                     entry.last_download = Some(now);
+                    entry.last_ip = Some(ip);
                 }
                 (entry.path.clone(), counts)
             }
@@ -1763,7 +1792,7 @@ async fn guest_download(
         role: Role::Read,
         ip,
         path: None,
-        once: false,
+        left: None,
     };
     let result = stream_inner(
         s.clone(),
@@ -1773,7 +1802,11 @@ async fn guest_download(
         is_head,
         inline,
         false,
-        counted,
+        if counted {
+            Count::Download
+        } else {
+            Count::Again
+        },
     )
     .await;
     if result.is_err() && counted {
@@ -2006,7 +2039,7 @@ async fn stream(
         head_only,
         None,
         hash_on_demand,
-        true,
+        Count::Download,
     )
     .await
 }
@@ -2021,7 +2054,7 @@ async fn stream_inner(
     head_only: bool,
     inline_mime: Option<&'static str>,
     hash_on_demand: bool,
-    count_download: bool,
+    count: Count,
 ) -> Result<Response, Failure> {
     if caller.role == Role::Drop {
         return Err(refusal(&caller));
@@ -2064,7 +2097,7 @@ async fn stream_inner(
                 ),
             );
     }
-    let (start, count) = match wanted(&headers, len, etag.as_deref()) {
+    let (start, length) = match wanted(&headers, len, etag.as_deref()) {
         Want::Full => (0, len),
         Want::Part(a, b) => {
             response = response
@@ -2088,20 +2121,20 @@ async fn stream_inner(
     };
     let response = response
         .header(header::CONTENT_DISPOSITION, disposition)
-        .header(header::CONTENT_LENGTH, count);
+        .header(header::CONTENT_LENGTH, length);
     if head_only {
         return Ok(response.body(Body::empty()).unwrap());
     }
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let reached_eof = start.saturating_add(count) == len;
+    let to_end = start.saturating_add(length) == len;
+    let mut place = Place::take(&stats_share, &caller, &path, (len, length), to_end, count)?;
     let idle = stats_share.idle;
     let handle = tokio::runtime::Handle::current();
-    let is_download = count_download;
     spawn_blocking(move || {
         let (completed, delivered) = pump_limited(
             file,
             start,
-            count,
+            length,
             stamp,
             stats_share.limiter.as_deref(),
             |item| {
@@ -2114,31 +2147,23 @@ async fn stream_inner(
             .bytes_sent
             .fetch_add(delivered, Ordering::Relaxed)
             + delivered;
-        // A delta download asks for many small ranges; only the one that
-        // reaches the end counts as a download.
-        if completed && reached_eof && is_download {
-            // The client may have the whole file already: end a one-time link
-            // and count first, the log can follow.
-            if caller.once
-                && let Err(e) = stats_share.access.revoke(&caller.name)
-            {
-                eprintln!("Could not end a one-time link: {e:#}");
+        if count == Count::Preview {
+            return;
+        }
+        let note = |what, bytes| {
+            stats_share.note(caller.ip, &caller.name, what, &path, Some(bytes));
+        };
+        // Counted before the log is written: the client may have the whole
+        // file already and ask again.
+        match place.finish(completed, to_end, delivered) {
+            Went::Whole(downloads) => {
+                note("download", length);
+                if let Some(downloads) = downloads {
+                    stats_share.downloaded(downloads, bytes_sent);
+                }
             }
-            let downloads = stats_share.downloads.fetch_add(1, Ordering::Relaxed) + 1;
-            stats_share.note(caller.ip, &caller.name, "download", &path, Some(count));
-            notify_event(
-                &stats_share,
-                serde_json::json!({
-                    "kind": "download",
-                    "downloads": downloads,
-                    "bytes_sent": bytes_sent,
-                }),
-            );
-            if let Some((limit, notify)) = &stats_share.max_downloads
-                && downloads >= *limit
-            {
-                notify.notify_one();
-            }
+            Went::Part(bytes) => note("part", bytes),
+            Went::Quiet => {}
         }
     });
     Ok(response
@@ -2648,6 +2673,9 @@ pub struct Item {
     pub path: String,
     pub size: u64,
     pub hash: String,
+    /// An empty folder, for hosts with the `dirs` feature.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dir: bool,
 }
 
 /// What became of one file of a batch: empty when it arrived.
@@ -2656,6 +2684,120 @@ pub struct Item {
 pub struct Outcome {
     pub status: u16,
     pub error: String,
+    /// Where the file is, when its name was taken. Someone who can only add
+    /// files is not told: that would say which names are taken.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+}
+
+/// What `POST /files` says about one file, before its bytes. An empty `error`
+/// means that `size` bytes follow.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Sent {
+    pub size: u64,
+    pub error: String,
+}
+
+/// Many small files in one answer, so a folder of them does not wait for a
+/// round trip each. Asked for with a JSON list of paths. The answer holds, per
+/// path and in that order: 4-byte big-endian length, JSON [`Sent`], the bytes.
+async fn small_files(
+    State(s): State<Shared>,
+    Extension(caller): Extension<Caller>,
+    Json(paths): Json<Vec<String>>,
+) -> Result<Response, Failure> {
+    if paths.is_empty() || paths.len() > BATCH_FILES {
+        return Err((StatusCode::BAD_REQUEST, "Invalid batch"));
+    }
+    if s.max_downloads.is_some() {
+        // Each file needs its own place under the limit.
+        return Err((StatusCode::CONFLICT, "Ask for one file at a time"));
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let handle = tokio::runtime::Handle::current();
+    spawn_blocking(move || {
+        let put = |bytes: Vec<u8>| {
+            handle
+                .block_on(tokio::time::timeout(
+                    s.idle,
+                    tx.send(io::Result::Ok(Bytes::from(bytes))),
+                ))
+                .is_ok_and(|r| r.is_ok())
+        };
+        let read = |path: &str| -> Result<Vec<u8>, Failure> {
+            let (file, stamp) = open(&s, path)?;
+            if stamp.size > BATCH_FILE {
+                return Err(TOO_LARGE);
+            }
+            let mut data = Vec::with_capacity(stamp.size as usize);
+            (&file)
+                .take(BATCH_FILE + 1)
+                .read_to_end(&mut data)
+                .map_err(|_| IO_ERROR)?;
+            let after = Stamp::of(&file.metadata().map_err(|_| IO_ERROR)?);
+            if after != stamp || data.len() as u64 != stamp.size {
+                return Err(CHANGED);
+            }
+            Ok(data)
+        };
+        // Sent in pieces of a useful size rather than one per file.
+        let mut out = Vec::new();
+        let mut ready = vec![];
+        let mut last = paths.len();
+        for path in paths {
+            last -= 1;
+            // A key turned off meanwhile gets no further files.
+            if !s.access.holds(&caller.name) {
+                return;
+            }
+            let (head, data) = match read(&path) {
+                Ok(data) => (
+                    Sent {
+                        size: data.len() as u64,
+                        ..Sent::default()
+                    },
+                    data,
+                ),
+                Err((_, why)) => (
+                    Sent {
+                        error: why.into(),
+                        ..Sent::default()
+                    },
+                    vec![],
+                ),
+            };
+            let good = head.error.is_empty();
+            let head = serde_json::to_vec(&head).unwrap_or_default();
+            out.extend((head.len() as u32).to_be_bytes());
+            out.extend(head);
+            out.extend(&data);
+            if good {
+                ready.push((path, data.len() as u64));
+            }
+            if out.len() < 256 << 10 && last > 0 {
+                continue;
+            }
+            if let Some(limiter) = &s.limiter {
+                limiter.throttle_blocking(out.len() as u64);
+            }
+            if !put(std::mem::take(&mut out)) {
+                return;
+            }
+            for (path, bytes) in ready.drain(..) {
+                s.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
+                let downloads = s.downloads.fetch_add(1, Ordering::Relaxed) + 1;
+                s.note(caller.ip, &caller.name, "download", &path, Some(bytes));
+                s.downloaded(downloads, s.bytes_sent.load(Ordering::Relaxed));
+            }
+        }
+    });
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+        .unwrap())
 }
 
 /// Many small files in one request, so a folder of them does not wait for a
@@ -2710,10 +2852,18 @@ async fn batch(
     let mut done = Vec::with_capacity(tasks.len());
     for task in tasks {
         done.push(match task.await.map_err(|_| IO_ERROR)? {
-            Ok(()) => Outcome::default(),
+            Ok(path) => Outcome {
+                path: if caller.role == Role::Write {
+                    path.unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                ..Outcome::default()
+            },
             Err((status, error)) => Outcome {
                 status: status.as_u16(),
                 error: error.into(),
+                ..Outcome::default()
             },
         });
     }
@@ -2727,7 +2877,14 @@ async fn take_item(
     item: Item,
     data: Vec<u8>,
     keep: bool,
-) -> Result<(), Failure> {
+) -> Result<Option<String>, Failure> {
+    if item.dir {
+        let paid = toll(s, caller, offer, 0)?;
+        make_folder(s, item.path).await?;
+        paid.arrived();
+        return Ok(None);
+    }
+    let asked = item.path.clone();
     if hex::encode(Sha256::digest(&data)) != item.hash {
         return Err(CHANGED);
     }
@@ -2752,7 +2909,25 @@ async fn take_item(
     let path = publish(s, q.path, tmp, how).await?;
     paid.arrived();
     s.arrived(caller, &path, item.size);
-    Ok(())
+    Ok((path != asked).then_some(path))
+}
+
+/// Adds an empty folder that was sent; one that is there already is fine.
+async fn make_folder(s: &Shared, path: String) -> Result<(), Failure> {
+    let s = s.clone();
+    blocking(move || {
+        files::validate(&path).map_err(|_| INVALID)?;
+        files::resolve(&s.root, &path).map_err(|_| INVALID)?;
+        s.dir.create_dir_all(&path).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory => CONFLICT,
+            _ => IO_ERROR,
+        })?;
+        match s.dir.symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => Ok(()),
+            _ => Err(CONFLICT),
+        }
+    })
+    .await
 }
 
 /// Moves a file into the share's trash folder, for `sync --two-way --delete`,

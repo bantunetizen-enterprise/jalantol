@@ -58,12 +58,20 @@ pub struct Grant {
     /// A link: the only file this key opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// A link that stops working after its first complete download.
+    /// A link that stops working after its next complete download. Kept beside
+    /// `left`, because a share of an older Jalantol only knows this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub once: bool,
+    once: bool,
+    /// Complete downloads a link still allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<u32>,
 }
 
 impl Grant {
+    /// Complete downloads this link still allows, if it has a limit.
+    pub fn left(&self) -> Option<u32> {
+        self.left.or(self.once.then_some(1))
+    }
     pub fn expired(&self) -> bool {
         self.expires.is_some_and(|t| now() >= t)
     }
@@ -92,7 +100,8 @@ pub struct Caller {
     pub ip: IpAddr,
     /// Set for a link: the only file it may open.
     pub path: Option<String>,
-    pub once: bool,
+    /// Complete downloads a link still allows, if it has a limit.
+    pub left: Option<u32>,
 }
 
 pub fn now() -> i64 {
@@ -220,7 +229,8 @@ impl Access {
                 address: new.address,
                 expires: new.lasts.map(|d| now() + d.as_secs() as i64),
                 path: new.path,
-                once: new.once,
+                once: new.downloads == Some(1),
+                left: new.downloads,
             });
             Ok(())
         })?;
@@ -233,6 +243,34 @@ impl Access {
             let before = book.grants.len();
             book.grants.retain(|g| g.name != name);
             Ok(book.grants.len() != before)
+        })
+    }
+
+    /// Complete downloads the link `name` still allows, if it exists and has a limit.
+    pub fn left(&self, name: &str) -> Option<u32> {
+        let book = self.book();
+        let grant = book.grants.iter().find(|g| g.name == name)?;
+        grant.left().filter(|_| !grant.expired())
+    }
+
+    /// Uses up one download of the link `name`; the last one removes it.
+    pub fn spend(&self, name: &str) -> Result<()> {
+        self.update(|book| {
+            book.grants.retain_mut(|g| {
+                if g.name != name {
+                    return true;
+                }
+                match g.left() {
+                    Some(0 | 1) => return false,
+                    Some(n) => {
+                        g.left = Some(n - 1);
+                        g.once = n == 2;
+                    }
+                    None => {}
+                }
+                true
+            });
+            Ok(())
         })
     }
 
@@ -299,7 +337,8 @@ pub struct NewGrant {
     pub address: Option<Ipv4Addr>,
     pub lasts: Option<Duration>,
     pub path: Option<String>,
-    pub once: bool,
+    /// A link stops working after so many complete downloads.
+    pub downloads: Option<u32>,
 }
 
 pub struct Running(PathBuf);
@@ -592,7 +631,7 @@ mod tests {
             address: None,
             lasts: None,
             path: None,
-            once: false,
+            downloads: None,
         }
     }
     const A: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));

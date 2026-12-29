@@ -195,8 +195,12 @@ fn request(r: &mut Random, original: &str) -> (&'static str, String, Vec<u8>) {
             vec![],
         ),
         9 => {
-            let target = r.pick(&["/guest-link", "/media-ticket"]);
-            let body = serde_json::json!({"path": name, "ttl_secs": 60}).to_string();
+            let target = r.pick(&["/guest-link", "/media-ticket", "/files"]);
+            let body = if target == "/files" {
+                serde_json::json!([name, "a.txt", name]).to_string()
+            } else {
+                serde_json::json!({"path": name, "ttl_secs": 60}).to_string()
+            };
             let mut body = body.into_bytes();
             if r.below(3) == 0 {
                 body.truncate(r.below(body.len()));
@@ -244,7 +248,7 @@ fn send(address: &str, method: &str, target: &str, body: &[u8], short: bool) -> 
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     // Only the browser's forms look at it.
-    let kind = if matches!(target, "/guest-link" | "/media-ticket") {
+    let kind = if matches!(target, "/guest-link" | "/media-ticket" | "/files") {
         "application/json"
     } else {
         "application/x-www-form-urlencoded"

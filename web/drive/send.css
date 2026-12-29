@@ -20,8 +20,10 @@
 #output{margin:var(--space-3) 0 0;padding:var(--space-3);border-radius:var(--radius-s);background:var(--paper);font:12px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
 .job{padding:var(--space-3) 0;border-bottom:1px solid var(--line)}
 .job:last-child{border:0}
-.job .top{display:flex;align-items:center;gap:var(--space-2)}
-.job .name{flex:1;min-width:0;overflow-wrap:anywhere;font-weight:600}
+#transfers .head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2)}
+#older{margin-top:var(--space-2)}
+.job .top{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
+.job .name{flex:1 1 180px;min-width:0;overflow-wrap:anywhere;font-weight:600}
 .job progress{width:100%;height:8px;margin:var(--space-2) 0;accent-color:var(--brand)}
 .job small{margin:0}
 #send.over{outline:3px dashed var(--focus);outline-offset:-8px}

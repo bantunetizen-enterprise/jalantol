@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod desk;
 mod send;
+mod words;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -4605,6 +4606,9 @@ fn main() {
             send::send_pause,
             send::send_retry,
             send::send_remove,
+            send::send_clear,
+            send::send_again,
+            words::language,
             send::send_reveal,
             send::send_hash,
             send::send_schedule,

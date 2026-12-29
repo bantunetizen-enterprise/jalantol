@@ -45,7 +45,12 @@ body.has-mini #browser{padding-bottom:calc(140px + env(safe-area-inset-bottom,0p
 button{touch-action:manipulation}
 #browser h1{margin-top:var(--space-2)}
 #mode{margin-left:var(--space-2);color:var(--hint);font-size:var(--text-sm)}
-.upload-actions{display:flex;gap:var(--space-2);flex:none;flex-wrap:wrap}
+/* Two menus that only a phone needs; elsewhere everything is in view. */
+#menuBtn,#moreBtn{display:none}
+#moreActions{display:contents}
+nav button:first-child{white-space:nowrap;overflow-wrap:normal;flex:none}
+.upload-actions{display:flex;gap:var(--space-2);flex:0 1 auto;flex-wrap:wrap}
+#browser>.bar{flex-wrap:wrap}
 #upload,#takePhoto,#uploadFolder,#sendNote,#recordVoice{flex:none;min-height:46px;padding:10px 18px}
 .cat-bar{display:flex;flex-wrap:wrap;gap:6px;margin-top:var(--space-3)}
 .cat-bar[hidden]{display:none}
@@ -214,11 +219,34 @@ nav button:last-child{color:var(--ink)}
 .row .bytes{min-width:76px;text-align:right}
 .row .icon:last-child{margin-left:var(--space-3);color:var(--accent)}
 footer{flex-wrap:wrap}
-@media(max-width:550px){
+@media(max-width:700px){
+  header{height:auto;min-height:60px;padding:8px 4%;flex-wrap:wrap;gap:8px}
+  #menuBtn{display:block}
+  .head-actions,header #lang{display:none}
+  header.open .head-actions{display:flex;flex-wrap:wrap;flex:1 1 100%}
+  header.open #lang{display:block}
+  /* A phone needs no code to open the page on a phone. */
+  #phoneQrBtn{display:none}
+  .upload-actions:has(#moreActions>button:not([hidden])) #moreBtn{display:block;min-height:46px}
+  #moreActions,#optPhotosWrap,.comp-bar{display:none}
+  .more #moreActions{display:flex;flex-wrap:wrap;gap:var(--space-2);flex:1 1 100%}
+  .more #optPhotosWrap:not([hidden]){display:inline-flex}
+  .deep{display:none}
+  .tools:has(#filter:not(:placeholder-shown))+.deep{display:inline-flex}
+  .cat-bar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+  .cat-pill{flex:none}
+  #browser{padding:var(--space-4) 0}
+  .tools{margin-top:var(--space-3)}
   .row time,.shortcuts{display:none}
   .tools{font-size:var(--text-sm)}
-  header{height:auto;min-height:60px;padding:8px 4%;flex-wrap:wrap;gap:8px}
-  #panelHead{flex-wrap:wrap}
+  #panelHead{flex-wrap:wrap;gap:4px}
+  #panelHead button{padding:6px 8px}
+  /* The size goes under the name, which needs the width. */
+  #rows:not(.grid-view) .row{display:grid;grid-template-columns:24px minmax(0,1fr);gap:2px var(--space-3);padding:12px 8px}
+  #rows:not(.grid-view) .row .icon:first-child{grid-row:1/3;align-self:center}
+  #rows:not(.grid-view) .row .bytes{grid-column:2;text-align:left;font-size:12px}
+  #rows:not(.grid-view) .row .icon:last-child{display:none}
+  #rows:not(.grid-view) .row-action{margin:0 4px 0 auto}
   #browser>.bar{align-items:flex-start;flex-direction:column}
   .panel>.bar,footer{padding:var(--space-3)}
   .item{padding-left:var(--space-3);flex-wrap:wrap}
@@ -229,6 +257,8 @@ footer{flex-wrap:wrap}
   body.has-mini #browser{padding-bottom:calc(190px + env(safe-area-inset-bottom,0px))}
 }
 @media(pointer:coarse){
+  /* Nothing can be dropped with a finger; Upload does the same. */
+  #drop{display:none}
   .comp-bar{height:16px}
   .mini-controls button{min-height:38px;padding:7px 11px}
   .item input{width:22px;height:22px}

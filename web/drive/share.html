@@ -64,7 +64,7 @@
 <details id="linkBox"><summary>Link to one file</summary>
 <label for="linkFile">File in this folder</label><div class="path"><input id="linkFile" readonly placeholder="Choose a file"><button id="chooseLink">Browse</button></div>
 <label for="linkFor">The link works for</label><select id="linkFor"><option value="1h">1 hour</option><option value="1d" selected>1 day</option><option value="7d">7 days</option></select>
-<label class="check"><input type="checkbox" id="linkOnce">Only one download</label>
+<label for="linkCount">Downloads allowed</label><select id="linkCount"><option value="">No limit</option><option value="1">1 download</option><option value="3">3 downloads</option><option value="10">10 downloads</option></select>
 <button id="makeLink">Make link</button>
 <div id="linkMade" hidden><div class="path"><input id="link" readonly aria-label="Link"><button id="copyLink">Copy</button></div>
 <div id="linkQr"></div></div></details>

@@ -4,7 +4,7 @@
 //! program that runs it, and running the job again continues where it was, so
 //! nothing here has to remember which files arrived.
 
-use crate::{Result, error, executable, job, reveal, save};
+use crate::{Result, error, executable, job, reveal, save, words};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -23,7 +23,7 @@ pub type Shared = Arc<Mutex<Sends>>;
 /// Jobs that run at the same time, each for another device.
 const ACTIVE: usize = 3;
 /// Finished transfers kept in the list.
-const FINISHED: usize = 20;
+const FINISHED: usize = 50;
 const RECENT: usize = 6;
 /// Time to take a transfer back before it starts.
 const UNDO: Duration = Duration::from_secs(5);
@@ -39,13 +39,14 @@ pub struct Sends {
     live: HashMap<String, Live>,
     /// The outbox as `jalantol outbox list` last gave it.
     waiting: Vec<Waiting>,
-    finished: VecDeque<Waiting>,
     memory: Memory,
     /// Failed attempts per job, and when the next one is due.
     tries: HashMap<String, (u32, Instant)>,
     listed: Option<Instant>,
     /// Jobs that can still be taken back, and until when.
     grace: HashMap<String, Instant>,
+    /// Names the other device gave files whose own was taken, per job.
+    renamed: HashMap<String, Vec<String>>,
     quitting: bool,
     /// Finished or failed since the last notification.
     unsaid: Vec<String>,
@@ -60,6 +61,9 @@ struct Memory {
     /// Devices sent to, newest first.
     #[serde(default)]
     recent: Vec<String>,
+    /// What was sent, newest first.
+    #[serde(default)]
+    finished: VecDeque<Waiting>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,6 +72,9 @@ struct Waiting {
     host: String,
     files: usize,
     done: usize,
+    /// Files still to send that are no longer on this computer.
+    #[serde(default)]
+    missing: usize,
     bytes: u64,
     names: Vec<String>,
     /// The folder the files came from, for "Show in folder".
@@ -76,6 +83,21 @@ struct Waiting {
     /// Whether the device answered when it was last looked for.
     #[serde(default)]
     reachable: Option<bool>,
+    /// What was chosen, for "Send again".
+    #[serde(default)]
+    picked: Vec<PathBuf>,
+    /// When it was finished, in Unix seconds.
+    #[serde(default)]
+    at: u64,
+    /// Files that got another name there because theirs was taken.
+    #[serde(default)]
+    renamed: Vec<String>,
+}
+impl Waiting {
+    /// Nothing is left to send: every file that did not arrive is gone here.
+    fn gone(&self) -> bool {
+        self.missing > 0 && self.done + self.missing >= self.files
+    }
 }
 
 struct Live {
@@ -252,6 +274,13 @@ impl Sends {
     pub fn pick(&mut self, paths: Vec<PathBuf>) {
         self.picked = paths;
     }
+    /// Takes a finished transfer out of the history; says how many files it had.
+    fn forget(&mut self, id: &str) -> Option<usize> {
+        let at = self.memory.finished.iter().position(|w| w.id == id)?;
+        let job = self.memory.finished.remove(at)?;
+        remember(&self.memory);
+        Some(job.files)
+    }
     fn hold(&mut self, id: &str, why: &str) {
         self.memory.held.insert(id.into(), why.into());
         remember(&self.memory);
@@ -289,7 +318,11 @@ impl Sends {
     fn failed(&self, id: &str, why: &str) -> Option<String> {
         let job = self.waiting.iter().find(|w| w.id == id)?;
         let what = describe(&job.names, job.files);
-        Some(format!("Not sent to {}: {what}. {why}", job.host))
+        let why = words::why(why);
+        Some(words::either(
+            format!("Not sent to {}: {what}. {why}", job.host),
+            format!("Tidak terkirim ke {}: {what}. {why}", job.host),
+        ))
     }
     fn retry_later(&mut self, id: &str) {
         let tries = self.tries.get(id).map_or(0, |(n, _)| *n);
@@ -350,6 +383,13 @@ fn start(state: &Shared, id: &str) -> Result<()> {
                     Some("arrived") => {
                         live.asking = false;
                         live.files += 1;
+                        let at = event["at"].as_str().unwrap_or_default();
+                        if !at.is_empty() && event["path"] != at {
+                            let names = s.renamed.entry(id.clone()).or_default();
+                            if names.len() < 5 {
+                                names.push(at.to_owned());
+                            }
+                        }
                     }
                     Some("progress") => {
                         live.asking = false;
@@ -385,18 +425,19 @@ fn finish(state: &Shared, id: &str, end: Option<Value>, refused: String) {
     match (end["event"].as_str(), end["failed"].as_u64()) {
         (Some("end"), Some(0)) => {
             if let Some(i) = s.waiting.iter().position(|w| w.id == id) {
-                let job = s.waiting.remove(i);
-                s.unsaid.push(format!(
-                    "Sent {} to {}",
-                    describe(&job.names, job.files),
-                    job.host
+                let mut job = s.waiting.remove(i);
+                let what = describe(&job.names, job.files);
+                s.unsaid.push(words::either(
+                    format!("Sent {what} to {}", job.host),
+                    format!("{what} terkirim ke {}", job.host),
                 ));
-                s.finished.push_front(job);
-                s.finished.truncate(FINISHED);
+                job.at = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
+                job.renamed = s.renamed.remove(id).unwrap_or_default();
+                s.memory.finished.push_front(job);
+                s.memory.finished.truncate(FINISHED);
             }
-            if s.memory.held.remove(id).is_some() {
-                remember(&s.memory);
-            }
+            s.memory.held.remove(id);
+            remember(&s.memory);
         }
         _ if paused => {}
         (Some("end"), Some(failed)) => {
@@ -422,9 +463,12 @@ fn finish(state: &Shared, id: &str, end: Option<Value>, refused: String) {
 
 fn describe(names: &[String], files: usize) -> String {
     match (names.first(), files) {
-        (Some(name), 1) => name.clone(),
-        (Some(name), n) => format!("{name} and {} more", n - 1),
-        _ => "files".into(),
+        (Some(name), 0 | 1) => name.clone(),
+        (Some(name), n) => words::either(
+            format!("{name} and {} more", n - 1),
+            format!("{name} dan {} lagi", n - 1),
+        ),
+        _ => words::either("files".into(), "file".into()),
     }
 }
 
@@ -439,7 +483,10 @@ pub fn tick(state: &Shared) -> Option<String> {
         let note = match unsaid.len() {
             0 => None,
             1..=3 => Some(unsaid.join("\n")),
-            n => Some(format!("{n} transfers ended. Open Jalantol to see them.")),
+            n => Some(words::either(
+                format!("{n} transfers ended. Open Jalantol to see them."),
+                format!("{n} transfer selesai. Buka Jalantol untuk melihatnya."),
+            )),
         };
         // Jobs also come from `jalantol send --later` in a terminal.
         let every = if s.tries.is_empty() {
@@ -653,6 +700,8 @@ fn jobs(s: &Sends) -> Value {
                 w,
                 json!({"state": state, "done": l.done, "speed": l.speed.now(), "sent": w.done + l.files}),
             ));
+        } else if w.gone() {
+            rest.push(row(w, json!({"state": "gone", "sent": w.done})));
         } else if let Some(why) = s.memory.held.get(&w.id) {
             let state = if why == PAUSED { "paused" } else { "stopped" };
             rest.push(row(w, json!({"state": state, "why": why, "sent": w.done})));
@@ -674,10 +723,11 @@ fn jobs(s: &Sends) -> Value {
         }
     }
     rows.extend(rest);
-    rows.extend(s.finished.iter().map(|w| {
+    rows.extend(s.memory.finished.iter().map(|w| {
         row(
             w,
-            json!({"state": "done", "sent": w.files, "shown": w.from.is_some()}),
+            json!({"state": "done", "sent": w.files, "shown": w.from.is_some(), "at": w.at,
+                "renamed": w.renamed, "again": !w.picked.is_empty()}),
         )
     }));
     json!(rows)
@@ -709,18 +759,19 @@ pub async fn send_retry(state: tauri::State<'_, Shared>, id: String) -> Result<(
     })
     .await
 }
-/// Takes a transfer out of the list. Files that arrived stay there.
+/// Takes a transfer out of the list and says what had happened by then: whether
+/// it had `started`, and how many files were `sent`. Those stay there.
 #[tauri::command]
-pub async fn send_remove(state: tauri::State<'_, Shared>, id: String) -> Result<()> {
+pub async fn send_remove(state: tauri::State<'_, Shared>, id: String) -> Result<Value> {
     let state = state.inner().clone();
     off_thread(move || {
+        let waited;
         {
             let mut s = state.lock().unwrap();
-            if let Some(i) = s.finished.iter().position(|w| w.id == id) {
-                s.finished.remove(i);
-                return Ok(());
+            if let Some(sent) = s.forget(&id) {
+                return Ok(json!({"started": true, "sent": sent}));
             }
-            s.grace.remove(&id);
+            waited = s.grace.remove(&id).is_some();
             s.hold(&id, PAUSED);
             if let Some(live) = s.live.get_mut(&id) {
                 let _ = live.child.kill();
@@ -731,16 +782,41 @@ pub async fn send_remove(state: tauri::State<'_, Shared>, id: String) -> Result<
         while state.lock().unwrap().live.contains_key(&id) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
         }
+        // The last file may have arrived in the meantime.
+        if let Some(sent) = state.lock().unwrap().forget(&id) {
+            return Ok(json!({"started": true, "sent": sent}));
+        }
+        let sent = (list(false)?.iter().find(|w| w.id == id)).map_or(0, |w| w.done);
         run(&["outbox", "remove", &id], None, Duration::from_secs(20))?;
+        state.lock().unwrap().renamed.remove(&id);
         refresh(&state);
-        Ok(())
+        Ok(json!({"started": !waited, "sent": sent}))
     })
     .await
+}
+/// Empties the history. Transfers under way or waiting stay.
+#[tauri::command]
+pub fn send_clear(state: tauri::State<Shared>) {
+    let mut s = state.lock().unwrap();
+    s.memory.finished.clear();
+    remember(&s.memory);
+}
+/// What an earlier transfer sent, to choose it again.
+#[tauri::command]
+pub fn send_again(state: tauri::State<Shared>, id: String) -> Result<Vec<PathBuf>> {
+    let s = state.lock().unwrap();
+    let job = s.memory.finished.iter().find(|w| w.id == id);
+    let picked = job.map(|w| w.picked.clone()).unwrap_or_default();
+    if picked.iter().any(|p| !p.exists()) || picked.is_empty() {
+        return Err("Some of these files are no longer on this computer.".into());
+    }
+    Ok(picked)
 }
 #[tauri::command]
 pub fn send_reveal(state: tauri::State<Shared>, id: String) -> Result<()> {
     let s = state.lock().unwrap();
     let folder = s
+        .memory
         .finished
         .iter()
         .find(|w| w.id == id)
@@ -808,10 +884,14 @@ mod tests {
             host: host.into(),
             files: 2,
             done: 0,
+            missing: 0,
             bytes: 10,
             names: vec!["a.txt".into(), "b.txt".into()],
             from: None,
             reachable: None,
+            picked: vec![],
+            at: 0,
+            renamed: vec![],
         }
     }
 
@@ -864,6 +944,39 @@ mod tests {
         let said = s.failed("a", "Disk full").unwrap();
         assert_eq!(said, "Not sent to laptop: a.txt and 1 more. Disk full");
         assert!(s.failed("gone", "").is_none());
+    }
+
+    #[test]
+    fn a_job_whose_files_are_gone_says_so() {
+        let mut job = waiting("a", "laptop");
+        (job.done, job.missing) = (1, 1);
+        let mut s = Sends::default();
+        s.memory
+            .held
+            .insert("a".into(), "1 file was not sent.".into());
+        s.waiting = vec![job];
+        assert_eq!(jobs(&s)[0]["state"], "gone");
+        s.waiting[0].done = 0;
+        assert_eq!(jobs(&s)[0]["state"], "stopped");
+    }
+
+    #[test]
+    fn what_was_sent_is_kept_for_the_next_run() {
+        // As written by a version without a history.
+        let mut memory: Memory = serde_json::from_str(r#"{"held":{},"recent":["a"]}"#).unwrap();
+        let mut job = waiting("a", "laptop");
+        job.picked = vec!["/tmp".into()];
+        memory.finished.push_front(job);
+        let text = serde_json::to_string(&memory).unwrap();
+        let s = Sends {
+            memory: serde_json::from_str(&text).unwrap(),
+            ..Default::default()
+        };
+        let row = &jobs(&s)[0];
+        assert_eq!(
+            (&row["state"], &row["again"]),
+            (&json!("done"), &json!(true))
+        );
     }
 
     #[test]

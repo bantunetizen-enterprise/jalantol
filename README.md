@@ -120,7 +120,7 @@ This starts a **read-only** share. Keep the terminal open and the PC awake, and 
 Handy `serve` options:
 - `--write` — allow authenticated uploads and explicit replacements
 - `--drop-only` — upload-only inbox that hides existing files and blocks downloads
-- `--for 30m` — auto-stop after a duration (`--once` stops after 1 download; `--max-downloads 5` after 5)
+- `--for 30m` — auto-stop after a duration (`--once` stops after 1 download; `--max-downloads 5` after 5; previews in the browser do not count)
 - `--limit 15M` — cap transfer speed (`500K`, `10M`, or `25` for 25 MB/s) so calls stay smooth
 - `--qr` — print a scannable QR code in the terminal (handy over SSH)
 
@@ -199,7 +199,7 @@ Turn on **Show "Send to Jalantol" when I right-click a file** in the desktop app
 | Windows | Under **Send to**. On Windows 11, first choose **Show more options** or press Shift+F10. |
 | macOS | Under **Quick Actions**. If it is missing, turn it on in System Settings, Keyboard, Keyboard Shortcuts, Services. |
 
-The window lists your devices: choose one and the files go to the folder it shares. The first time, enter that device's access key or paste its share link. A device that is offline gets the files when it is back, as long as the desktop app runs. The same window can back up to Drive, share the folder, make a link that expires or keep a folder synced. Files that look like private keys or passwords are held back until you confirm them.
+The window lists your devices: choose one and the files go to the folder it shares. The first time, enter that device's access key or paste its share link. A device that is offline gets the files when it is back, as long as the desktop app runs. The same window can back up to Drive, share the folder, make a link that expires or keep a folder synced. Under **Transfers** it keeps the last 50 sends, on this computer only, with **Send again** and **Clear history**. Files that look like private keys or passwords are held back until you confirm them.
 
 ## Google Drive
 
@@ -334,7 +334,7 @@ dmesg | jalantol send "$PC" - "logs/dmesg.txt"
 jalantol get "$PC" "logs/dmesg.txt" - | tail -n 50
 ```
 
-`send` also takes folders and several files (`--add`). `--keep-both` keeps both files when a name is taken, `--strip-location` removes location data from photos, and `--later` keeps the files in the outbox when the device cannot be reached.
+`send` also takes folders and several files (`--add`). `--keep-both` keeps both files when a name is taken, `--strip-location` removes location data from photos, and `--later` keeps the files in the outbox when the device cannot be reached. Empty folders arrive too, and a file that got another name there is shown with it.
 
 Most inspection and automation commands (`devices`, `doctor`, `ping`, `ls`, `key list`, `service status/list`, `schedules`, `trash list`, `guest`, `verify`, `sync`, `drive status/holds`) also accept `--json` for scripts and monitors.
 
@@ -379,10 +379,10 @@ jalantol access list ~/Studio
 jalantol access log ~/Studio          # who opened, downloaded or sent what
 jalantol access revoke ~/Studio tablet
 
-jalantol link ~/Studio "Shot list.pdf" --expires 1d --once --qr
+jalantol link ~/Studio "Shot list.pdf" --expires 1d --once --qr      # or --downloads 3
 ```
 
-Roles are `read`, `write` (only while the share runs with `--write`) and `drop` (send files only). Revoking works at once and leaves other keys alone. A link opens only its file, only on your tailnet and only while the folder is shared; it holds a key, so send it like one. The desktop app has the same under **Link to one file** and **Devices and activity**.
+Roles are `read`, `write` (only while the share runs with `--write`) and `drop` (send files only). Revoking works at once and leaves other keys alone. A link opens only its file, only on your tailnet and only while the folder is shared; it holds a key, so send it like one. A download limit (`--once` or `--downloads N`) is tied to devices: the first one to download takes the place, may continue after a break, and keeps others out once it has half of the file. The desktop app has the same under **Link to one file** and **Devices and activity**.
 
 </details>
 
@@ -487,9 +487,9 @@ jalantol trash empty ~/Studio --older-than 7       # delete permanently
 
 - Agreed SHA-256 history lives in Jalantol's data folder (`~/.local/share/jalantol/sync`, `~/Library/Application Support/jalantol/sync`, `%LOCALAPPDATA%\.jalantol\sync`), never cluttering your synced folder. History follows the share itself whether you connect by name or IP, and dry runs leave it untouched.
 - Both sides cache file hashes by size, mtime and file identity, and Merkle folder hashes let an unchanged share finish in a single request.
-- Up to 4 files transfer concurrently, or 32 when downloading small files under 256 KiB. Every transfer is verified with SHA-256 and atomically staged.
+- Up to 4 files transfer concurrently, and small files under 256 KiB travel many per request in both directions. Every transfer is verified with SHA-256 and atomically staged.
 - Interrupted transfers of `>= 4 MiB` resume from `.jalantol-*.part` files (kept for 7 days; stale temps older than 1 hour are swept automatically). Changed files of `>= 8 MiB` use FastCDC content-defined delta transfers.
-- Empty folders and file metadata are not replicated. New files receive standard local permissions; replaced files keep theirs. Dot-prefixed entries, symlinks, Windows reparse points, special files and unsupported names are skipped.
+- A sync does not replicate empty folders (`send` does) or file metadata. New files receive standard local permissions; replaced files keep theirs. Dot-prefixed entries, symlinks, Windows reparse points, special files and unsupported names are skipped.
 - Use trusted folders without untrusted local writers or hard links to sensitive files. A writable share can consume the host's available disk space.
 
 </details>

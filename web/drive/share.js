@@ -241,7 +241,7 @@ function desk(share) {
 }
 const day = at => new Date(at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 const may = { read: "read", drop: "send only", write: "read and write" };
-const did = { open: "opened the share", download: "downloaded", upload: "sent", refused: "used a wrong key", offer: "asked to send", accepted: "was accepted", declined: "was declined" };
+const did = { open: "opened the share", download: "downloaded", part: "downloaded part of", preview: "looked at", upload: "sent", refused: "used a wrong key", offer: "asked to send", accepted: "was accepted", declined: "was declined" };
 async function people() {
   const all = await invoke("access_list");
   const off = (text, name) => {
@@ -253,6 +253,7 @@ async function people() {
     return li;
   };
   const rows = all.keys.map(k => off(k.name + " · " + (k.path ? tr("link to") + " " + k.path : tr(may[k.role] || k.role))
+    + (k.left ? " · " + tr(k.left + (k.left === 1 ? " download left" : " downloads left")) : "")
     + (k.expired ? " · " + tr("expired") : k.expires ? " · " + tr("until") + " " + day(k.expires) : ""), k.name))
     .concat(all.trusted.map(t => off(t.name + " · " + tr("files accepted without asking"), t.name)));
   el("keys").replaceChildren(...(rows.length ? rows : [make("li", "No device keys yet. Everyone uses the key above.")]));
@@ -347,7 +348,7 @@ el("openFolder").onclick = () => task("", () => invoke("open_shared_folder"));
 el("chooseLink").onclick = () => task("", async () => { const f = await invoke("pick_file"); if (f) el("linkFile").value = f; });
 el("makeLink").onclick = () => task("", async () => {
   if (!el("linkFile").value) throw "Choose a file first.";
-  el("link").value = await invoke("make_link", { file: el("linkFile").value, expires: el("linkFor").value, once: el("linkOnce").checked });
+  el("link").value = await invoke("make_link", { file: el("linkFile").value, expires: el("linkFor").value, downloads: Number(el("linkCount").value) || null });
   el("linkQr").innerHTML = window.qrSvg?.(el("link").value, "QR code of the link") || "";
   el("linkMade").hidden = false;
 });
@@ -533,7 +534,7 @@ if (el("stopCliService")) {
   el("stopCliService").onclick = () => {
     if (!cliServiceName) return;
     const name = cliServiceName;
-    if (!confirm(`Uninstall CLI service "${name}"? Its fixed access key will be removed and remote devices syncing from it will lose access.`)) return;
+    if (!confirm(tr(`Uninstall CLI service "${name}"? Its fixed access key will be removed and remote devices syncing from it will lose access.`))) return;
     task(`Removing CLI service ${name}…`, async () => {
       await invoke("stop_cli_service", { name });
       await checkCliServices();

@@ -788,6 +788,11 @@ window.jtForms = (say) => {
     ["^Generated a fresh 256-bit (.+ key)\\. Copy it .+$", (_, k) => `${kind[k] || k} 256-bit baru dibuat. Salin dari kolom di atas dan simpan di pengelola kata sandi sebelum mengklik Simpan.`],
     ["^Downloaded the newest kit of (.+) from Drive\\. Select Show snapshots\\.$", "Kit terbaru $1 diunduh dari Drive. Pilih Tampilkan snapshot."],
     ["^Kit from (.+)$", "Kit dari $1"],
+    ["^Store this key anyway\\?$", "Tetap simpan kunci ini?"],
+    ["^[Aa] different backup key is already stored\\. .+$", "Kunci cadangan lain sudah tersimpan. Cadangan yang dibuat dengannya memerlukannya untuk dipulihkan."],
+    ["^[Tt]his is not the key the backups of (.+) were made with \\(this key: fingerprint (\\w+)\\)\\.$", "Ini bukan kunci yang dipakai untuk cadangan $1 (kunci ini: sidik jari $2)."],
+    ["^Remove the stored shared pairing key from this computer\\?$", "Hapus kunci pasangan bersama dari komputer ini?"],
+    ["^Remove the stored pairing key for (.+) from this computer\\?$", "Hapus kunci pasangan untuk $1 dari komputer ini?"],
     ["^(.*)Partial files kept in (.+)\\. Re-enter .+$", "$1File sebagian disimpan di $2. Isi lagi kunci yang tidak tersimpan di brankas, lalu pilih Lanjutkan."],
   ];
 };

@@ -36,6 +36,9 @@ pub struct Piece {
     /// Its path in the share.
     pub path: String,
     pub size: u64,
+    /// An empty folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dir: bool,
 }
 
 /// Files to send, and how.
@@ -52,6 +55,9 @@ pub struct Job {
     #[serde(default)]
     pub limit: Option<u64>,
     pub pieces: Vec<Piece>,
+    /// What was chosen, so the same can be sent again.
+    #[serde(default)]
+    pub picked: Vec<PathBuf>,
 }
 
 impl Job {
@@ -66,6 +72,8 @@ impl Job {
 #[derive(Default, Serialize)]
 pub struct Survey {
     pub files: usize,
+    /// Empty folders, which are sent as such.
+    pub folders: usize,
     pub bytes: u64,
     /// Files that look like secrets, and why.
     pub secrets: Vec<(String, &'static str)>,
@@ -111,6 +119,7 @@ pub fn gather(paths: &[PathBuf], remote: Option<&str>) -> Result<(Vec<Piece>, Su
                 src,
                 path: name,
                 size: meta.len(),
+                dir: false,
             });
             continue;
         }
@@ -130,6 +139,18 @@ pub fn gather(paths: &[PathBuf], remote: Option<&str>) -> Result<(Vec<Piece>, Su
             survey
                 .unreadable
                 .extend(listing.unreadable.iter().map(|p| format!("{name}/{p}")));
+            if listing.entries.is_empty() {
+                pieces.push(Piece {
+                    src: src.join(&folder),
+                    path: if folder.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}/{folder}")
+                    },
+                    size: 0,
+                    dir: true,
+                });
+            }
             for entry in listing.entries {
                 if entry.dir {
                     folders.push(entry.path);
@@ -139,13 +160,15 @@ pub fn gather(paths: &[PathBuf], remote: Option<&str>) -> Result<(Vec<Piece>, Su
                     src: src.join(&entry.path),
                     path: format!("{name}/{}", entry.path),
                     size: entry.size,
+                    dir: false,
                 });
             }
         }
     }
-    survey.files = pieces.len();
+    survey.folders = pieces.iter().filter(|p| p.dir).count();
+    survey.files = pieces.len() - survey.folders;
     survey.bytes = pieces.iter().map(|p| p.size).sum();
-    for piece in &pieces {
+    for piece in pieces.iter().filter(|p| !p.dir) {
         if let Some(why) = sensitive::why(&piece.src) {
             survey.secrets.push((piece.path.clone(), why));
         }
@@ -170,7 +193,8 @@ fn free(name: &str, taken: &mut HashSet<String>) -> String {
 /// How a run reports: lines for people, or JSON for the desktop app.
 pub trait Report: Sync {
     fn waiting(&self) {}
-    fn arrived(&self, _index: usize, _piece: &Piece) {}
+    /// `at` is where the piece is now: another name when its own was taken.
+    fn arrived(&self, _index: usize, _piece: &Piece, _at: &str) {}
     fn failed(&self, _piece: &Piece, _why: &str) {}
     /// Bytes delivered so far, including earlier runs, and bytes sent by this one.
     fn progress(&self, _done: u64, _moved: u64) {}
@@ -212,10 +236,15 @@ pub fn deliver(
     let mut ready = vec![];
     for (index, piece) in left {
         match fs::metadata(&piece.src) {
-            Ok(m) if m.is_file() => ready.push((index, piece, m.len())),
+            Ok(m) if piece.dir && m.is_dir() => ready.push((index, piece, 0)),
+            Ok(m) if !piece.dir && m.is_file() => ready.push((index, piece, m.len())),
             Ok(_) => {
                 failed += 1;
-                report.failed(piece, "no longer a file");
+                report.failed(piece, "it is something else now");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                failed += 1;
+                report.failed(piece, "it is no longer on this computer");
             }
             Err(e) => {
                 failed += 1;
@@ -228,6 +257,19 @@ pub fn deliver(
     }
     // An offline device ends here, before this computer is kept awake for it.
     peer.check()?;
+    if ready.iter().any(|(_, p, _)| p.dir) && !peer.takes_folders() {
+        // An older host would make a file of it. Nothing is lost: it is empty.
+        eprintln!("Empty folders were left out: the other device runs an older Jalantol.");
+        ready.retain(|(index, piece, _)| {
+            if piece.dir {
+                report.arrived(*index, piece, &piece.path);
+            }
+            !piece.dir
+        });
+        if ready.is_empty() {
+            return Ok(failed);
+        }
+    }
     let _awake = awake::start();
     let offer = ask(peer, &ready, report)?;
     let how = client::How {
@@ -307,7 +349,9 @@ pub fn deliver(
                         }
                         at.store(0, Ordering::Relaxed);
                         match sent {
-                            Ok(()) => report.arrived(*index, piece),
+                            Ok(at) => {
+                                report.arrived(*index, piece, at.as_deref().unwrap_or(&piece.path));
+                            }
                             Err(e) if fatal(&e) => {
                                 let mut stop = stop.lock().unwrap_or_else(PoisonError::into_inner);
                                 stop.get_or_insert(e);
@@ -364,6 +408,9 @@ fn ask(peer: &Peer, ready: &[(usize, &Piece, u64)], report: &dyn Report) -> Resu
 
 /// The bytes to send for a small file, or for any photo that is cleaned.
 fn load(job: &Job, piece: &Piece) -> Result<Vec<u8>> {
+    if piece.dir {
+        return Ok(vec![]);
+    }
     let data = fs::read(&piece.src)?;
     if job.clean && photo::kind(&piece.src) == photo::Kind::Cleanable {
         return photo::clean(&data);
@@ -390,6 +437,7 @@ fn send_small(
                         path: piece.path.clone(),
                         size: data.len() as u64,
                         hash: hex::encode(Sha256::digest(&data)),
+                        dir: piece.dir,
                     },
                     data,
                 ));
@@ -408,14 +456,14 @@ fn send_small(
     if items.is_empty() {
         return Ok(failed);
     }
-    for ((index, piece, size), error) in sent.into_iter().zip(peer.put_batch(items, how)?) {
-        match error {
-            None => {
+    for ((index, piece, size), result) in sent.into_iter().zip(peer.put_batch(items, how)?) {
+        match result {
+            Ok(at) => {
                 arrived.fetch_add(size, Ordering::Relaxed);
-                report.arrived(index, piece);
+                report.arrived(index, piece, at.as_deref().unwrap_or(&piece.path));
             }
-            Some(e) if fatal(&e) => return Err(e),
-            Some(e) => {
+            Err(e) if fatal(&e) => return Err(e),
+            Err(e) => {
                 failed += 1;
                 report.failed(piece, &format!("{e:#}"));
             }
@@ -430,7 +478,7 @@ fn send_large(
     piece: &Piece,
     how: &client::How,
     at: &Arc<AtomicU64>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if job.clean && photo::kind(&piece.src) == photo::Kind::Cleanable {
         ensure!(
             fs::metadata(&piece.src)?.len() <= photo::MAX,
@@ -452,6 +500,10 @@ fn token(piece: &Piece) -> Result<String> {
     Ok(hex::encode(Sha256::digest(name)))
 }
 
+fn gone(piece: &Piece) -> bool {
+    matches!(fs::symlink_metadata(&piece.src), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Jobs that wait for their device, one file each beside a note of which
 /// pieces arrived.
 pub struct Outbox(PathBuf);
@@ -464,10 +516,14 @@ pub struct Waiting {
     pub created: i64,
     pub files: usize,
     pub done: usize,
+    /// Files still to send that are no longer on this computer.
+    pub missing: usize,
     pub bytes: u64,
     pub names: Vec<String>,
     /// The folder the first file is in.
     pub from: Option<PathBuf>,
+    /// What was chosen, so the same can be sent again.
+    pub picked: Vec<PathBuf>,
     /// Whether the device answers now, when that was asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reachable: Option<bool>,
@@ -548,12 +604,16 @@ impl Outbox {
                 created: job.created,
                 files: job.pieces.len(),
                 done: done.len(),
+                missing: (job.pieces.iter().enumerate())
+                    .filter(|(i, p)| !done.contains(i) && gone(p))
+                    .count(),
                 bytes: job.pieces.iter().map(|p| p.size).sum(),
                 names: job.pieces.iter().take(3).map(|p| p.path.clone()).collect(),
                 from: job
                     .pieces
                     .first()
                     .and_then(|p| Some(PathBuf::from(crate::server::shown(p.src.parent()?)))),
+                picked: job.picked,
                 reachable: None,
             });
         }
@@ -599,9 +659,9 @@ impl Report for Noted<'_> {
     fn waiting(&self) {
         self.report.waiting();
     }
-    fn arrived(&self, index: usize, piece: &Piece) {
+    fn arrived(&self, index: usize, piece: &Piece, at: &str) {
         let _ = (&self.notes).write_all(format!("{index}\n").as_bytes());
-        self.report.arrived(index, piece);
+        self.report.arrived(index, piece, at);
     }
     fn failed(&self, piece: &Piece, why: &str) {
         self.report.failed(piece, why);

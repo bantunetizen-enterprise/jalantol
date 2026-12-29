@@ -8,6 +8,8 @@
 const words = {
   "Jalantol · Shared files": "Jalantol · File bersama",
   "Disconnect": "Putuskan",
+  "Menu": "Menu",
+  "More": "Lainnya",
   "Open shared folder": "Buka folder bersama",
   "Enter the access key from the Jalantol terminal on": "Masukkan kunci akses dari terminal Jalantol di",
   "Access key": "Kunci akses",
@@ -333,7 +335,20 @@ const words = {
   "1 day": "1 hari",
   "7 days": "7 hari",
   "30 days": "30 hari",
-  "Only one download": "Hanya satu kali unduh",
+  "Downloads allowed": "Jumlah unduhan",
+  "No limit": "Tanpa batas",
+  "1 download": "1 unduhan",
+  "3 downloads": "3 unduhan",
+  "10 downloads": "10 unduhan",
+  "downloaded part of": "mengunduh sebagian",
+  "looked at": "melihat",
+  "Clear history": "Hapus riwayat",
+  "Show less": "Tampilkan lebih sedikit",
+  "Send again": "Kirim lagi",
+  "These files are no longer on this computer.": "File ini tidak ada lagi di komputer ini.",
+  "Some of these files are no longer on this computer.": "Sebagian file ini tidak ada lagi di komputer ini.",
+  "These files are added in a moment.": "File ini segera ditambahkan.",
+  "Stopped before a file had arrived.": "Dihentikan sebelum ada file yang sampai.",
   "Make link": "Buat tautan",
   "Devices and activity": "Perangkat dan aktivitas",
   "Give each device its own key. Turning one off leaves the others working.": "Beri setiap perangkat kuncinya sendiri. Mematikan satu kunci tidak memengaruhi yang lain.",
@@ -475,10 +490,17 @@ const words = {
 const files = "(\\d+) files?";
 const forms = [
   [`^${files}$`, "$1 file"],
+  // The longer text with empty folders comes first.
+  [`^${files}, (.+?), (\\d+) empty folders?(?:\\. (\\d+) hidden, linked or unreadable not included)?$`, (_, n, size, empty, left) => `${n} file, ${size}, ${empty} folder kosong${left ? `. ${left} tersembunyi, tautan, atau tak terbaca tidak disertakan` : ""}`],
+  ["^(\\d+) empty folders?(?:\\. (\\d+) hidden, linked or unreadable not included)?$", (_, n, left) => `${n} folder kosong${left ? `. ${left} tersembunyi, tautan, atau tak terbaca tidak disertakan` : ""}`],
   [`^${files}, (.+?)(?:\\. (\\d+) hidden, linked or unreadable not included)?$`, (_, n, size, left) => `${n} file, ${size}${left ? `. ${left} tersembunyi, tautan, atau tak terbaca tidak disertakan` : ""}`],
   ["^(\\d+) items$", "$1 item"],
   ["^and (\\d+) more$", "dan $1 lagi"],
   [`^Sent ${files}, (.+)$`, "Terkirim $1 file, $2"],
+  ["^Saved as (.+)$", "Disimpan sebagai $1"],
+  ["^Show (\\d+) older$", "Tampilkan $1 yang lebih lama"],
+  [`^Stopped\\. Already there: ${files}\\.$`, "Dihentikan. Sudah sampai: $1 file."],
+  ["^This link works for (\\d+) more downloads\\.$", "Tautan ini masih bisa dipakai untuk $1 unduhan."],
   ["^([\\d.]+ \\w+) of ([\\d.]+ \\w+)(?: · (.+/s) · (.+))?$", (_, a, b, speed, left) => `${a} dari ${b}${speed ? ` · ${speed} · ${say(left)}` : ""}`],
   ["^less than a minute left$", "kurang dari satu menit lagi"],
   ["^(\\d+) minutes? left$", "$1 menit lagi"],
@@ -567,6 +589,8 @@ function node(n) {
 }
 function start() {
   document.documentElement.lang = lang;
+  // The desktop app writes its notifications in the same language.
+  window.__TAURI__?.core?.invoke("language", { id: lang === "id" }).catch(() => {});
   const other = document.createElement("button");
   other.type = "button";
   other.id = "lang";

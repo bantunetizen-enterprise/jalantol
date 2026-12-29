@@ -23,7 +23,8 @@
 </svg>
 <header>
   <div class="brand"><svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="10" fill="#096848"/><path d="M14 7 6 27h4l6-20m4 0 8 20h-4L18 7" fill="white"/><path stroke="#ffcc62" stroke-width="2" stroke-dasharray="5 3" d="M17 27V10"/></svg>Jalantol</div>
-  <div class="head-actions">
+  <button type="button" id="menuBtn" aria-expanded="false" aria-controls="headActions">Menu</button>
+  <div class="head-actions" id="headActions">
     <button type="button" id="themeBtn" title="Switch theme (Auto / Dark / Light)" aria-label="Switch theme">Theme</button>
     <button type="button" id="compactBtn" title="Toggle compact layout" aria-pressed="false">Compact</button>
     <button type="button" id="phoneQrBtn" title="Open this folder on your phone (QR)" hidden>Phone QR</button>
@@ -76,11 +77,14 @@
       <div><span class="host" translate="no"></span> <span id="mode"></span><h1 id="title"></h1></div>
       <div class="upload-actions">
         <button id="upload" class="primary" hidden><svg class="icon"><use href="#up"/></svg>Upload files</button>
+        <button type="button" id="moreBtn" aria-expanded="false" aria-controls="moreActions">More</button>
+        <div id="moreActions">
         <button id="takePhoto" hidden>Take photo</button>
         <button id="uploadFolder" hidden><svg class="icon"><use href="#folder"/></svg>Upload folder</button>
         <button id="subTarget" type="button" hidden aria-expanded="false">Into subfolder…</button>
         <button id="sendNote" hidden>Send note</button>
         <button id="recordVoice" hidden>Voice note</button>
+        </div>
       </div>
       <input id="picker" type="file" multiple hidden>
       <input id="cameraPicker" type="file" accept="image/*" capture="environment" hidden>

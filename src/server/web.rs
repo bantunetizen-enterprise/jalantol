@@ -374,6 +374,7 @@ pub(super) async fn archive(
         return Err(INVALID);
     }
     let permit = s.archives.clone().try_acquire_owned().map_err(|_| BUSY)?;
+    let mut place = Place::take(&s, &caller, "", (1, 1), true, Count::Download)?;
     let checked = s.clone();
     let items_info = blocking(move || {
         let source = files::Source::Confined(&checked.dir);
@@ -438,14 +439,8 @@ pub(super) async fn archive(
         );
         match write_zip(&s, items, strip, out) {
             Ok(()) => {
-                let n = s
-                    .downloads
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
-                if let Some((limit, notify)) = &s.max_downloads
-                    && n >= *limit
-                {
-                    notify.notify_one();
+                if let Went::Whole(Some(n)) = place.finish(true, true, 0) {
+                    s.downloaded(n, s.bytes_sent.load(Ordering::Relaxed));
                 }
             }
             Err(e) => {

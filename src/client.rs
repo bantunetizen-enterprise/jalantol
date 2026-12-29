@@ -321,6 +321,10 @@ struct Features {
     small: bool,
     /// The host moves files into its trash for `sync --two-way --delete`.
     trash: bool,
+    /// The host sends many small files in one answer.
+    files: bool,
+    /// The host takes empty folders in a batch.
+    dirs: bool,
 }
 
 impl Features {
@@ -337,6 +341,8 @@ impl Features {
             offer: has("offer"),
             small: has("small"),
             trash: has("trash"),
+            files: has("files"),
+            dirs: has("dirs"),
         }
     }
 }
@@ -488,6 +494,20 @@ fn etag(hash: &str) -> String {
     format!("\"sha256-{hash}\"")
 }
 
+/// Where an upload was saved, when that is not where it was sent to.
+fn saved_elsewhere(r: &Response, path: &str) -> Option<String> {
+    let raw = header_str(r, "x-jalantol-saved")?;
+    let at = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .ok()?;
+    another_name(at.into_owned(), path)
+}
+
+/// `at` when it is a usable name other than `path`; it comes from the host.
+fn another_name(at: String, path: &str) -> Option<String> {
+    (at != path && files::validate(&at).is_ok()).then_some(at)
+}
+
 /// The hash a download claims to have, which must match what we expect.
 fn check_claim(r: &Response, expected: &str) -> Result<()> {
     if let Some(claim) = header_str(r, "x-jalantol-sha256") {
@@ -521,6 +541,20 @@ fn finish(
         cache.put(rel, stamp, hash.to_owned());
     }
     Ok(())
+}
+
+/// Writes one file of a batch, if it is what was planned.
+fn save_small(root: &Path, job: &Job, data: &[u8], cache: &HashCache) -> Result<()> {
+    ensure!(sha256(data) == job.hash, "source changed during transfer");
+    let dest = files::resolve(root, &job.path)?;
+    let old = job.old.as_deref();
+    ensure!(
+        old.is_some() || !dest.try_exists()?,
+        "destination already exists"
+    );
+    let mut tmp = files::stage_content(&dest)?;
+    tmp.write_all(data)?;
+    finish(tmp, &dest, old, &job.path, cache, Some(&job.hash))
 }
 
 fn eta_text(secs: u64) -> String {
@@ -1760,7 +1794,7 @@ impl Peer {
         &self,
         items: Vec<(Item, Vec<u8>)>,
         how: &How,
-    ) -> Result<Vec<Option<anyhow::Error>>> {
+    ) -> Result<Vec<Result<Option<String>>>> {
         if !self.features().batch {
             return items
                 .into_iter()
@@ -1776,9 +1810,9 @@ impl Peer {
                             .body(data.clone()))
                     });
                     match sent {
-                        Ok(_) => Ok(None),
+                        Ok(r) => Ok(Ok(saved_elsewhere(&r, &item.path))),
                         Err(e) if status(&e).is_none() => Err(e),
-                        Err(e) => Ok(Some(e)),
+                        Err(e) => Ok(Err(e)),
                     }
                 })
                 .collect();
@@ -1808,17 +1842,20 @@ impl Peer {
         ensure!(outcomes.len() == count, "the host answered for other files");
         Ok(outcomes
             .into_iter()
-            .map(|o| {
-                let status = StatusCode::from_u16(o.status).ok()?;
-                Some(
-                    HttpError {
-                        status,
-                        message: o.error,
-                    }
-                    .into(),
-                )
+            .map(|o| match StatusCode::from_u16(o.status) {
+                Err(_) => Ok(another_name(o.path, "")),
+                Ok(status) => Err(HttpError {
+                    status,
+                    message: o.error,
+                }
+                .into()),
             })
             .collect())
+    }
+
+    /// Whether the host takes empty folders.
+    pub fn takes_folders(&self) -> bool {
+        self.features().dirs
     }
 
     fn can_keep(&self, how: &How) -> Result<()> {
@@ -2184,11 +2221,12 @@ impl Peer {
         token: &str,
         how: &How,
         at: &std::sync::Arc<AtomicU64>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         self.can_keep(how)?;
         let features = self.features();
         if !features.stream {
-            return self.upload(file, path, &files::hash(file)?, None);
+            self.upload(file, path, &files::hash(file)?, None)?;
+            return Ok(None);
         }
         let mut attempt = 0;
         loop {
@@ -2238,7 +2276,7 @@ impl Peer {
                 req.header("content-length", len)
                     .body(Body::sized(Counted::new(body, self.limiter.clone()), len)),
             ) {
-                Ok(_) => return Ok(()),
+                Ok(r) => return Ok(saved_elsewhere(&r, path)),
                 Err(e) if attempt < 3 && transient(&e) => {
                     attempt += 1;
                     eprintln!("Upload of {path} interrupted ({e:#}); trying again");
@@ -2513,6 +2551,7 @@ impl Peer {
                 });
             }
             self.push_small(root, &new, &done, &finished, &failures);
+            let small = self.pull_small(root, small, cache, &done, &finished);
             for (jobs, workers) in [(&small, SMALL_WORKERS), (&rest, WORKERS)] {
                 let next = AtomicUsize::new(0);
                 std::thread::scope(|scope| {
@@ -2555,6 +2594,135 @@ impl Peer {
         failures
     }
 
+    /// Fetches small files of a sync many at a time, so each does not wait for
+    /// its own round trip. Returns the jobs that still have to be done: the
+    /// uploads, and whatever did not work this way.
+    fn pull_small<'a>(
+        &self,
+        root: &Path,
+        jobs: Vec<&'a Job>,
+        cache: &HashCache,
+        done: &(impl Fn(&Job) + Sync),
+        finished: &AtomicUsize,
+    ) -> Vec<&'a Job> {
+        let (pulls, mut left): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|j| !j.push);
+        if pulls.len() < 2 || !self.features().files {
+            left.extend(pulls);
+            return left;
+        }
+        let mut groups: Vec<&[&Job]> = vec![];
+        let mut rest = pulls.as_slice();
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let count = rest
+                .iter()
+                .take(200)
+                .take_while(|j| {
+                    bytes += j.size;
+                    bytes <= 4 << 20
+                })
+                .count()
+                .max(1);
+            let (group, later) = rest.split_at(count);
+            groups.push(group);
+            rest = later;
+        }
+        let next = AtomicUsize::new(0);
+        let missed = Mutex::new(vec![]);
+        let miss = |job| {
+            let mut missed = missed.lock().unwrap_or_else(PoisonError::into_inner);
+            missed.push(job);
+        };
+        // Few connections, many writers: each file waits for its own flush.
+        let (send, got) = std::sync::mpsc::sync_channel::<(&'a Job, Vec<u8>)>(SMALL_WORKERS);
+        let got = Mutex::new(got);
+        std::thread::scope(|scope| {
+            for _ in 0..SMALL_WORKERS.min(pulls.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let item = got.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                        let Ok((job, data)) = item else { return };
+                        match save_small(root, job, &data, cache) {
+                            Ok(()) => {
+                                done(job);
+                                finished.fetch_add(1, Ordering::Relaxed);
+                            }
+                            // Tried once more on its own, which reports why.
+                            Err(_) => miss(job),
+                        }
+                    }
+                });
+            }
+            for _ in 0..WORKERS.min(groups.len()) {
+                let send = send.clone();
+                let (next, groups, miss) = (&next, &groups, &miss);
+                scope.spawn(move || {
+                    while !crate::runlog::stopping()
+                        && let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let mut read = 0;
+                        let _ = self.fetch_small(group, |job, data| {
+                            read += 1;
+                            match data {
+                                Some(data) => drop(send.send((job, data))),
+                                None => miss(job),
+                            }
+                        });
+                        group[read..].iter().for_each(|job| miss(job));
+                    }
+                });
+            }
+            drop(send);
+        });
+        // Groups nobody started, after --max-time: those jobs stay undone.
+        let started = next.load(Ordering::Relaxed).min(groups.len());
+        left.extend(groups[started..].iter().copied().flatten());
+        left.extend(missed.into_inner().unwrap_or_else(PoisonError::into_inner));
+        left
+    }
+
+    /// One `POST /files`. Calls `each` for every file in order, with `None` for
+    /// one the host could not send.
+    fn fetch_small<'a>(
+        &self,
+        group: &[&'a Job],
+        mut each: impl FnMut(&'a Job, Option<Vec<u8>>),
+    ) -> Result<()> {
+        let paths: Vec<&str> = group.iter().map(|j| j.path.as_str()).collect();
+        let mut response = retrying(|| {
+            Ok(self
+                .client
+                .post(format!("{}/files", self.url))
+                .bearer_auth(&*self.token)
+                .json(&paths))
+        })?;
+        for job in group {
+            let mut len = [0; 4];
+            response.read_exact(&mut len)?;
+            let len = u32::from_be_bytes(len) as usize;
+            ensure!(len <= 64 << 10, "invalid answer from the host");
+            let mut head = vec![0; len];
+            response.read_exact(&mut head)?;
+            let head: crate::server::Sent = serde_json::from_slice(&head)?;
+            if !head.error.is_empty() {
+                each(job, None);
+                continue;
+            }
+            ensure!(
+                head.size <= crate::server::BATCH_FILE,
+                "invalid answer from the host"
+            );
+            let mut data = vec![0; head.size as usize];
+            response.read_exact(&mut data)?;
+            if let Some(limiter) = &self.limiter {
+                limiter.throttle_blocking(head.size);
+            }
+            MOVED.fetch_add(head.size, Ordering::Relaxed);
+            each(job, Some(data));
+        }
+        Ok(())
+    }
+
     /// Sends new small files of a sync many at a time.
     fn push_small(
         &self,
@@ -2590,6 +2758,7 @@ impl Peer {
                             path: job.path.clone(),
                             size: data.len() as u64,
                             hash: job.hash.clone(),
+                            dir: false,
                         };
                         items.push((item, data));
                         sent.push(*job);
@@ -2600,10 +2769,10 @@ impl Peer {
             if !items.is_empty() {
                 match self.put_batch(items, &How::default()) {
                     Ok(results) => {
-                        for (job, error) in sent.into_iter().zip(results) {
-                            match error {
-                                None => done(job),
-                                Some(e) => fail(job, &e),
+                        for (job, result) in sent.into_iter().zip(results) {
+                            match result {
+                                Ok(_) => done(job),
+                                Err(e) => fail(job, &e),
                             }
                         }
                     }

@@ -1,6 +1,7 @@
 "use strict";
 const el = id => document.getElementById(id);
 const invoke = window.__TAURI__.core.invoke;
+const tr = window.jtSay || (text => text);
 let busy = false, watching = null, hasResult = false;
 async function task(text, run) {
   if (busy) return;
@@ -951,7 +952,7 @@ if (el("checkTrash")) {
         const btn = document.createElement("button");
         btn.textContent = `Restore all from ${day} (${count})`;
         btn.onclick = () => {
-          if (!confirm(`Restore all ${count} deleted ${count === 1 ? "file" : "files"} from ${day}? Existing files in this folder will not be overwritten.`)) return;
+          if (!confirm(tr(`Restore all ${count} deleted ${count === 1 ? "file" : "files"} from ${day}? Existing files in this folder will not be overwritten.`))) return;
           task(`Restoring files from ${day}…`, async () => {
             const res = await invoke("sync_trash_restore", { folder: el("folder").value, day });
             show("Restored from trash", { out: res, err: "", conflicts: [] });

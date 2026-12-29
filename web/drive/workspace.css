@@ -364,6 +364,9 @@ kbd {
   #form {
     gap: 14px;
   }
+  .empty .tools {
+    flex-wrap: wrap;
+  }
   #dialog {
     padding: 20px;
   }
