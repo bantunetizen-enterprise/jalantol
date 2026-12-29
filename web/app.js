@@ -1,6 +1,14 @@
 'use strict';
 const el = id => document.getElementById(id);
 let key = sessionStorage.getItem('jtKey') || '', current = '', request = 0;
+// What this key may do, as the host says: {role, folder, ask, path, size, once}.
+let me = null;
+// A link or QR code carries the key after the #, which browsers never send.
+// Take it out of the address bar and history at once.
+if (location.hash.startsWith('#k=')) {
+  key = location.hash.slice(3);
+  history.replaceState(null, '', location.pathname);
+}
 let listing, page = 0;
 const perPage = 100;
 // Paths ticked in the current folder or search, for one ZIP download.
@@ -30,9 +38,10 @@ async function api(url) {
 // The key lives in this tab only, so a refresh does not ask for it again.
 function forget() {
   key = '';
+  me = null;
   sessionStorage.removeItem('jtKey');
   el('gate').hidden = false;
-  el('browser').hidden = el('leave').hidden = true;
+  el('browser').hidden = el('leave').hidden = el('link').hidden = true;
 }
 
 function download(path) {
@@ -52,7 +61,9 @@ function size(n) {
 function render(data) {
   listing = data;
   el('drop').hidden = !data.write;
+  el('drop').textContent = 'Drop files here to upload to this folder';
   el('title').textContent = data.folder || 'Shared files';
+  el('title').translate = !data.folder;
   el('mode').textContent = data.write ? 'Read & write' : 'Read only';
   el('upload').hidden = !data.write;
   const nav = el('crumbs');
@@ -61,6 +72,7 @@ function render(data) {
   ['Home', ...parts].forEach((part, index) => {
     const button = document.createElement('button');
     button.textContent = part;
+    if (index) button.translate = false;
     button.onclick = () => browse(parts.slice(0,index).join('/'));
     if (index) nav.append(' / ');
     nav.append(button);
@@ -90,6 +102,7 @@ function draw() {
     row.className = 'row';
     const label = document.createElement('span');
     label.textContent = name;
+    label.translate = false;
     row.append(icon(file.dir ? 'folder' : 'file'),label);
     const modified = document.createElement('time');
     modified.textContent = file.modified ? dates.format(file.modified * 1000) : '';
@@ -169,12 +182,45 @@ function browse(path) {
 }
 addEventListener('hashchange', () => { if (key) load(folderFromAddress()); });
 
+// Opens the page that fits the key: a folder, an inbox or one linked file.
+async function enter() {
+  if (me) return true;
+  me = await (await api('/whoami')).json();
+  sessionStorage.setItem('jtKey', key);
+  el('key').value = '';
+  if (me.role !== 'drop' && me.path === null) return true;
+  el('gate').hidden = true;
+  if (me.path !== null) {
+    el('link').hidden = false;
+    el('linkName').textContent = me.path.split('/').pop();
+    el('linkInfo').textContent = me.size === null ? 'This file is no longer there.' : size(me.size);
+    el('linkGet').disabled = me.size === null;
+    el('linkNote').textContent = me.once ? 'This link works for one download.' : '';
+    return false;
+  }
+  el('browser').hidden = el('leave').hidden = false;
+  el('inboxNote').hidden = false;
+  document.querySelector('.tools').hidden = document.querySelector('.deep').hidden = el('files').hidden = true;
+  el('title').textContent = me.folder;
+  el('title').translate = false;
+  el('mode').textContent = 'Inbox';
+  el('upload').hidden = el('drop').hidden = false;
+  el('drop').textContent = 'Drop files here to send them';
+  listing = {write: true, entries: []};
+  return false;
+}
+el('linkGet').onclick = () => {
+  download(me.path);
+  if (me.once) { el('linkGet').disabled = true; el('linkNote').textContent = 'Downloading. This link is used up when the download finishes.'; }
+};
+
 async function load(path) {
   const seq = ++request;
   if (current !== path) { page = 0; el('filter').value = ''; picked.clear(); }
   current = path;
   el('status').textContent = 'Loading folder…';
   try {
+    if (!await enter()) return;
     const query = new URLSearchParams({
       path, limit: perPage, offset: page * perPage, sort: el('sort').value,
       q: el('filter').value.trim(), deep: el('deep').checked
@@ -200,6 +246,7 @@ async function load(path) {
 el('connect').onsubmit = async event => {
   event.preventDefault();
   key = el('key').value.trim();
+  me = null;
   el('error').textContent = '';
   await load(folderFromAddress());
 };
@@ -234,10 +281,28 @@ function duration(s) {
 
 let active = null, cancelled = false;
 const pause = ms => new Promise(done => setTimeout(done, ms));
-function sendFile(file, path, hash, sending) {
+// An inbox may want its owner to accept the files first.
+async function offer(files) {
+  if (!me?.ask) return null;
+  const ask = async (url, options) => {
+    const res = await fetch(url, {...options, headers: {Authorization: 'Bearer ' + key, 'Content-Type': 'application/json'}, redirect: 'error'});
+    if (!res.ok) throw new Error(await res.text() || 'Connection failed');
+    return res.json();
+  };
+  el('progressLabel').textContent = 'Waiting for someone on the other device to accept…';
+  let made = await ask('/offer', {method: 'POST', body: JSON.stringify({
+    files: files.length, bytes: files.reduce((n, f) => n + f.size, 0), names: files.slice(0, 5).map(f => f.name)
+  })});
+  while (made.state === 'waiting' && !cancelled) made = await ask('/offer?offer=' + made.id);
+  if (cancelled) throw new Error('Cancelled');
+  if (made.state !== 'accepted') throw new Error('The other device did not accept these files');
+  return made.id;
+}
+function sendFile(file, path, hash, sending, offered) {
   return new Promise((resolve, reject) => {
     const xhr = active = new XMLHttpRequest();
     const query = hash ? {path, hash} : {path};
+    if (offered) query.offer = offered;
     xhr.open('PUT','/file?' + new URLSearchParams(query));
     xhr.setRequestHeader('Authorization','Bearer ' + key);
     xhr.upload.onprogress = e => {
@@ -269,6 +334,9 @@ async function upload(files, dir) {
   el('failures').textContent = '';
   el('retry').hidden = true;
   el('retry').onclick = null;
+  let offered = null;
+  try { offered = await offer(files); }
+  catch (error) { cancelled = true; errors.push(error.message); }
   for (const file of files) {
     if (cancelled) { failed.push(file); continue; }
     const path = dir ? dir + '/' + file.name : file.name;
@@ -291,7 +359,7 @@ async function upload(files, dir) {
       // The host may be busy with other uploads; wait a little and try again.
       for (let attempt = 0; ; attempt++) {
         started = performance.now();
-        try { await sendFile(file,path,hash,sending); break; }
+        try { await sendFile(file,path,hash,sending,offered); break; }
         catch (error) {
           if (!error.retry || attempt >= 3 || cancelled) throw error;
           await pause(1000 * 2 ** attempt);
@@ -303,14 +371,14 @@ async function upload(files, dir) {
     finally { active = null; el('rate').textContent = ''; }
   }
   el('cancel').hidden = el('progress').hidden = true;
-  el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to /' + dir;
+  el('progressLabel').textContent = (cancelled && !errors.length ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to ' + (me?.role === 'drop' ? me.folder : '/' + dir);
   el('failures').textContent = errors.join('\n');
   if (failed.length) {
     el('retry').hidden = false;
     el('retry').onclick = () => upload(failed,dir);
   }
   el('upload').disabled = false;
-  if (current === dir && key) await load(current);
+  if (me?.role !== 'drop' && current === dir && key) await load(current);
 }
 el('cancel').onclick = () => { cancelled = true; stopHashing?.(); active?.abort(); };
 document.ondragover = event => {

@@ -3,7 +3,7 @@
 <title>Jalantol · Connect Drive</title><link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="components.css"><link rel="stylesheet" href="setup.css"><link rel="stylesheet" href="share.css"></head>
 <body>
 <header><span class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#096848"/><path d="M9 31L16 9M31 31L24 9" stroke="white" stroke-width="3"/><path d="M20 10V31" stroke="#ffcb6c" stroke-width="2.5" stroke-dasharray="5 4"/></svg>Jalantol</span>
-<nav aria-label="Desktop sections"><a href="setup.html" aria-current="page">Drive backup</a><a href="share.html">Share a folder</a></nav>
+<nav aria-label="Desktop sections"><a href="setup.html" aria-current="page">Drive backup</a><a href="share.html">Share a folder</a><button id="sendFiles">Send files</button></nav>
 <span id="status" role="status">Checking this computer…</span></header>
 <main>
 <aside><span class="eyebrow">DRIVE BACKUP</span><h1>Your files.<br>Your way home.</h1>
@@ -26,6 +26,8 @@
 <label for="restore">Restore destination</label><div class="path"><input id="restore" readonly placeholder="Choose a separate folder"><button id="chooseRestore">Browse</button></div>
 <details><summary>Encryption and paired devices</summary>
 <label class="check"><input type="checkbox" id="encrypt">Encrypt uploads with the configured backup key</label>
+<label class="check"><input type="checkbox" id="hideNames">Hide file and folder names from Google Drive</label>
+<small>For new uploads, together with encryption. In Drive they show as random text; Jalantol, recovery kits and restores show the real names. The device name, file sizes and dates stay visible.</small>
 <small id="keyStatus">Checking stored keys…</small>
 <label for="backupKey">Backup key</label><div class="path"><input id="backupKey" type="password" autocomplete="off" spellcheck="false" placeholder="64 characters from jalantol drive keygen"><button id="storeBackup">Store</button></div>
 <label for="recoveryKey">Recovery key</label><div class="path"><input id="recoveryKey" type="password" autocomplete="off" spellcheck="false" placeholder="A second, different key for recovery kits"><button id="storeRecovery">Store</button></div>
@@ -52,4 +54,4 @@
 <small id="kitProgress" aria-live="polite"></small><button id="cancelKit" hidden>Stop restore</button>
 <small id="kitResult" aria-live="polite"></small></details>
 <p id="message" role="alert"></p></section></main>
-<script src="setup.js"></script></body></html>
+<script src="lang.js"></script><script src="setup.js"></script></body></html>

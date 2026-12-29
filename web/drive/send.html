@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jalantol · Send files</title><link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="components.css"><link rel="stylesheet" href="setup.css"><link rel="stylesheet" href="share.css"><link rel="stylesheet" href="send.css"></head>
+<body>
+<main id="send">
+<section id="what" aria-labelledby="title">
+<h1 id="title">Send files</h1>
+<p id="summary" role="status">Drop files or folders here, or choose them.</p>
+<ul id="names" translate="no" hidden></ul>
+<div class="row"><button id="addFiles">Choose files</button><button id="addFolder">Choose folder</button><button id="clear" hidden>Clear</button></div>
+<div id="secrets" class="notice" hidden><strong>These look like passwords or private keys</strong><ul id="secretNames" translate="no"></ul>
+<label class="check"><input type="checkbox" id="allowSecrets">Send them anyway</label></div>
+<div id="photos" hidden><label class="check"><input type="checkbox" id="cleanPhotos">Remove location and camera data from photos</label>
+<small id="photoNote">Your originals stay as they are.</small></div>
+</section>
+<section id="where" aria-labelledby="whereTitle" hidden>
+<h2 id="whereTitle">Send to</h2>
+<div id="devices" role="list"></div>
+<details id="other"><summary>Another device or a new key</summary>
+<label for="host">Device, address or share link</label><input id="host" autocomplete="off" spellcheck="false" placeholder="laptop or laptop:7433">
+<label for="key">Access key</label><input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Shown by the other device when it shares a folder">
+<button id="saveKey">Save key and send</button>
+<small>The key is checked with the device, then kept in this computer's credential store.</small></details>
+<details id="more"><summary>More for this selection</summary>
+<div class="actions">
+<button id="backup" hidden>Back up to Drive</button>
+<button id="versions" hidden>Previous versions on Drive</button>
+<button id="shareIt" hidden>Share this folder</button>
+<button id="linkIt" hidden>Make a link that expires</button>
+<button id="syncIt" hidden>Keep this folder synced</button>
+<button id="hash">Show SHA-256</button></div>
+<small id="driveNote" hidden>Drive backup covers only the folder chosen in Jalantol. This selection is outside it.</small>
+<div id="syncForm" hidden><label for="syncHost">Copy new files to</label><select id="syncHost"></select>
+<label for="syncEvery">Every</label><select id="syncEvery"><option value="15m">15 minutes</option><option value="1h" selected>hour</option><option value="1d">day</option></select>
+<button id="syncStart">Start syncing</button><small>New files are copied from here to the device. Nothing is deleted or replaced there. This runs in the background, also when Jalantol is closed.</small></div>
+<pre id="output" hidden></pre></details>
+</section>
+<p id="message" role="alert"></p>
+<section id="transfers" aria-labelledby="transfersTitle" hidden>
+<h2 id="transfersTitle">Transfers</h2><div id="jobs"></div></section>
+<footer><label class="check"><input type="checkbox" id="menu">Show “Send to Jalantol” when I right-click a file</label><small id="menuNote"></small></footer>
+</main>
+<script src="lang.js"></script><script src="send.js"></script></body></html>

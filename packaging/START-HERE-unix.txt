@@ -10,10 +10,13 @@ Jalantol {VERSION} for {PLATFORM}
      jalantol sync HOST ~/Copy --dry-run
      jalantol sync HOST ~/Copy
    HOST is the Tailscale name or 100.x address the other machine printed.
-4. Upgrading Drive? First export a recovery kit, stop the old agent and back
+4. Add "Send to Jalantol" to the right-click menu of files (optional):
+     ./jalantol menu install
+   Keep this folder where it is afterwards: the menu opens the desktop app here.
+5. Upgrading Drive? First export a recovery kit, stop the old agent and back
    up its full state folder. Read the "Upgrading" sections in
    Guide/README.md before opening an existing catalog with this version.
-5. On a Linux Drive coordinator, install the polkit policy once:
+6. On a Linux Drive coordinator, install the polkit policy once:
      sudo install -m 0644 org.jalantol.policy /usr/share/polkit-1/actions/org.jalantol.policy
 
 This build is unsigned. On macOS, if Gatekeeper refuses it, run

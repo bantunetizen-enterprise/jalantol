@@ -1,12 +1,17 @@
 pub(crate) mod web;
 
-use crate::files::{self, CommitError, DeltaOp, Stamp};
+use crate::{
+    access::{self, Access, Answer, Caller, Event, Offers, Proposal, Refusals, Role},
+    devices,
+    files::{self, CommitError, DeltaOp, Stamp},
+    harden::Secret,
+};
 use anyhow::{Context, Result};
 use axum::{
-    Form, Json, Router,
+    Extension, Form, Json, Router,
     body::{Body, Bytes},
     extract::{Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
@@ -18,15 +23,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, Read, Seek, SeekFrom, Write},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt},
     sync::{OwnedMutexGuard, Semaphore},
@@ -47,7 +52,7 @@ pub fn shown(path: &Path) -> String {
 
 /// Advertised on every response so newer clients can use optional protocol
 /// features while older peers keep working.
-pub const FEATURES: &str = "tree,range,resume,delta";
+pub const FEATURES: &str = "tree,range,resume,delta,stream,batch,keep,offer";
 const MAX_UPLOADS: usize = 4;
 /// Downloads of files up to this size get a digest even when it is not cached.
 const HASH_ON_DEMAND: u64 = 1 << 30;
@@ -55,13 +60,62 @@ const CHUNK_LISTS: usize = 8;
 
 type LockMap = Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
+/// Length of the hex SHA-256 that ends a streamed upload.
+pub const TRAILER: u64 = 64;
+/// Limits of one `/batch` request.
+pub const BATCH_FILES: usize = 1000;
+pub const BATCH_FILE: u64 = 1 << 20;
+/// Files of a batch written at once: their disk flushes overlap.
+const BATCH_WRITERS: usize = 32;
+/// Space an inbox leaves free, so a sender cannot fill the disk.
+const INBOX_RESERVE: u64 = 1 << 30;
+
+/// Where the share's owner sees questions and notices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Desk {
+    /// Nobody is watching: a service.
+    None,
+    /// A person at this terminal.
+    Terminal,
+    /// The desktop app, through this process's pipes.
+    App,
+}
+
+/// How a folder is shared.
+pub struct Options {
+    pub token: Secret,
+    /// A key from JALANTOL_TOKEN is not printed: service logs keep the banner.
+    pub fixed: bool,
+    pub write: bool,
+    /// The share's own key can only add files.
+    pub inbox: bool,
+    /// Ask the owner before taking files from a device for the first time.
+    pub ask: bool,
+    pub qr: bool,
+    pub desk: Desk,
+    pub access: Access,
+    /// Answers typed in the desktop app: `accept ID`, `always ID`, `decline ID`.
+    pub answers: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+}
+
 struct Share {
+    access: Access,
+    log: access::Log,
+    refusals: Refusals,
+    offers: Offers,
+    /// Offers waiting for an answer at this terminal, oldest first.
+    asked: std::sync::Mutex<VecDeque<String>>,
+    /// Who was logged as having opened the share, and when.
+    opened: std::sync::Mutex<HashMap<(IpAddr, String), Instant>>,
+    inbox: bool,
+    ask: bool,
+    desk: Desk,
     paused: Arc<AtomicBool>,
     root: PathBuf,
     // Opens below the share go through this capability, so a path component
     // swapped for a link after validation still cannot escape the folder.
     dir: cap_std::fs::Dir,
-    token: String,
+    token: Secret,
     write: bool,
     host: String,
     scans: Arc<Semaphore>,
@@ -104,6 +158,13 @@ const NO_SPACE: Failure = (
     StatusCode::INSUFFICIENT_STORAGE,
     "Not enough free space on the host",
 );
+const SEND_ONLY: Failure = (StatusCode::FORBIDDEN, "This key can only send files");
+const READ_KEY: Failure = (StatusCode::FORBIDDEN, "This key can only read");
+const ONE_FILE: Failure = (StatusCode::FORBIDDEN, "This link opens one file");
+const ASK_FIRST: Failure = (
+    StatusCode::PRECONDITION_REQUIRED,
+    "The owner of this inbox has to accept these files first",
+);
 const READ_ONLY: Failure = (
     StatusCode::FORBIDDEN,
     "Read-only share. Restart with --write to upload",
@@ -112,27 +173,50 @@ const READ_ONLY: Failure = (
 pub async fn serve(
     root: PathBuf,
     listener: tokio::net::TcpListener,
-    token: String,
-    // A key from JALANTOL_TOKEN is not printed: service logs keep the banner.
-    fixed: bool,
-    write: bool,
+    options: Options,
     paused: Arc<AtomicBool>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    let Options {
+        token,
+        fixed,
+        write,
+        inbox,
+        ask,
+        qr,
+        desk,
+        access,
+        answers,
+    } = options;
     let local = listener.local_addr()?;
     let host = if local.port() == 80 {
         local.ip().to_string()
     } else {
         local.to_string()
     };
-    let mode = if write { "read + write" } else { "read only" };
+    let mode = match (inbox, write) {
+        (true, false) => "inbox: receives files, shows none",
+        (true, true) => "inbox, read + write for device keys that allow it",
+        (false, true) => "read + write",
+        (false, false) => "read only",
+    };
     let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())
         .context("open the shared folder")?;
     let idle = std::env::var("JALANTOL_UPLOAD_IDLE_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(60);
+    let _running = access.running(&host);
     let state = Arc::new(Share {
+        log: access::Log::open(access.log_path()),
+        access,
+        refusals: Refusals::default(),
+        offers: Offers::default(),
+        asked: Default::default(),
+        opened: Default::default(),
+        inbox,
+        ask,
+        desk,
         paused,
         cache: files::HashCache::for_share(&root),
         root,
@@ -153,13 +237,49 @@ pub async fn serve(
             crate::keystore::fingerprint(&state.token)
         )
     } else {
-        state.token.clone()
+        state.token.to_string()
     };
     println!(
         "Jalantol  |  {mode}\nFolder: {}\nOpen: http://{}/\nAccess key: {key}\nPress Ctrl+C to stop.",
         shown(&state.root),
         state.host,
     );
+    if qr {
+        match qr_text(&format!("http://{}/#k={}", state.host, &*state.token)) {
+            Ok(code) => println!("\nScan to connect; it holds the access key:\n{code}"),
+            Err(e) => eprintln!("No QR code: {e:#}"),
+        }
+    }
+    let answering = answers.map(|mut answers| {
+        let s = state.clone();
+        tokio::spawn(async move {
+            while let Some(line) = answers.recv().await {
+                if let Some((verdict, id)) = line.trim().split_once(' ') {
+                    decide(&s, id, verdict);
+                }
+            }
+        })
+    });
+    if ask && desk == Desk::Terminal {
+        let s = Arc::downgrade(&state);
+        // Blocks on the terminal, so it has its own thread; it ends with the process.
+        std::thread::spawn(move || {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                let Some(s) = s.upgrade() else { return };
+                let next = |s: &Share| {
+                    let mut asked = s.asked.lock().unwrap_or_else(PoisonError::into_inner);
+                    asked.pop_front()
+                };
+                let Some(id) = next(&s) else { continue };
+                let verdict = match line.trim().to_ascii_lowercase().as_str() {
+                    "y" | "yes" => "accept",
+                    "a" | "always" => "always",
+                    _ => "decline",
+                };
+                decide(&s, &id, verdict);
+            }
+        });
+    }
     // Remove staging files abandoned by a crash or a killed process, and
     // resumable uploads nobody came back for, at start and then hourly.
     let sweep = state.clone();
@@ -206,6 +326,12 @@ pub async fn serve(
             }),
         )
         .route(
+            "/lang.js",
+            get(async |h: HeaderMap| {
+                web::asset(&h, "text/javascript", include_str!("../web/drive/lang.js"))
+            }),
+        )
+        .route(
             "/style.css",
             get(async |h: HeaderMap| web::asset(&h, "text/css", include_str!("../web/style.css"))),
         )
@@ -228,6 +354,9 @@ pub async fn serve(
             }),
         )
         .route("/features", get(features))
+        .route("/whoami", get(whoami))
+        .route("/offer", get(offer_state).post(offer))
+        .route("/batch", post(batch))
         .route("/list", get(list))
         .route("/file", get(download).put(upload))
         .route("/resume", get(resume))
@@ -240,8 +369,50 @@ pub async fn serve(
         .with_state(state.clone());
     run(listener, app, shutdown).await;
     sweeper.abort();
+    if let Some(answering) = answering {
+        answering.abort();
+    }
     let _ = spawn_blocking(move || state.cache.save()).await;
     Ok(())
+}
+
+/// Connections one share keeps open in total and per address. A sync uses up to
+/// 32, a browser about 6; without a limit one device could use up the host's
+/// memory and threads before it ever shows a key.
+const MAX_CONNECTIONS: usize = 512;
+const MAX_PER_ADDRESS: usize = 128;
+
+#[derive(Default)]
+struct Connections(std::sync::Mutex<HashMap<IpAddr, usize>>);
+
+/// One open connection, counted until it is dropped.
+struct Slot(Arc<Connections>, IpAddr);
+
+impl Connections {
+    fn admit(open: &Arc<Self>, from: IpAddr) -> Option<Slot> {
+        let mut each = open.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if each.values().sum::<usize>() >= MAX_CONNECTIONS {
+            return None;
+        }
+        let count = each.entry(from).or_default();
+        if *count >= MAX_PER_ADDRESS {
+            return None;
+        }
+        *count += 1;
+        Some(Slot(open.clone(), from))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut each = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = each.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                each.remove(&self.1);
+            }
+        }
+    }
 }
 
 // Our own accept loop: axum::serve has no header read timeout (slowloris), and
@@ -258,20 +429,33 @@ async fn run(
     };
     let graceful = GracefulShutdown::new();
     let mut shutdown = std::pin::pin!(shutdown);
+    let open = Arc::new(Connections::default());
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let Ok((tcp, _)) = accepted else {
+                let Ok((tcp, from)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                // Over the limit: closed at once, before it costs any memory.
+                let Some(slot) = Connections::admit(&open, from.ip()) else {
                     continue;
                 };
                 let _ = tcp.set_nodelay(true);
                 let connection = hyper::server::conn::http1::Builder::new()
                     .timer(TokioTimer::new())
                     .header_read_timeout(Duration::from_secs(30))
-                    .serve_connection(TokioIo::new(tcp), TowerToHyperService::new(app.clone()));
+                    .serve_connection(TokioIo::new(tcp), {
+                        let app = TowerToHyperService::new(app.clone());
+                        let from = From(from.ip());
+                        hyper::service::service_fn(move |mut req| {
+                            req.extensions_mut().insert(from);
+                            hyper::service::Service::call(&app, req)
+                        })
+                    });
                 let connection = graceful.watch(connection);
                 tokio::spawn(async move {
+                    let _slot = slot;
                     let _ = connection.await;
                 });
             }
@@ -288,7 +472,136 @@ async fn run(
     }
 }
 
-async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Result<Response, Failure> {
+/// The address a request came from.
+#[derive(Clone, Copy)]
+struct From(IpAddr);
+
+/// Says something to the owner. The desktop app reads these lines; a closed
+/// pipe is no reason to stop sharing.
+fn tell(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// Checks a key and says what it may do from `ip`.
+fn authorize(s: &Share, key: &str, ip: IpAddr) -> Result<Caller, Failure> {
+    let own = match (s.inbox, s.write) {
+        (true, _) => Role::Drop,
+        (false, true) => Role::Write,
+        (false, false) => Role::Read,
+    };
+    let caller = if s.token.is(key) {
+        Caller {
+            name: String::new(),
+            role: own,
+            ip,
+            path: None,
+            once: false,
+        }
+    } else if let Some(grant) = s.access.find(key, ip) {
+        Caller {
+            // A share stays read-only until it is started to take files,
+            // whatever keys exist.
+            role: match grant.role {
+                Role::Write if s.write => Role::Write,
+                Role::Drop if s.write || s.inbox => Role::Drop,
+                Role::Drop => return Err(READ_ONLY),
+                _ => Role::Read,
+            },
+            name: grant.name,
+            ip,
+            path: grant.path,
+            once: grant.once,
+        }
+    } else {
+        if s.refusals.count(ip) {
+            let desk = s.desk;
+            s.note(ip, "", "refused", "", None);
+            // Asking Tailscale for the name may take a moment.
+            tokio::task::spawn_blocking(move || {
+                let text = format!(
+                    "{} ({ip}) tried several wrong access keys",
+                    devices::name_of(ip)
+                );
+                if desk == Desk::App {
+                    tell(&format!("Alert: {text}"));
+                }
+                eprintln!("Warning: {text}");
+            });
+        }
+        return Err(DENIED);
+    };
+    let mut opened = s.opened.lock().unwrap_or_else(PoisonError::into_inner);
+    opened.retain(|_, at| at.elapsed() < Duration::from_secs(600));
+    if opened
+        .insert((ip, caller.name.clone()), Instant::now())
+        .is_none()
+    {
+        s.note(ip, &caller.name, "open", "", None);
+    }
+    Ok(caller)
+}
+
+impl Share {
+    fn note(&self, ip: IpAddr, key: &str, what: &str, path: &str, bytes: Option<u64>) {
+        self.log.write(
+            ip,
+            Event {
+                at: access::now(),
+                what: what.into(),
+                key: key.into(),
+                path: path.into(),
+                bytes,
+                ..Event::default()
+            },
+        );
+    }
+
+    fn arrived(&self, caller: &Caller, path: &str, bytes: u64) {
+        self.note(caller.ip, &caller.name, "upload", path, Some(bytes));
+        if caller.role == Role::Drop {
+            files::mark_received(&self.root.join(path));
+            if self.desk == Desk::App {
+                let (ip, path) = (caller.ip, path.to_owned());
+                spawn_blocking(move || {
+                    let from = devices::name_of(ip);
+                    let note = serde_json::json!({"from": from, "path": path, "bytes": bytes});
+                    tell(&format!("Received: {note}"));
+                });
+            }
+        }
+    }
+}
+
+/// What each kind of key may ask for.
+fn permitted(caller: &Caller, method: &Method, path: &str) -> Result<(), Failure> {
+    if matches!(path, "/features" | "/whoami") {
+        return Ok(());
+    }
+    if caller.path.is_some() {
+        // The file itself is checked where it is opened.
+        return match (method, path) {
+            (&Method::GET, "/file") => Ok(()),
+            _ => Err(ONE_FILE),
+        };
+    }
+    let adds = matches!(path, "/offer" | "/batch" | "/resume")
+        || (path == "/file" && method == Method::PUT);
+    match caller.role {
+        Role::Write => Ok(()),
+        Role::Drop if adds => Ok(()),
+        Role::Drop => Err(SEND_ONLY),
+        Role::Read if adds || path == "/delta" => Err(if caller.name.is_empty() {
+            READ_ONLY
+        } else {
+            READ_KEY
+        }),
+        Role::Read => Ok(()),
+    }
+}
+
+async fn guard(State(s): State<Shared>, mut req: Request, next: Next) -> Result<Response, Failure> {
     if s.paused.load(Ordering::Acquire) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -309,6 +622,7 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Result<Resp
         req.uri().path(),
         "/" | "/app.js"
             | "/hash-worker.js"
+            | "/lang.js"
             | "/style.css"
             | "/tokens.css"
             | "/components.css"
@@ -316,10 +630,11 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Result<Resp
             | "/download"
             | "/archive"
     ) {
+        let From(ip) = *req.extensions().get().ok_or(DENIED)?;
         let key = bearer(headers).ok_or(DENIED)?;
-        if !bool::from(s.token.as_bytes().ct_eq(key.as_bytes())) {
-            return Err(DENIED);
-        }
+        let caller = authorize(&s, key, ip)?;
+        permitted(&caller, req.method(), req.uri().path())?;
+        req.extensions_mut().insert(caller);
     }
     let mut response = next.run(req).await;
     let h = response.headers_mut();
@@ -327,9 +642,179 @@ async fn guard(State(s): State<Shared>, req: Request, next: Next) -> Result<Resp
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     h.insert(header::CONTENT_SECURITY_POLICY, "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
     h.insert("x-jalantol-features", HeaderValue::from_static(FEATURES));
     Ok(response)
+}
+
+/// What the key in use may do, so a page or program can show only that.
+async fn whoami(
+    State(s): State<Shared>,
+    Extension(caller): Extension<Caller>,
+) -> Json<serde_json::Value> {
+    let folder = files::Source::Confined(&s.dir).folder_name(&s.root);
+    let size = caller
+        .path
+        .as_ref()
+        .and_then(|p| s.dir.symlink_metadata(p).ok())
+        .map(|m| m.len());
+    Json(serde_json::json!({
+        "role": caller.role,
+        "folder": folder,
+        "ask": s.ask && caller.role == Role::Drop && !s.access.trusts(caller.ip),
+        "path": caller.path,
+        "size": size,
+        "once": caller.once,
+    }))
+}
+
+#[derive(Serialize)]
+struct Offered {
+    id: String,
+    state: Answer,
+}
+
+/// A device says what it wants to send. An inbox that asks shows this to its
+/// owner; everyone else is accepted at once.
+async fn offer(
+    State(s): State<Shared>,
+    Extension(caller): Extension<Caller>,
+    Json(mut want): Json<Proposal>,
+) -> Result<Json<Offered>, Failure> {
+    let ip = caller.ip;
+    let device = blocking(move || Ok(devices::name_of(ip))).await?;
+    let ask = s.ask && caller.role == Role::Drop && !s.access.trusts(ip);
+    let id = s.offers.make(ip, &device, &want, !ask).map_err(|_| BUSY)?;
+    if ask {
+        // Shown to a person: short, and free of control characters.
+        want.names.truncate(5);
+        for name in &mut want.names {
+            *name = name.chars().filter(|c| !c.is_control()).take(80).collect();
+        }
+        s.note(
+            ip,
+            &caller.name,
+            "offer",
+            &want.names.join(", "),
+            Some(want.bytes),
+        );
+        match s.desk {
+            Desk::App => tell(&format!(
+                "Offer: {}",
+                serde_json::json!({"id": id, "from": device, "address": ip,
+                    "files": want.files, "bytes": want.bytes, "names": want.names})
+            )),
+            _ => {
+                s.asked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(id.clone());
+                tell(&format!(
+                    "{device} wants to send {} file(s), {}: {}\nAccept? [y]es, [a]lways from this device, [N]o",
+                    want.files,
+                    crate::client::size(want.bytes),
+                    want.names.join(", ")
+                ));
+            }
+        }
+    }
+    let state = s.offers.state(&id, ip);
+    Ok(Json(Offered { id, state }))
+}
+
+/// Waits up to 20 s for the owner's answer; the sender asks again after that.
+async fn offer_state(
+    State(s): State<Shared>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<Params>,
+) -> Json<Offered> {
+    let id = q.offer.unwrap_or_default();
+    for _ in 0..80 {
+        if s.offers.state(&id, caller.ip) != Answer::Waiting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let state = s.offers.state(&id, caller.ip);
+    Json(Offered { id, state })
+}
+
+/// Applies the owner's answer to an offer.
+fn decide(s: &Share, id: &str, verdict: &str) {
+    let Some(device) = s.offers.asker(id) else {
+        return;
+    };
+    let (ip, yes) = (device.address, matches!(verdict, "accept" | "always"));
+    // Remembered before the sender hears yes, so its first file is not refused.
+    if verdict == "always"
+        && let Err(e) = s.access.trust(device)
+    {
+        eprintln!("Could not remember this device: {e:#}");
+    }
+    if s.offers.answer(id, yes) {
+        s.note(ip, "", if yes { "accepted" } else { "declined" }, "", None);
+    }
+}
+
+/// An accepted offer's allowance for one file, given back unless it arrives.
+struct Paid<'a>(Option<(&'a Offers, String, u64)>);
+impl Paid<'_> {
+    fn arrived(mut self) {
+        self.0.take();
+    }
+}
+impl Drop for Paid<'_> {
+    fn drop(&mut self) {
+        if let Some((offers, id, bytes)) = self.0.take() {
+            offers.refund(&id, bytes);
+        }
+    }
+}
+
+fn toll<'a>(
+    s: &'a Share,
+    caller: &Caller,
+    offer: Option<&str>,
+    bytes: u64,
+) -> Result<Paid<'a>, Failure> {
+    if !s.ask || caller.role != Role::Drop || s.access.trusts(caller.ip) {
+        return Ok(Paid(None));
+    }
+    let id = offer.ok_or(ASK_FIRST)?;
+    if !s.offers.spend(id, caller.ip, bytes) {
+        return Err(ASK_FIRST);
+    }
+    Ok(Paid(Some((&s.offers, id.to_owned(), bytes))))
+}
+
+/// A QR code drawn with half blocks, dark on light whatever the terminal's
+/// colours are.
+pub fn qr_text(text: &str) -> Result<String> {
+    let code = qrcode::QrCode::new(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let width = code.width() as i32;
+    let dark = |x: i32, y: i32| {
+        (0..width).contains(&x)
+            && (0..width).contains(&y)
+            && code[(x as usize, y as usize)] == qrcode::Color::Dark
+    };
+    let mut out = String::new();
+    for y in (-2..width + 2).step_by(2) {
+        out.push_str("\x1b[30;107m");
+        for x in -2..width + 2 {
+            out.push(match (dark(x, y), dark(x, y + 1)) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        out.push_str("\x1b[0m\n");
+    }
+    Ok(out)
 }
 
 fn bearer(h: &HeaderMap) -> Option<&str> {
@@ -349,6 +834,12 @@ struct Params {
     old: Option<String>,
     size: Option<u64>,
     offset: Option<u64>,
+    /// Names an upload whose hash is only known once it was sent: the body ends
+    /// with it, so neither side reads the file an extra time.
+    stream: Option<String>,
+    /// Keep both files when the name is taken.
+    keep: bool,
+    offer: Option<String>,
     /// Browser listings: page size, name filter, order and subfolder search.
     limit: Option<usize>,
     q: String,
@@ -375,6 +866,7 @@ async fn features() -> Json<Features> {
 
 async fn list(
     State(s): State<Shared>,
+    Extension(caller): Extension<Caller>,
     Query(q): Query<Params>,
 ) -> Result<Json<web::Page>, Failure> {
     let paged = q.limit.is_some() && !q.recursive && !q.tree;
@@ -390,21 +882,22 @@ async fn list(
     } else {
         None
     };
+    let write = caller.role == Role::Write;
     blocking(move || {
         let _permit = permit;
         if paged {
-            return web::page(&s, &q);
+            return web::page(&s, &q, write);
         }
         let source = files::Source::Confined(&s.dir);
         let listing = if q.tree {
-            files::tree(&source, &s.root, &q.path, s.write, Some(&s.cache))
+            files::tree(&source, &s.root, &q.path, write, Some(&s.cache))
         } else {
             files::list_from(
                 &source,
                 &s.root,
                 &q.path,
                 q.recursive,
-                s.write,
+                write,
                 Some(&s.cache),
             )
         };
@@ -426,20 +919,24 @@ struct Download {
 
 async fn browser_download(
     State(s): State<Shared>,
+    Extension(From(ip)): Extension<From>,
     Form(body): Form<Download>,
 ) -> Result<Response, Failure> {
-    if !bool::from(s.token.as_bytes().ct_eq(body.key.as_bytes())) {
-        return Err(DENIED);
+    let key = Secret::from(body.key);
+    let caller = authorize(&s, &key, ip)?;
+    if caller.role == Role::Drop {
+        return Err(SEND_ONLY);
     }
-    stream(s, body.path, HeaderMap::new()).await
+    stream(s, caller, body.path, HeaderMap::new()).await
 }
 
 async fn download(
     State(s): State<Shared>,
+    Extension(caller): Extension<Caller>,
     Query(q): Query<Params>,
     headers: HeaderMap,
 ) -> Result<Response, Failure> {
-    stream(s, q.path, headers).await
+    stream(s, caller, q.path, headers).await
 }
 
 /// Open a file below the share through the directory capability.
@@ -542,10 +1039,10 @@ fn pump(
     count: u64,
     stamp: Stamp,
     mut send: impl FnMut(io::Result<Bytes>) -> bool,
-) {
+) -> bool {
     if let Err(e) = file.seek(SeekFrom::Start(start)) {
         send(Err(e));
-        return;
+        return false;
     }
     let mut left = count;
     let mut held: Option<Bytes> = None;
@@ -557,13 +1054,13 @@ fn pump(
                     io::ErrorKind::UnexpectedEof,
                     "file shrank during download",
                 )));
-                return;
+                return false;
             }
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 send(Err(e));
-                return;
+                return false;
             }
         };
         buf.truncate(n);
@@ -571,19 +1068,26 @@ fn pump(
         if let Some(previous) = held.replace(Bytes::from(buf))
             && !send(Ok(previous))
         {
-            return;
+            return false;
         }
     }
     if !file.metadata().is_ok_and(|m| Stamp::of(&m) == stamp) {
         send(Err(io::Error::other("file changed during download")));
-        return;
+        return false;
     }
-    if let Some(last) = held {
-        send(Ok(last));
-    }
+    held.is_none_or(|last| send(Ok(last)))
 }
 
-async fn stream(s: Shared, path: String, headers: HeaderMap) -> Result<Response, Failure> {
+async fn stream(
+    s: Shared,
+    caller: Caller,
+    path: String,
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    if caller.path.as_ref().is_some_and(|only| *only != path) {
+        return Err(ONE_FILE);
+    }
+    let share = s.clone();
     let (file, stamp, hash, path) = blocking(move || {
         let (mut file, stamp) = open(&s, &path)?;
         let hash = digest(&s, &path, &mut file, &stamp);
@@ -627,12 +1131,23 @@ async fn stream(s: Shared, path: String, headers: HeaderMap) -> Result<Response,
                 .unwrap());
         }
     };
-    let name = utf8_percent_encode(path.rsplit('/').next().unwrap(), NON_ALPHANUMERIC);
+    let name = utf8_percent_encode(path.rsplit('/').next().unwrap(), NON_ALPHANUMERIC).to_string();
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     spawn_blocking(move || {
-        pump(file, start, count, stamp, |item| {
+        let whole = pump(file, start, count, stamp, |item| {
             tx.blocking_send(item).is_ok()
-        })
+        });
+        // A delta download asks for many small ranges; only the one that
+        // reaches the end counts as a download.
+        if !whole || start + count != len {
+            return;
+        }
+        share.note(caller.ip, &caller.name, "download", &path, Some(count));
+        if caller.once
+            && let Err(e) = share.access.revoke(&caller.name)
+        {
+            eprintln!("Could not end a one-time link: {e:#}");
+        }
     });
     Ok(response
         .header(
@@ -778,6 +1293,8 @@ fn lock_entry(map: &LockMap, rel: &str) -> (String, Arc<tokio::sync::Mutex<()>>)
 
 enum Precondition {
     New,
+    /// Keep both when the name is taken; the hash spots a file sent twice.
+    Beside(Option<String>),
     Hash(String),
     Verified(Stamp),
 }
@@ -787,11 +1304,16 @@ async fn publish(
     rel: String,
     tmp: files::Staged,
     precondition: Precondition,
-) -> Result<(), Failure> {
+) -> Result<String, Failure> {
     // Hash the destination outside the lock; only its identity is re-checked
     // while holding it.
+    let mut beside = None;
     let expected = match precondition {
         Precondition::New => None,
+        Precondition::Beside(hash) => {
+            beside = Some(hash);
+            None
+        }
         Precondition::Verified(stamp) => Some(stamp),
         Precondition::Hash(old) => {
             let (s, rel) = (s.clone(), rel.clone());
@@ -810,11 +1332,19 @@ async fn publish(
         let _guard = guard;
         files::resolve(&s.root, &rel).map_err(|_| INVALID)?;
         let at = files::Anchor::new(&s.dir, &rel, false).map_err(|_| INVALID)?;
-        at.commit(tmp, expected.as_ref())
-            .map_err(|e| match e.downcast_ref::<CommitError>() {
-                Some(CommitError::Busy) => IN_USE,
-                _ => CONFLICT,
-            })
+        let refused = |e: anyhow::Error| match e.downcast_ref::<CommitError>() {
+            Some(CommitError::Busy) => IN_USE,
+            _ => CONFLICT,
+        };
+        if let Some(hash) = beside {
+            let name = at.commit_beside(tmp, hash.as_deref()).map_err(refused)?;
+            return Ok(match rel.rsplit_once('/') {
+                Some((folder, _)) => format!("{folder}/{name}"),
+                None => name,
+            });
+        }
+        at.commit(tmp, expected.as_ref()).map_err(refused)?;
+        Ok(rel)
     })
     .await
 }
@@ -843,22 +1373,28 @@ fn part_name(rel: &str, hash: &str) -> String {
     format!(".jalantol-up-{}.part", &key[..16])
 }
 
-fn writable(s: &Share) -> Result<(), Failure> {
-    if s.write { Ok(()) } else { Err(READ_ONLY) }
-}
-
 /// Validate the destination and check free space before accepting a body.
 /// Everything after this runs relative to the returned folder handle.
-async fn prepare(s: &Shared, q: &Params, incoming: u64) -> Result<files::Anchor, Failure> {
-    let (s, rel, replace) = (s.clone(), q.path.clone(), q.old.is_some());
+async fn prepare(
+    s: &Shared,
+    caller: &Caller,
+    q: &Params,
+    incoming: u64,
+) -> Result<files::Anchor, Failure> {
+    let (s, rel, replace, keep) = (s.clone(), q.path.clone(), q.old.is_some(), q.keep);
+    let reserve = if caller.role == Role::Drop {
+        INBOX_RESERVE
+    } else {
+        1 << 20
+    };
     blocking(move || {
         let dest = files::resolve(&s.root, &rel).map_err(|_| INVALID)?;
         let at = files::Anchor::new(&s.dir, &rel, true).map_err(|_| INVALID)?;
         let exists = at.exists().map_err(|_| IO_ERROR)?;
-        if exists != replace {
+        if exists != replace && !(exists && keep) {
             return Err(CONFLICT);
         }
-        if space_for(&dest) < incoming.saturating_add(1 << 20) {
+        if space_for(&dest) < incoming.saturating_add(reserve) {
             return Err(NO_SPACE);
         }
         Ok(at)
@@ -872,8 +1408,7 @@ struct Offset {
 }
 
 async fn resume(State(s): State<Shared>, Query(q): Query<Params>) -> Result<Json<Offset>, Failure> {
-    writable(&s)?;
-    let hash = q.hash.ok_or(INVALID)?;
+    let hash = q.stream.or(q.hash).ok_or(INVALID)?;
     blocking(move || {
         files::resolve(&s.root, &q.path).map_err(|_| INVALID)?;
         let part = part_name(&q.path, &hash);
@@ -887,71 +1422,169 @@ async fn resume(State(s): State<Shared>, Query(q): Query<Params>) -> Result<Json
     .map(Json)
 }
 
+/// The answer to a finished upload. Someone who can only add files is not told
+/// the name theirs got: that would say which names are taken.
+fn saved(caller: &Caller, path: &str) -> Response {
+    let mut response = Response::builder().status(StatusCode::CREATED);
+    if caller.role == Role::Write {
+        response = response.header(
+            "x-jalantol-saved",
+            utf8_percent_encode(path, NON_ALPHANUMERIC).to_string(),
+        );
+    }
+    response.body(Body::empty()).unwrap()
+}
+
 async fn upload(
     State(s): State<Shared>,
-    Query(q): Query<Params>,
+    Extension(caller): Extension<Caller>,
+    Query(mut q): Query<Params>,
     headers: HeaderMap,
     body: Body,
-) -> Result<StatusCode, Failure> {
-    writable(&s)?;
+) -> Result<Response, Failure> {
+    if caller.role == Role::Drop {
+        if q.old.is_some() {
+            return Err(SEND_ONLY);
+        }
+        q.keep = true;
+    }
     let _permit = s.uploads.clone().try_acquire_owned().map_err(|_| BUSY)?;
-    let size = declared(&headers)?;
+    let mut size = declared(&headers)?;
+    let streamed = q.stream.is_some();
+    if streamed {
+        size = size
+            .checked_sub(TRAILER)
+            .ok_or((StatusCode::BAD_REQUEST, "Missing checksum"))?;
+    }
+    let total = q.size.unwrap_or(size);
+    let paid = toll(&s, &caller, q.offer.as_deref(), total)?;
     let mut incoming = Incoming::new(body, s.idle);
-    if let Some(offset) = q.offset {
-        let hash = q.hash.clone().ok_or(INVALID)?;
-        if q.size != Some(offset.saturating_add(size)) {
+    let (tmp, hash) = if q.offset.is_some() {
+        receive_part(&s, &caller, &q, &mut incoming, size).await?
+    } else {
+        receive_whole(&s, &caller, &q, &mut incoming, size).await?
+    };
+    let precondition = match q.old {
+        Some(old) => Precondition::Hash(old),
+        None if q.keep => Precondition::Beside(hash),
+        None => Precondition::New,
+    };
+    let path = publish(&s, q.path, tmp, precondition).await?;
+    paid.arrived();
+    s.arrived(&caller, &path, total);
+    Ok(saved(&caller, &path))
+}
+
+/// Reads the checksum that ends a streamed upload and compares it with what arrived.
+async fn trailer(incoming: &mut Incoming, digest: Sha256) -> Result<String, Failure> {
+    let sent = incoming.take(TRAILER as usize).await?;
+    let hash = hex::encode(digest.finalize());
+    // A sender whose file changed while it was read sends a checksum that
+    // cannot match.
+    if sent != hash.as_bytes() {
+        return Err(CHANGED);
+    }
+    Ok(hash)
+}
+
+/// Continues a resumable upload in its part file and returns it once complete.
+async fn receive_part(
+    s: &Shared,
+    caller: &Caller,
+    q: &Params,
+    incoming: &mut Incoming,
+    size: u64,
+) -> Result<(files::Staged, Option<String>), Failure> {
+    let offset = q.offset.unwrap_or(0);
+    let token = q.stream.clone().or(q.hash.clone()).ok_or(INVALID)?;
+    if q.size != Some(offset.saturating_add(size)) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Resumable uploads need matching size and offset",
+        ));
+    }
+    let at = Arc::new(prepare(s, caller, q, size).await?);
+    let part = part_name(&q.path, &token);
+    // Two writers appending to one part file would corrupt it.
+    // The sender of a broken connection often returns before the host noticed
+    // the break, so wait for it a moment, then ask to retry.
+    let lock = format!("\0{}\0{part}", q.path);
+    let since = Instant::now();
+    let _writing = loop {
+        if let Some(held) = try_lock_path(&s.locks, &lock) {
+            break held;
+        }
+        if since.elapsed() > Duration::from_secs(3) {
+            return Err((StatusCode::LOCKED, "This upload is already in progress"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    // An open part file is never swept, however long the upload runs.
+    let _live = files::Live::new(&part);
+    let (target, name) = (at.clone(), part.clone());
+    let streamed = q.stream.is_some();
+    let (file, digest) = blocking(move || {
+        let mut file = target.part(&name).map_err(|_| IO_ERROR)?;
+        let have = file.metadata().map_err(|_| IO_ERROR)?.len();
+        if have < offset {
             return Err((
-                StatusCode::BAD_REQUEST,
-                "Resumable uploads need matching size and offset",
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "Upload offset is ahead of the host",
             ));
         }
-        let at = Arc::new(prepare(&s, &q, size).await?);
-        let part = part_name(&q.path, &hash);
-        // Two writers appending to one part file would corrupt it.
-        let _writing = try_lock_path(&s.locks, &format!("\0{}\0{part}", q.path))
-            .ok_or((StatusCode::CONFLICT, "This upload is already in progress"))?;
-        // An open part file is never swept, however long the upload runs.
-        let _live = files::Live::new(&part);
-        let (target, name) = (at.clone(), part.clone());
-        let file = blocking(move || {
-            let file = target.part(&name).map_err(|_| IO_ERROR)?;
-            let have = file.metadata().map_err(|_| IO_ERROR)?.len();
-            if have < offset {
-                return Err((
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    "Upload offset is ahead of the host",
-                ));
+        file.set_len(offset).map_err(|_| IO_ERROR)?;
+        // A streamed upload is hashed as it arrives, after what is here already.
+        let digest = if streamed {
+            Some(files::digest_of(&mut file).map_err(|_| IO_ERROR)?)
+        } else {
+            None
+        };
+        file.seek(SeekFrom::Start(offset)).map_err(|_| IO_ERROR)?;
+        Ok((file, digest))
+    })
+    .await?;
+    let mut digest = digest;
+    let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, tokio::fs::File::from_std(file));
+    let received = incoming.copy(size, &mut writer, digest.as_mut()).await;
+    // Keep what arrived, so the client can continue from here.
+    let flushed = writer.flush().await;
+    let _ = writer.get_ref().sync_data().await;
+    drop(writer);
+    received?;
+    flushed.map_err(|_| IO_ERROR)?;
+    let hash = match digest {
+        Some(digest) => match trailer(incoming, digest).await {
+            Ok(hash) => Some(hash),
+            Err(e) => {
+                // These bytes can never become the file: start over next time.
+                if e == CHANGED {
+                    let _ = at.adopt(&part);
+                }
+                return Err(e);
             }
-            file.set_len(offset).map_err(|_| IO_ERROR)?;
-            Ok(file)
-        })
-        .await?;
-        let mut file = tokio::fs::File::from_std(file);
-        file.seek(SeekFrom::Start(offset))
-            .await
-            .map_err(|_| IO_ERROR)?;
-        let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, file);
-        let received = incoming.copy(size, &mut writer, None).await;
-        // Keep what arrived, so the client can continue from here.
-        let flushed = writer.flush().await;
-        let _ = writer.get_ref().sync_data().await;
-        drop(writer);
-        received?;
-        flushed.map_err(|_| IO_ERROR)?;
-        incoming.finish().await?;
-        let tmp = blocking(move || {
-            let tmp = at.adopt(&part).map_err(|_| IO_ERROR)?;
-            if tmp.hash().ok().as_deref() != Some(hash.as_str()) {
-                return Err(CHANGED);
-            }
-            Ok(tmp)
-        })
-        .await?;
-        let precondition = q.old.map_or(Precondition::New, Precondition::Hash);
-        publish(&s, q.path, tmp, precondition).await?;
-        return Ok(StatusCode::CREATED);
-    }
-    let at = prepare(&s, &q, size).await?;
+        },
+        None => None,
+    };
+    incoming.finish().await?;
+    blocking(move || {
+        let tmp = at.adopt(&part).map_err(|_| IO_ERROR)?;
+        match hash {
+            Some(hash) => Ok((tmp, Some(hash))),
+            None if tmp.hash().ok().as_deref() == Some(token.as_str()) => Ok((tmp, Some(token))),
+            None => Err(CHANGED),
+        }
+    })
+    .await
+}
+
+async fn receive_whole(
+    s: &Shared,
+    caller: &Caller,
+    q: &Params,
+    incoming: &mut Incoming,
+    size: u64,
+) -> Result<(files::Staged, Option<String>), Failure> {
+    let at = prepare(s, caller, q, size).await?;
     let tmp = blocking(move || {
         let tmp = at.stage().map_err(|_| IO_ERROR)?;
         let _ = fs2::FileExt::allocate(tmp.as_file(), size);
@@ -961,25 +1594,131 @@ async fn upload(
     let file = tokio::fs::File::from_std(tmp.reopen().map_err(|_| IO_ERROR)?);
     let mut writer = tokio::io::BufWriter::with_capacity(1 << 20, file);
     let mut digest = Sha256::new();
-    let mut count = 0;
-    while let Some(chunk) = incoming.next().await? {
-        count += chunk.len() as u64;
-        if count > size {
-            return Err(TOO_LARGE);
+    let hashing = q.stream.is_some() || q.hash.is_some() || q.keep;
+    incoming
+        .copy(size, &mut writer, hashing.then_some(&mut digest))
+        .await?;
+    let hash = if q.stream.is_some() {
+        Some(trailer(incoming, digest).await?)
+    } else {
+        let hash = hashing.then(|| hex::encode(digest.finalize()));
+        if q.hash.is_some() && q.hash != hash {
+            return Err(CHANGED);
         }
-        if q.hash.is_some() {
-            digest.update(&chunk)
+        hash
+    };
+    incoming.finish().await?;
+    writer.flush().await.map_err(|_| IO_ERROR)?;
+    Ok((tmp, hash))
+}
+
+/// One file of a [`batch`], ahead of its bytes.
+#[derive(Serialize, Deserialize)]
+pub struct Item {
+    pub path: String,
+    pub size: u64,
+    pub hash: String,
+}
+
+/// What became of one file of a batch: empty when it arrived.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Outcome {
+    pub status: u16,
+    pub error: String,
+}
+
+/// Many small files in one request, so a folder of them does not wait for a
+/// round trip and a disk flush each. Body, per file: 4-byte big-endian length,
+/// JSON [`Item`], the bytes. Each file succeeds or fails on its own.
+async fn batch(
+    State(s): State<Shared>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<Params>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<Vec<Outcome>>, Failure> {
+    let bad = (StatusCode::BAD_REQUEST, "Invalid batch");
+    let _permit = s.uploads.clone().try_acquire_owned().map_err(|_| BUSY)?;
+    let mut left = declared(&headers)?;
+    let mut incoming = Incoming::new(body, s.idle);
+    let keep = q.keep || caller.role == Role::Drop;
+    let writers = Arc::new(Semaphore::new(BATCH_WRITERS));
+    let mut tasks = vec![];
+    while left > 0 {
+        if tasks.len() >= BATCH_FILES {
+            return Err(bad);
         }
-        writer.write_all(&chunk).await.map_err(|_| IO_ERROR)?;
+        let head = incoming.take(4).await?;
+        let n = u32::from_be_bytes(head.try_into().unwrap()) as usize;
+        if n > 64 << 10 {
+            return Err(bad);
+        }
+        let item: Item = serde_json::from_slice(&incoming.take(n).await?).map_err(|_| bad)?;
+        if item.size > BATCH_FILE {
+            return Err(bad);
+        }
+        left = left.checked_sub(4 + n as u64 + item.size).ok_or(bad)?;
+        // Waits here while the disk is behind, so memory stays bounded.
+        let writing = writers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| IO_ERROR)?;
+        let data = incoming.take(item.size as usize).await?;
+        let (s, caller, offer) = (s.clone(), caller.clone(), q.offer.clone());
+        tasks.push(tokio::spawn(async move {
+            let _writing = writing;
+            take_item(&s, &caller, offer.as_deref(), item, data, keep).await
+        }));
     }
-    if count != size || q.hash.is_some_and(|h| h != hex::encode(digest.finalize())) {
+    incoming.finish().await?;
+    let mut done = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        done.push(match task.await.map_err(|_| IO_ERROR)? {
+            Ok(()) => Outcome::default(),
+            Err((status, error)) => Outcome {
+                status: status.as_u16(),
+                error: error.into(),
+            },
+        });
+    }
+    Ok(Json(done))
+}
+
+async fn take_item(
+    s: &Shared,
+    caller: &Caller,
+    offer: Option<&str>,
+    item: Item,
+    data: Vec<u8>,
+    keep: bool,
+) -> Result<(), Failure> {
+    if hex::encode(Sha256::digest(&data)) != item.hash {
         return Err(CHANGED);
     }
-    writer.flush().await.map_err(|_| IO_ERROR)?;
-    drop(writer);
-    let precondition = q.old.map_or(Precondition::New, Precondition::Hash);
-    publish(&s, q.path, tmp, precondition).await?;
-    Ok(StatusCode::CREATED)
+    let paid = toll(s, caller, offer, item.size)?;
+    let q = Params {
+        path: item.path,
+        keep,
+        ..Params::default()
+    };
+    let at = prepare(s, caller, &q, item.size).await?;
+    let tmp = blocking(move || {
+        let tmp = at.stage().map_err(|_| IO_ERROR)?;
+        tmp.as_file().write_all(&data).map_err(|_| IO_ERROR)?;
+        Ok(tmp)
+    })
+    .await?;
+    let how = if keep {
+        Precondition::Beside(Some(item.hash))
+    } else {
+        Precondition::New
+    };
+    let path = publish(s, q.path, tmp, how).await?;
+    paid.arrived();
+    s.arrived(caller, &path, item.size);
+    Ok(())
 }
 
 async fn chunk_list(
@@ -1030,11 +1769,11 @@ pub struct Recipe {
 
 async fn delta(
     State(s): State<Shared>,
+    Extension(caller): Extension<Caller>,
     Query(q): Query<Params>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<StatusCode, Failure> {
-    writable(&s)?;
     let _permit = s.uploads.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let bad = (StatusCode::BAD_REQUEST, "Invalid delta");
     let (Some(hash), Some(old), Some(size)) = (q.hash.clone(), q.old.clone(), q.size) else {
@@ -1062,7 +1801,7 @@ async fn delta(
     if total != size || data.saturating_add(4 + n as u64) != length {
         return Err(bad);
     }
-    let at = prepare(&s, &q, size).await?;
+    let at = prepare(&s, &caller, &q, size).await?;
     let (s2, rel) = (s.clone(), q.path.clone());
     let (old_file, stamp, tmp) = blocking(move || {
         let (file, stamp) = open(&s2, &rel)?;
@@ -1118,7 +1857,8 @@ async fn delta(
         Ok(tmp)
     })
     .await?;
-    publish(&s, q.path, tmp, Precondition::Verified(stamp)).await?;
+    let path = publish(&s, q.path, tmp, Precondition::Verified(stamp)).await?;
+    s.arrived(&caller, &path, size);
     Ok(StatusCode::CREATED)
 }
 
@@ -1237,9 +1977,17 @@ mod tests {
         let server = tokio::spawn(serve(
             root.clone(),
             listener,
-            "k".into(),
-            false,
-            true,
+            Options {
+                token: "k".into(),
+                fixed: false,
+                write: true,
+                inbox: false,
+                ask: false,
+                qr: false,
+                desk: Desk::None,
+                access: Access::none(),
+                answers: None,
+            },
             Arc::new(AtomicBool::new(false)),
             async {
                 let _ = stopped.await;
@@ -1273,6 +2021,26 @@ mod tests {
             "helloworld"
         );
         assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    }
+
+    #[test]
+    fn connections_are_limited_per_address_and_in_total() {
+        let open = Arc::new(Connections::default());
+        let ip = |n: u8| IpAddr::from([100, 64, 0, n]);
+        let mut held: Vec<Slot> = (0..MAX_PER_ADDRESS)
+            .map(|_| Connections::admit(&open, ip(1)).unwrap())
+            .collect();
+        assert!(Connections::admit(&open, ip(1)).is_none());
+        // Another device still gets in, until the share is full.
+        for n in 2..=4 {
+            held.extend((0..MAX_PER_ADDRESS).map(|_| Connections::admit(&open, ip(n)).unwrap()));
+        }
+        assert_eq!(held.len(), MAX_CONNECTIONS);
+        assert!(Connections::admit(&open, ip(5)).is_none());
+        held.pop();
+        assert!(Connections::admit(&open, ip(5)).is_some());
+        drop(held);
+        assert!(open.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

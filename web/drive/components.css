@@ -57,7 +57,7 @@ button:disabled {
 }
 
 /* Input */
-input:not([type="checkbox"], [type="file"]),
+input:not([type="checkbox"], [type="radio"], [type="file"]),
 select {
   min-height: var(--control);
   padding: 8px 12px;
@@ -155,4 +155,18 @@ dialog::backdrop {
   * {
     transition: none !important;
   }
+}
+
+/* The language switch, added by lang.js. */
+#lang {
+  min-height: 0;
+  padding: 4px 10px;
+  border: 0;
+  background: none;
+  color: var(--hint);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+#lang:hover {
+  color: var(--ink);
 }

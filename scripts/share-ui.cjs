@@ -1,0 +1,87 @@
+// The share page in a real browser: a folder, a one-file link, an inbox and the
+// Indonesian texts. Usage: node scripts/share-ui.cjs target/release/jalantol
+const assert = require("node:assert/strict"),
+  fs = require("node:fs"),
+  os = require("node:os"),
+  path = require("node:path");
+const { spawn, execFileSync } = require("node:child_process");
+const { chromium } = require(process.env.PLAYWRIGHT_CORE || "playwright-core");
+const bin = path.resolve(process.argv[2]);
+(async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "jalantol-page-")), dir = path.join(root, "share");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "hello.txt"), "hello");
+  // Named like a text of the page: a translation must leave it alone.
+  fs.mkdirSync(path.join(dir, "Read"));
+  const env = { ...process.env, JALANTOL_STATE_DIR: path.join(root, "state"), JALANTOL_CACHE_DIR: path.join(root, "cache") };
+  delete env.JALANTOL_TOKEN;
+  const kids = [], errors = [];
+  const start = (...args) => new Promise((ok, no) => {
+    const p = spawn(bin, ["serve", dir, "--port", "0", ...args], { env });
+    kids.push(p);
+    let out = "";
+    p.stdout.on("data", (d) => {
+      out += d;
+      if (/Press Ctrl/.test(out)) ok({ p, url: out.match(/Open: (\S+)/)[1], key: out.match(/Access key: (\S+)/)[1] });
+    });
+    p.stderr.on("data", (d) => (out += d));
+    p.on("exit", () => no(Error(out)));
+  });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
+  const open = async (url, locale = "en-US") => {
+    const page = await (await browser.newContext({ locale })).newPage();
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.setDefaultTimeout(8000);
+    await page.goto(url);
+    return page;
+  };
+  try {
+    const share = await start("--write");
+    const folder = await open(share.url + "#k=" + share.key);
+    await folder.getByText("hello.txt").first().waitFor();
+    assert(!folder.url().includes(share.key), "the key stays in the address");
+
+    // Indonesian by the browser's language; names stay as they are.
+    const local = await open(share.url, "id-ID");
+    await local.getByText("Buka folder bersama").waitFor();
+    await local.fill("#key", share.key);
+    await local.keyboard.press("Enter");
+    await local.locator(".row", { hasText: "hello.txt" }).waitFor();
+    assert.equal(await local.locator(".row span", { hasText: "Read" }).textContent(), "Read");
+    await local.getByText("2 item", { exact: true }).waitFor();
+    assert.equal(await local.getAttribute("#filter", "placeholder"), "Cari di folder ini");
+    await local.click("#lang");
+    await local.getByText("Upload files").waitFor();
+
+    const made = execFileSync(bin, ["link", dir, "hello.txt", "--once"], { env }).toString();
+    const link = await open(made.match(/http:\S+/)[0]);
+    await link.waitForSelector("#link:not([hidden])");
+    assert.equal(await link.textContent("#linkName"), "hello.txt");
+    const [file] = await Promise.all([link.waitForEvent("download"), link.click("#linkGet")]);
+    assert.equal(fs.readFileSync(await file.path(), "utf8"), "hello");
+    const again = await open(made.match(/http:\S+/)[0]);
+    await again.waitForSelector("#gate:not([hidden]) #error:not(:empty)");
+    share.p.kill();
+    await new Promise((r) => share.p.on("exit", r));
+
+    const inbox = await start("--inbox");
+    const drop = await open(inbox.url + "#k=" + inbox.key);
+    await drop.waitForSelector("#inboxNote:not([hidden])");
+    assert(await drop.locator("#files").isHidden());
+    const upload = { name: "hello.txt", mimeType: "text/plain", buffer: Buffer.from("second") };
+    await drop.setInputFiles("input[type=file]", upload);
+    await drop.getByText(/Uploaded 1 of 1/).waitFor();
+    // The name was taken: both files are kept.
+    assert.equal(fs.readFileSync(path.join(dir, "hello.txt"), "utf8"), "hello");
+    assert.equal(fs.readFileSync(path.join(dir, "hello (2).txt"), "utf8"), "second");
+    assert.deepEqual(errors, []);
+    console.log("Share page flow passed");
+  } catch (e) {
+    console.error("Share page flow failed: " + (e?.stack || e), errors);
+    process.exitCode = 1;
+  } finally {
+    kids.forEach((k) => k.kill());
+    await browser.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+})();

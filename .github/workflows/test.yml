@@ -51,6 +51,12 @@ jobs:
           binary=$(cargo +stable test --locked --features tray --no-run --message-format=json | jq -r 'select(.target.name=="jalantol" and .profile.test and .executable != null) | .executable' | head -1)
           node scripts/drive-ui.cjs "$binary"
       - run: cargo +stable build --locked --release ${{ !matrix.headless && matrix.flags || '' }}
+      - if: matrix.os == 'ubuntu-24.04'
+        run: |
+          python3 scripts/check-lang.py
+          node scripts/share-ui.cjs target/release/jalantol
+          # Random and damaged requests; the test itself runs for 3 seconds.
+          JALANTOL_FUZZ_SECONDS=120 cargo +stable test --locked --features tray --test fuzz -- --nocapture
       # service install, a restart, SIGTERM, key save and a --schedule timer,
       # with the runner's real systemd user manager.
       - if: runner.os == 'Linux'

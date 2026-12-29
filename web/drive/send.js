@@ -1,0 +1,246 @@
+"use strict";
+const el = id => document.getElementById(id);
+const invoke = window.__TAURI__.core.invoke;
+let paths = [], chosen = {}, survey = null, devices = [], busy = false, looked = 0;
+
+const size = n => {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
+  return (i && n < 100 ? n.toFixed(1) : Math.round(n)) + " " + units[i];
+};
+const tr = window.jtSay || (text => text);
+const base = path => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
+const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+function time(seconds) {
+  if (seconds < 60) return "less than a minute left";
+  const minutes = Math.round(seconds / 60);
+  return minutes < 90 ? plural(minutes, "minute") + " left" : plural(Math.round(minutes / 60), "hour") + " left";
+}
+function make(tag, text, name) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (name) e.className = name;
+  if (name === "name") e.translate = false;
+  return e;
+}
+const list = (node, items) => {
+  node.replaceChildren(...items.slice(0, 5).map(t => make("li", t)));
+  if (items.length > 5) node.append(make("li", tr("and " + (items.length - 5) + " more")));
+};
+async function task(text, run) {
+  if (busy) return;
+  busy = true;
+  el("message").textContent = text;
+  ready();
+  try { const said = await run(); el("message").textContent = said || ""; }
+  catch (e) { el("message").textContent = String(e); }
+  finally { busy = false; ready(); }
+}
+
+/* What is selected. */
+const blocked = () => busy || !survey || !survey.files || (survey.secrets.length > 0 && !el("allowSecrets").checked)
+  || (el("cleanPhotos").checked && survey.uncleanable.length > 0);
+function ready() {
+  document.querySelectorAll("#what button,#more button,#footer button").forEach(b => (b.disabled = busy));
+  document.querySelectorAll(".device,#saveKey").forEach(b => (b.disabled = blocked()));
+}
+async function select(next, tell = true) {
+  paths = [...new Set(next)];
+  survey = null;
+  if (tell) await invoke("send_choose", { paths });
+  chosen = await invoke("send_selection");
+  el("allowSecrets").checked = el("cleanPhotos").checked = false;
+  el("secrets").hidden = el("photos").hidden = el("output").hidden = el("syncForm").hidden = true;
+  el("clear").hidden = el("where").hidden = el("names").hidden = !paths.length;
+  // A name stays as it is; "2 items" is text.
+  el("title").translate = paths.length !== 1;
+  el("title").textContent = paths.length === 1 ? base(paths[0]) : paths.length ? plural(paths.length, "item") : "Send files";
+  el("summary").textContent = paths.length ? "Counting files…" : "Drop files or folders here, or choose them.";
+  list(el("names"), paths.length > 1 ? paths.map(base) : []);
+  const one = paths.length === 1;
+  el("backup").hidden = el("versions").hidden = chosen.backup === null;
+  el("versions").hidden ||= chosen.folder;
+  el("driveNote").hidden = !(chosen.drive && one && chosen.backup === null);
+  el("shareIt").hidden = el("syncIt").hidden = !(one && chosen.folder);
+  el("linkIt").hidden = !(one && !chosen.folder);
+  el("hash").hidden = one && chosen.folder;
+  ready();
+  if (!paths.length) return;
+  const seq = ++looked;
+  find();
+  let result;
+  try { result = await invoke("send_survey", { paths }); }
+  catch (e) { if (seq === looked) el("summary").textContent = String(e); return; }
+  if (seq !== looked) return;
+  survey = result;
+  const left = survey.skipped + survey.unreadable.length;
+  el("summary").textContent = survey.files
+    ? plural(survey.files, "file") + ", " + size(survey.bytes) + (left ? ". " + left + " hidden, linked or unreadable not included" : "")
+    : "There are no files to send here.";
+  el("secrets").hidden = !survey.secrets.length;
+  list(el("secretNames"), survey.secrets.map(([path, why]) => path + " (" + why + ")"));
+  el("photos").hidden = !(survey.photos || survey.uncleanable.length);
+  photoNote();
+  ready();
+}
+function photoNote() {
+  const rest = survey?.uncleanable || [];
+  el("photoNote").textContent = el("cleanPhotos").checked && rest.length
+    ? "Jalantol cannot clean " + rest.slice(0, 3).map(base).join(", ") + (rest.length > 3 ? " and " + (rest.length - 3) + " more" : "")
+      + ". Leave these out, or turn this off."
+    : "Your originals stay as they are.";
+}
+el("allowSecrets").onchange = ready;
+el("cleanPhotos").onchange = () => { photoNote(); ready(); };
+el("addFiles").onclick = () => task("", async () => { const more = await invoke("send_browse", { folder: false }); if (more.length) await select([...paths, ...more]); });
+el("addFolder").onclick = () => task("", async () => { const more = await invoke("send_browse", { folder: true }); if (more.length) await select([...paths, ...more]); });
+el("clear").onclick = () => select([]);
+
+/* Where it goes: devices with a stored key first, then those that are online. */
+async function find() {
+  if (!el("devices").children.length) el("devices").replaceChildren(make("small", "Looking for your devices…"));
+  let problem = "";
+  try { devices = await invoke("send_devices"); }
+  catch (e) { devices = []; problem = String(e); }
+  const known = [];
+  for (const d of devices)
+    for (const port of d.ports) known.push({ host: port === 7433 ? d.name : d.name + ":" + port, name: d.name, online: d.online, port });
+  for (const host of chosen.recent || [])
+    if (!known.some(k => k.host === host)) known.push({ host, name: host, online: null });
+  const rank = k => { const i = (chosen.recent || []).indexOf(k.host); return (k.online === false ? 100 : 0) + (i < 0 ? 50 : i); };
+  known.sort((a, b) => rank(a) - rank(b) || a.host.localeCompare(b.host));
+  const rows = known.map(k => {
+    const row = make("button", undefined, "device");
+    row.append(make("span", undefined, "dot" + (k.online ? " on" : "")), make("span", k.host, "name"),
+      make("span", k.online === false ? "Offline · sends when it is back" : k.online ? "Online" : "", "state"));
+    row.onclick = () => send(k.host);
+    return row;
+  });
+  const strangers = devices.filter(d => d.online && !d.ports.length);
+  for (const d of strangers) {
+    const row = make("button", undefined, "device");
+    row.append(make("span", undefined, "dot on"), make("span", d.name, "name"), make("span", "Needs its access key", "state"));
+    row.onclick = () => { el("other").open = true; el("host").value = d.name; el("key").focus(); };
+    rows.push(row);
+  }
+  if (!rows.length) rows.push(make("small", problem || "No other devices found. Share a folder on the other device first, then enter its address and key below."));
+  el("devices").replaceChildren(...rows);
+  if (!rows.some(r => r.tagName === "BUTTON")) el("other").open = true;
+  el("syncHost").replaceChildren(...known.map(k => new Option(k.host, k.host)));
+  ready();
+}
+const send = host => task("Preparing…", async () => {
+  await invoke("send_start", { options: { host, paths, clean: el("cleanPhotos").checked, secrets: el("allowSecrets").checked } });
+  await select([], false);
+  await jobs();
+});
+// A share link holds the address and the key.
+el("host").oninput = () => {
+  const link = el("host").value.trim().match(/^http:\/\/([^/\s#]+)\/#k=([0-9A-Za-z]+)$/);
+  if (!link) return;
+  el("host").value = link[1];
+  el("key").value = link[2];
+};
+el("saveKey").onclick = () => {
+  const host = el("host").value.trim(), key = el("key").value.trim();
+  if (!host || !key) { el("message").textContent = "Enter the device and its access key."; return; }
+  let saved = false;
+  task("Checking the key…", async () => {
+    await invoke("send_save_key", { host, key });
+    el("key").value = "";
+    saved = true;
+  }).then(() => saved && send(host));
+};
+
+/* The other actions. */
+el("backup").onclick = () => task("", () => invoke("open_page", { page: "index.html#source=" + encodeURIComponent(chosen.backup) }));
+el("versions").onclick = () => task("", () => invoke("open_page", { page: "index.html#find=" + encodeURIComponent(chosen.backup) }));
+el("shareIt").onclick = () => task("", () => invoke("open_page", { page: "share.html#folder=" + encodeURIComponent(paths[0]) }));
+el("linkIt").onclick = () => task("", () => invoke("open_page", { page: "share.html#link=" + encodeURIComponent(paths[0]) }));
+el("hash").onclick = () => task("Reading the files…", async () => {
+  el("output").textContent = (await invoke("send_hash", { paths })).trim();
+  el("output").hidden = false;
+});
+el("syncIt").onclick = () => {
+  el("syncForm").hidden = !el("syncForm").hidden;
+  if (!el("syncHost").options.length) el("message").textContent = "Save the key of a device first.";
+};
+el("syncStart").onclick = () => task("Setting up the sync…", async () => {
+  if (!el("syncHost").value) throw "Save the key of a device first.";
+  el("output").textContent = (await invoke("send_schedule", { host: el("syncHost").value, folder: paths[0], every: el("syncEvery").value })).trim();
+  el("output").hidden = false;
+});
+
+/* Transfers. Rows are kept between updates, so buttons stay under the pointer. */
+const rows = new Map();
+const says = {
+  asking: () => "Waiting for someone on the other device to accept",
+  queued: () => "Starts soon",
+  away: () => "Waiting for the device to be back",
+  paused: () => "Paused",
+  stopped: j => j.why,
+  done: j => "Sent " + plural(j.files, "file") + ", " + size(j.bytes),
+  sending: j => size(j.done) + " of " + size(j.bytes) + (j.speed ? " · " + size(j.speed) + "/s · " + time((j.bytes - j.done) / j.speed) : ""),
+};
+function row(job) {
+  let r = rows.get(job.id);
+  if (!r) {
+    r = { box: make("div", undefined, "job"), name: make("span", "", "name"), act: make("button"), drop: make("button"), bar: make("progress"), note: make("small") };
+    const top = make("div", undefined, "top");
+    top.append(r.name, r.act, r.drop);
+    r.box.append(top, r.bar, r.note);
+    rows.set(job.id, r);
+  }
+  const running = ["sending", "asking", "queued", "away"].includes(job.state), done = job.state === "done";
+  r.name.textContent = job.name + " → " + job.host;
+  r.note.textContent = says[job.state](job);
+  r.bar.hidden = job.state !== "sending";
+  r.bar.max = Math.max(1, job.bytes);
+  r.bar.value = job.done || 0;
+  r.bar.setAttribute("aria-label", job.name);
+  const act = (button, text, cmd) => {
+    if (button.textContent !== text) button.textContent = text;
+    button.onclick = () => invoke(cmd, { id: job.id }).catch(e => (el("message").textContent = String(e))).then(jobs);
+  };
+  r.act.hidden = done && !job.shown;
+  act(r.act, done ? "Show in folder" : running ? "Pause" : "Retry", done ? "send_reveal" : running ? "send_pause" : "send_retry");
+  if (job.state === "paused") r.act.textContent = "Resume";
+  act(r.drop, done ? "Clear" : "Cancel", "send_remove");
+  return r.box;
+}
+async function jobs() {
+  const all = await invoke("send_jobs");
+  el("transfers").hidden = !all.length;
+  const boxes = all.map(row);
+  for (const id of rows.keys()) if (!all.some(j => j.id === id)) rows.delete(id);
+  if (boxes.length !== el("jobs").children.length || boxes.some((b, i) => el("jobs").children[i] !== b)) el("jobs").replaceChildren(...boxes);
+}
+setInterval(() => { if (!document.hidden) jobs().catch(() => {}); }, 1000);
+
+/* The right-click entry. */
+async function menu() {
+  try {
+    const state = await invoke("menu_status");
+    el("menu").checked = state === "installed";
+    el("menuNote").textContent = state === "outdated" ? "The entry opens another copy of Jalantol. Turn it on to use this one." : "";
+  } catch (e) { el("menu").disabled = true; el("menuNote").textContent = String(e); }
+}
+el("menu").onchange = async () => {
+  const enable = el("menu").checked;
+  el("menu").disabled = true;
+  try { const said = await invoke("menu_set", { enable }); await menu(); el("menuNote").textContent = said.trim(); }
+  catch (e) { el("menu").checked = !enable; el("menuNote").textContent = String(e); }
+  finally { el("menu").disabled = false; }
+};
+
+window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
+  el("send").classList.toggle("over", payload.type === "over" || payload.type === "enter");
+  if (payload.type === "drop" && !busy) select([...paths, ...payload.paths]);
+});
+(async () => {
+  menu();
+  jobs().catch(() => {});
+  chosen = await invoke("send_selection");
+  await select(chosen.paths, false);
+})();

@@ -144,13 +144,25 @@ To send files back, stop the host and restart it with `--write`. Use the new key
 
 <p align="center"><em>Local demo at a narrow browser width. On another device, use the host’s Tailscale URL.</em></p>
 
-**Write access applies to the whole share.** Browser uploads and `send` refuse duplicate names, but anyone with the key and network access can replace files through sync. Share a dedicated inbox if you only want to receive files there.
+**Write access applies to the whole share.** Browser uploads and `send` refuse duplicate names, but anyone with the key and network access can replace files through sync. To only receive files, use `--inbox` instead of `--write`: its key can add files but not list, open or replace any. Add `--ask` to accept each new device yourself, and `--qr` to connect a phone without typing the key.
 
 ### Share from the desktop app
 
 Prefer not to use a terminal? From Jalantol 0.8.0, open `jalantol-desktop`, choose **Share a folder**, pick the folder and choose whether your Tailscale devices can reach it and whether they may upload. **Start sharing** shows the address and a fresh access key with **Copy** and **Open** buttons. **Stop sharing**, or **Quit and stop agent** in the tray, lets open transfers finish and makes the key useless. Closing the window keeps the share running: the tray shows it and can stop it after asking first. The computer stays awake while a folder is shared, also on battery; closing a laptop's lid can still put it to sleep. After 15 minutes without input (or the dashboard's own limit when Drive is set up) Jalantol locks: the share page hides the address and key until you unlock with this computer's sign-in, but **Stop sharing** still works. The key is also hidden again whenever the window loses focus. The app remembers the folder and options, never the key, unless you tick **Keep the same access key next time** (0.8.4): then the folder keeps its key in this computer's credential store, so devices that sync on a schedule keep working after the share restarts; untick it to retire that key. It refuses an entire drive and Jalantol's own data folder. On Windows, allow `jalantol.exe` through the firewall on private networks, or other devices cannot connect.
 
 ![The desktop app sharing a folder on Tailscale, with its address, a hidden access key and a Stop sharing button](docs/screenshots/desktop-share.png)
+
+### Send from the right-click menu
+
+Turn on **Show "Send to Jalantol" when I right-click a file** in the desktop app's **Send files** window, or run `jalantol menu install`. It changes only your account.
+
+| System | Where it appears |
+| --- | --- |
+| Ubuntu (Files) | Under **Scripts**. At the top level after `sudo apt install python3-nautilus` and `nautilus -q`. Dolphin and Nemo get an entry too. |
+| Windows | Under **Send to**. On Windows 11, first choose **Show more options** or press Shift+F10. |
+| macOS | Under **Quick Actions**. If it is missing, turn it on in System Settings, Keyboard, Keyboard Shortcuts, Services. |
+
+The window lists your devices: choose one and the files go to the folder it shares. The first time, enter that device's access key or paste its share link. A device that is offline gets the files when it is back, as long as the desktop app runs. The same window can back up to Drive, share the folder, make a link that expires or keep a folder synced. Files that look like private keys or passwords are held back until you confirm them.
 
 ## Google Drive
 
@@ -268,6 +280,8 @@ jalantol get "$PC" "Shot list.csv" ./shots.csv
 jalantol send "$PC" ./preview.jpg "Inbox/preview.jpg"
 ```
 
+`send` also takes folders and several files (`--add`). `--keep-both` keeps both files when a name is taken, `--strip-location` removes location data from photos, and `--later` keeps the files in the outbox when the device cannot be reached.
+
 The CLI prompts for the host key without showing what you type (from 0.8.1; earlier releases echo it). For repeated transfers, you can supply the key through the environment.
 
 <details>
@@ -295,6 +309,22 @@ From 0.8.4, `jalantol key save HOST` asks for the key (hidden), checks it agains
 jalantol key save "$PC"
 jalantol sync "$PC" ~/datasets
 ```
+
+</details>
+
+<details>
+<summary><strong>Give each device its own key, or make a link to one file</strong></summary>
+
+```sh
+jalantol access add ~/Studio tablet --role read --device galaxy-tab --expires 30d
+jalantol access list ~/Studio
+jalantol access log ~/Studio          # who opened, downloaded or sent what
+jalantol access revoke ~/Studio tablet
+
+jalantol link ~/Studio "Shot list.pdf" --expires 1d --once --qr
+```
+
+Roles are `read`, `write` (only while the share runs with `--write`) and `drop` (send files only). Revoking works at once and leaves other keys alone. A link opens only its file, only on your tailnet and only while the folder is shared; it holds a key, so send it like one. The desktop app has the same under **Link to one file** and **Devices and activity**.
 
 </details>
 
@@ -449,7 +479,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-Integration tests run real client and server processes against temporary folders on a random loopback port. `node scripts/drive-ui.cjs <test binary>` drives the Drive dashboard and desktop pages in a headless browser and writes the screenshots used in [docs/drive](docs/drive/README.md).
+Integration tests run real client and server processes against temporary folders on a random loopback port. `node scripts/drive-ui.cjs <test binary>` drives the Drive dashboard and desktop pages in a headless browser and writes the screenshots used in [docs/drive](docs/drive/README.md); `node scripts/share-ui.cjs target/release/jalantol` does the same for the share page. `tests/fuzz.rs` sends damaged requests to a running share for a few seconds, or longer with `JALANTOL_FUZZ_SECONDS`. `python3 scripts/check-lang.py` lists page texts without an Indonesian entry in `web/drive/lang.js`. Exceptions for `cargo audit` are in `.cargo/audit.toml`, each with its reason.
 
 Releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml): push a `vX.Y.Z` tag that matches `Cargo.toml` and it attaches the four platform archives to a draft release.
 

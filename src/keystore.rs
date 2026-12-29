@@ -3,6 +3,7 @@
 //! on Linux without one in files only the account can read, so scheduled syncs
 //! need no key in the environment or in a script.
 
+use crate::harden::Secret;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddrV4;
@@ -26,7 +27,7 @@ fn os_place() -> &'static str {
 
 /// A stored key and where it was found.
 pub struct Stored {
-    pub key: String,
+    pub key: Secret,
     pub place: String,
 }
 
@@ -42,8 +43,8 @@ mod os {
             .with_context(|| format!("open {}", os_place()))
     }
 
-    pub fn lookup(host: &SocketAddrV4) -> Option<String> {
-        entry(host).ok()?.get_password().ok()
+    pub fn lookup(host: &SocketAddrV4) -> Option<Secret> {
+        entry(host).ok()?.get_password().ok().map(Secret::from)
     }
 
     pub fn save(host: &SocketAddrV4, key: &str) -> Result<()> {
@@ -65,7 +66,7 @@ mod os {
 mod os {
     use super::*;
 
-    pub fn lookup(_: &SocketAddrV4) -> Option<String> {
+    pub fn lookup(_: &SocketAddrV4) -> Option<Secret> {
         None
     }
     pub fn save(_: &SocketAddrV4, _: &str) -> Result<()> {
@@ -100,9 +101,9 @@ pub(crate) mod file {
         format!("{} (readable only by you)", dir.display())
     }
 
-    pub fn lookup(dir: &Path, host: &SocketAddrV4) -> Option<String> {
-        let key = fs::read_to_string(path(dir, host)).ok()?;
-        Some(key.trim().to_owned()).filter(|k| !k.is_empty())
+    pub fn lookup(dir: &Path, host: &SocketAddrV4) -> Option<Secret> {
+        let key = Secret::from(fs::read_to_string(path(dir, host)).ok()?);
+        Some(Secret::from(key.trim())).filter(|k| !k.is_empty())
     }
 
     pub fn save(dir: &Path, host: &SocketAddrV4, key: &str) -> Result<()> {
@@ -159,8 +160,9 @@ fn remember(host: &SocketAddrV4, keep: bool) {
     }
 }
 
-/// Every host with a stored key, and where each is kept.
-pub fn list() -> Vec<(SocketAddrV4, Stored)> {
+/// Every host noted as having a stored key. Opens no key, so it never asks to
+/// unlock anything.
+pub fn known() -> Vec<SocketAddrV4> {
     let mut hosts: Vec<String> = index_path().map(|p| read_index(&p)).unwrap_or_default();
     #[cfg(target_os = "linux")]
     if let Some(dir) = file::dir()
@@ -174,9 +176,13 @@ pub fn list() -> Vec<(SocketAddrV4, Stored)> {
     }
     hosts.sort();
     hosts.dedup();
-    hosts
-        .iter()
-        .filter_map(|h| h.parse().ok())
+    hosts.iter().filter_map(|h| h.parse().ok()).collect()
+}
+
+/// Every host with a stored key, and where each is kept.
+pub fn list() -> Vec<(SocketAddrV4, Stored)> {
+    known()
+        .into_iter()
         .filter_map(|h| find(&h).map(|stored| (h, stored)))
         .collect()
 }
@@ -216,7 +222,7 @@ pub fn find(host: &SocketAddrV4) -> Option<Stored> {
 }
 
 /// The key stored for `host`.
-pub fn lookup(host: &SocketAddrV4) -> Option<String> {
+pub fn lookup(host: &SocketAddrV4) -> Option<Secret> {
     find(host).map(|s| s.key)
 }
 
@@ -284,7 +290,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("keys");
         let host = "100.64.0.10:7433".parse().unwrap();
-        assert_eq!(super::file::lookup(&dir, &host), None);
+        assert!(super::file::lookup(&dir, &host).is_none());
         super::file::save(&dir, &host, "fedcba0987654321fedcba0987654321").unwrap();
         assert_eq!(
             super::file::lookup(&dir, &host).as_deref(),

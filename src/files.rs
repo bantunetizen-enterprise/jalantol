@@ -232,6 +232,21 @@ fn hash_reader(reader: &mut impl Read, hint: u64) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// A SHA-256 that has read `file` from its current position to the end, to be
+/// continued with what follows.
+pub fn digest_of(file: &mut impl Read) -> io::Result<Sha256> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(hasher),
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Lowercase hex SHA-256 of an open file from its current position.
 pub fn hash_file(file: &mut File) -> Result<String> {
     let len = file.metadata().map_or(0, |m| m.len());
@@ -1181,6 +1196,47 @@ impl Anchor {
         Ok(())
     }
 
+    /// Publishes `staged` under this name, or under `name (2)`, `name (3)`… when
+    /// it is taken. The same file sent again (`hash` matches) is not kept twice.
+    /// Returns the name it has.
+    pub fn commit_beside(&self, mut staged: Staged, hash: Option<&str>) -> Result<String> {
+        let size = match staged.file.take() {
+            Some(file) => {
+                file.sync_all()?;
+                file.metadata()?.len()
+            }
+            None => bail!("staging file is closed"),
+        };
+        for n in 1..10_000 {
+            let name = beside(&self.name, n);
+            let at = Self {
+                dir: self.dir.try_clone()?,
+                name: name.clone(),
+            };
+            match at.link_new(&staged) {
+                Ok(()) => {
+                    staged.name.clear();
+                    #[cfg(unix)]
+                    let _ = sync_folder(&self.dir);
+                    return Ok(name);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Some(hash) = hash
+                        && self
+                            .metadata(&name)
+                            .is_ok_and(|m| m.is_file() && m.len() == size)
+                        && let Ok(file) = self.dir.open(&name)
+                        && hash_file(&mut file.into_std()).is_ok_and(|h| h == hash)
+                    {
+                        return Ok(name);
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!(CommitError::Exists)
+    }
+
     /// Publishes without replacing: a hard link fails if the name exists. File
     /// systems without hard links fall back to a checked rename, which the
     /// caller's per-path lock keeps from racing with other uploads.
@@ -1197,6 +1253,51 @@ impl Anchor {
             },
         }
     }
+}
+
+/// `report.pdf`, then `report (2).pdf`, `report (3).pdf`…
+pub fn beside(name: &str, n: u32) -> String {
+    if n < 2 {
+        return name.to_owned();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ending)) if !stem.is_empty() => format!("{stem} ({n}).{ending}"),
+        _ => format!("{name} ({n})"),
+    }
+}
+
+/// Marks a file another device sent the way browsers mark downloads, so Windows
+/// and macOS give their usual warning before it runs. Best effort: some file
+/// systems cannot store the mark.
+pub fn mark_received(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = fs::write(PathBuf::from(stream), "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let now = nanos(Ok(SystemTime::now())) / 1_000_000_000;
+        let value = format!("0081;{now:08x};Jalantol;");
+        if let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            // SAFETY: both strings are NUL-terminated and outlive the call, and
+            // the value's length is its own.
+            unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    c"com.apple.quarantine".as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                )
+            };
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = path;
 }
 
 /// Atomically and durably replace `dest` with `bytes`.

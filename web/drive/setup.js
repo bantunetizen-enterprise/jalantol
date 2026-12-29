@@ -39,6 +39,7 @@ async function inspect(initial=false) {
   if(initial){
     el("device").value=state.config?.device||state.device;
     el("encrypt").checked=!!state.config?.encrypt;
+    el("hideNames").checked=!!state.config?.hide_names;
     el("peers").value=(state.config?.peers||[]).join(", ");
     for(const k of ["source","restore"])el(k).value=state.config?.[k]||"";
     if(state.config && state.signedIn && !state.port && !state.notice && !location.search) await start();
@@ -149,10 +150,16 @@ el("cancelKit").onclick=async()=>{
   el("cancelKit").disabled=true;
   await invoke("cancel_restore").catch(e=>{el("message").textContent=String(e);});
 };
+el("hideNames").onchange=()=>{if(el("hideNames").checked)el("encrypt").checked=true;};
+el("encrypt").onchange=()=>{if(!el("encrypt").checked)el("hideNames").checked=false;};
+el("sendFiles").onclick=()=>invoke("open_send_window",{paths:[]});
 el("sign").onclick=el("change").onclick=()=>task("Select your Desktop OAuth client…",async()=>login(await invoke("pick",{client:true})));
 window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({payload})=>{
   el("drop").classList.toggle("active",payload.type==="over"||payload.type==="enter");
-  if(!state?.port && payload.type==="drop") task("Checking file…",()=>login(payload.paths[0]));
+  if(payload.type!=="drop")return;
+  // The sign-in file is expected only before Drive is connected.
+  if(!state?.signedIn && /\.json$/i.test(payload.paths[0]||"")) task("Checking file…",()=>login(payload.paths[0]));
+  else invoke("open_send_window",{paths:payload.paths});
 });
 for(const k of ["source","restore"]) el(k==="source"?"chooseSource":"chooseRestore").onclick=()=>task("",async()=>{
   const path=await invoke("pick",{client:false,purpose:k});
@@ -160,7 +167,7 @@ for(const k of ["source","restore"]) el(k==="source"?"chooseSource":"chooseResto
 });
 async function start(){
   const config={device:el("device").value.trim(),source:el("source").value,restore:el("restore").value,
-    encrypt:el("encrypt").checked,peers:el("peers").value.split(",").map(s=>s.trim()).filter(Boolean)};
+    encrypt:el("encrypt").checked,hide_names:el("encrypt").checked&&el("hideNames").checked,peers:el("peers").value.split(",").map(s=>s.trim()).filter(Boolean)};
   if(!state.signedIn) throw Error("Connect Google Drive first.");
   if(!config.source||!config.restore)throw Error("Choose a source and a separate restore folder.");
   const norm=s=>s.toLowerCase().replaceAll("\\","/").replace(/\/+$/,"");

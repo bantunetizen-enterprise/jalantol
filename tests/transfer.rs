@@ -30,6 +30,7 @@ impl Server {
         command
             .env("JALANTOL_TOKEN", KEY)
             .env("JALANTOL_CACHE_DIR", cache.path())
+            .env("JALANTOL_STATE_DIR", cache.path().join("state"))
             .envs(env.iter().copied())
             .arg("serve")
             .arg(root)
@@ -962,6 +963,7 @@ fn closing_stdin_stops_a_desktop_share() {
     let mut child = Command::new(BIN)
         .env_remove("JALANTOL_TOKEN")
         .env("JALANTOL_CACHE_DIR", cache.path())
+        .env("JALANTOL_STATE_DIR", cache.path().join("state"))
         .args(["serve", "--port", "0", "--write", "--desktop-child"])
         .arg(host.path())
         .stdin(Stdio::piped())

@@ -11,7 +11,7 @@ use std::{
 };
 
 /// Logs are cut back to their newest half once they pass this size.
-const LOG_MAX: u64 = 1 << 20;
+pub(crate) const LOG_MAX: u64 = 1 << 20;
 
 static QUIET: AtomicBool = AtomicBool::new(false);
 static STAMPED: AtomicBool = AtomicBool::new(false);
@@ -140,7 +140,7 @@ pub fn redirect(path: &Path) -> Result<()> {
 }
 
 /// Keeps the newest half of a log that is larger than `max`, from a line start.
-fn trim(path: &Path, max: u64) -> Result<()> {
+pub(crate) fn trim(path: &Path, max: u64) -> Result<()> {
     let Ok(mut file) = fs::File::open(path) else {
         return Ok(());
     };

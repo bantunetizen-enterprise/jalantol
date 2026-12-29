@@ -1,5 +1,6 @@
 use super::{google::Ack, *};
 use crate::files;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 
@@ -111,12 +112,68 @@ fn is_zero(n: &i64) -> bool {
 pub fn fingerprint(key: &[u8; 32]) -> String {
     hex::encode(Sha256::digest(key))[..24].into()
 }
-/// Recorded on every object as `path`: which path in the device folder it was
-/// uploaded for (`dest/path`). Only Jalantol can change its own app
-/// properties, so `drive restore-drive` notices an object renamed or moved in
-/// Drive instead of restoring it under the wrong name.
-pub fn path_tag(dest: &str, path: &str) -> String {
-    hex::encode(Sha256::digest(format!("{dest}/{path}")))
+/// Starts a hidden name. What follows is the sealed name, in base64.
+const HIDDEN: &str = "jt1~";
+fn name_scope(parent: &str) -> String {
+    format!("jalantol-name-v1/{parent}")
+}
+/// A file or folder name as Drive sees it with `--hide-names`. The same name in
+/// the same folder always gives the same text, so a folder is found again; the
+/// folder is part of the seal, so equal names elsewhere look different.
+pub fn hide_name(key: &[u8; 32], parent: &str, name: &str) -> Result<String> {
+    let sealed = auth::seal_frame(key, name.as_bytes(), &name_scope(parent))?;
+    Ok(format!("{HIDDEN}{}", B64.encode(sealed)))
+}
+/// What a name on Drive says.
+pub enum Name {
+    /// Not a hidden name.
+    Plain,
+    Shown(String),
+    /// Hidden with another key, or no key was given.
+    Locked,
+}
+/// Reads a name from Drive, keeping an ending such as `.jtenc`.
+pub fn show_name(key: Option<&[u8; 32]>, parent: &str, name: &str) -> Name {
+    let Some(code) = name.strip_prefix(HIDDEN) else {
+        return Name::Plain;
+    };
+    // The alphabet has no dot, so the first one starts the ending.
+    let (code, ending) = code.split_at(code.find('.').unwrap_or(code.len()));
+    let Some(sealed) = B64.decode(code).ok().filter(|s| s.len() > 40) else {
+        return Name::Plain;
+    };
+    key.and_then(|k| auth::unseal(k, &sealed, &name_scope(parent)).ok())
+        .and_then(|name| String::from_utf8(name).ok())
+        .map_or(Name::Locked, |name| Name::Shown(name + ending))
+}
+/// Hides every part of `dest/folder/name`.
+pub fn hide_path(key: &[u8; 32], path: &str) -> Result<String> {
+    let mut out = vec![];
+    let mut parent = "";
+    for (at, name) in path
+        .match_indices('/')
+        .map(|(i, _)| i)
+        .chain([path.len()])
+        .scan(0, |from, to| {
+            let name = &path[*from..to];
+            *from = to + 1;
+            Some((to, name))
+        })
+    {
+        out.push(hide_name(key, parent, name)?);
+        parent = &path[..at];
+    }
+    Ok(out.join("/"))
+}
+/// Where an object goes on Drive.
+struct Place {
+    folder: String,
+    name: String,
+    /// The `path` app property: which path an object was uploaded for. Only
+    /// Jalantol can change its own app properties, so `drive restore-drive`
+    /// notices an object renamed or moved in Drive instead of restoring it
+    /// under the wrong name.
+    tag: String,
 }
 impl Job {
     fn payload(&self) -> u64 {
@@ -160,7 +217,11 @@ impl Job {
             filename.to_owned()
         };
         self.matches(m)
-            && m["name"].as_str().is_none_or(|n| n == name)
+            // A hidden name cannot be compared without the key, but renaming the
+            // object in Drive replaces it with one that is not hidden.
+            && m["name"].as_str().is_none_or(|n| {
+                n == name || self.encrypted && n.starts_with(HIDDEN) && n.ends_with(".jtenc")
+            })
             && m["parents"]
                 .as_array()
                 .is_some_and(|a| a.contains(&Value::String(self.parent.clone())))
@@ -431,14 +492,20 @@ impl Job {
         }
     }
     /// The Drive folder this path's objects go in, and the file's own name.
-    fn folder(&self, h: &Hub) -> (String, String) {
-        let (sub, name) = self.path.rsplit_once('/').unwrap_or(("", &self.path));
-        let mut folder = format!("Jalantol/{}/{}", h.device, self.dest);
-        if !sub.is_empty() {
-            folder.push('/');
-            folder.push_str(sub)
-        }
-        (folder, name.to_owned())
+    fn place(&self, h: &Hub) -> Result<Place> {
+        let plain = format!("{}/{}", self.dest, self.path);
+        let path = if h.hide_names && self.encrypted {
+            hide_path(self.secret(h)?, &plain)?
+        } else {
+            plain
+        };
+        let (folder, name) = path.rsplit_once('/').context("no destination")?;
+        Ok(Place {
+            folder: format!("Jalantol/{}/{folder}", h.device),
+            name: name.to_owned(),
+            // Of the hidden path: a plain hash of a path can be guessed.
+            tag: hex::encode(Sha256::digest(&path)),
+        })
     }
     /// A reused object lives in another path's folder (perhaps another
     /// device's), so without the catalog nothing would show this path on Drive.
@@ -457,12 +524,12 @@ impl Job {
     }
     /// Creates the `.jtref` object with the ID already in `marker`.
     pub(super) fn create_marker(&self, h: &Hub) -> Result<()> {
-        let (folder, name) = self.folder(h);
-        let parent = h.google.folder(&folder)?;
-        let body = json!({"id":self.marker,"name":format!("{name}.jtref"),"parents":[parent],
+        let place = self.place(h)?;
+        let parent = h.google.folder(&place.folder)?;
+        let body = json!({"id":self.marker,"name":format!("{}.jtref", place.name),"parents":[parent],
             "mimeType":"application/octet-stream","appProperties":{"catalog":h.catalog_tag()?,
             "jalantol":"ref-v1","target":self.remote,"length":self.size.to_string(),
-            "path":path_tag(&self.dest, &self.path)}});
+            "path":place.tag}});
         let mut body = body;
         if self.run > 0 {
             body["appProperties"]["run"] = json!(self.run.to_string());
@@ -501,9 +568,9 @@ impl Job {
             self.leave_marker(h, id)?;
             return self.finish(h, id, meta, None);
         }
-        let (folder, name) = self.folder(h);
+        let place = self.place(h)?;
         if self.remote.is_empty() {
-            self.parent = h.google.folder(&folder)?;
+            self.parent = h.google.folder(&place.folder)?;
             self.remote = h.google.id()?;
             h.db()
                 .execute("INSERT OR IGNORE INTO managed VALUES(?)", [&self.remote])?;
@@ -513,9 +580,9 @@ impl Job {
             return self.finish(h, id, m, None);
         }
         let name = if self.encrypted {
-            format!("{name}.jtenc")
+            format!("{}.jtenc", place.name)
         } else {
-            name
+            place.name
         };
         let kind = match (self.encrypted, self.format) {
             (false, _) => "plain-v1",
@@ -523,7 +590,7 @@ impl Job {
             (true, _) => "encrypted-v1",
         };
         let mut props = json!({"catalog":h.catalog_tag()?,"jalantol":kind,"length":self.size.to_string(),
-            "path":path_tag(&self.dest, &self.path)});
+            "path":place.tag});
         if self.run > 0 {
             props["run"] = json!(self.run.to_string());
         }

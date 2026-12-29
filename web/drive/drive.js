@@ -660,6 +660,10 @@ document.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => go(b.d
 if (nativeDrive) {
   $("shareFolder").hidden = false;
   $("shareFolder").onclick = () => location.assign("share.html");
+  // Files dropped on the window open the send window.
+  window.__TAURI__.webview?.getCurrentWebview().onDragDropEvent(({ payload }) => {
+    if (payload.type === "drop") window.__TAURI__.core.invoke("open_send_window", { paths: payload.paths });
+  });
 }
 $("filters").onclick = (e) => {
   if (e.target.dataset.filter) {

@@ -1,14 +1,18 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize)]
 struct Status {
     #[serde(rename = "Peer")]
     peers: Option<BTreeMap<String, Device>>,
+    #[serde(rename = "Self")]
+    this: Option<Device>,
 }
 
 #[derive(Deserialize)]
@@ -39,7 +43,38 @@ impl Device {
     }
 }
 
-fn discover() -> Result<Vec<Device>> {
+/// The device behind a caller's address, for logs and questions: its Tailscale
+/// name, or the address itself. Asks Tailscale at most every five minutes.
+pub fn name_of(ip: IpAddr) -> String {
+    type Names = Option<(Instant, HashMap<IpAddr, String>)>;
+    static NAMES: Mutex<Names> = Mutex::new(None);
+    if ip.is_loopback() {
+        return "this computer".into();
+    }
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if names
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(300))
+    {
+        let all = status().map(|s| s.peers.unwrap_or_default().into_values().chain(s.this));
+        let map = all
+            .into_iter()
+            .flatten()
+            .flat_map(|d| {
+                let name = d.name().to_owned();
+                let ips = d.ips.unwrap_or_default();
+                ips.into_iter().map(move |ip| (ip, name.clone()))
+            })
+            .collect();
+        *names = Some((Instant::now(), map));
+    }
+    names
+        .as_ref()
+        .and_then(|(_, map)| map.get(&ip).cloned())
+        .unwrap_or_else(|| ip.to_string())
+}
+
+fn status() -> Result<Status> {
     let output = crate::child::command("tailscale")
         .args(["status", "--json"])
         .output()
@@ -48,7 +83,11 @@ fn discover() -> Result<Vec<Device>> {
         output.status.success(),
         "could not read Tailscale devices. Check the Tailscale connection"
     );
-    let status: Status = serde_json::from_slice(&output.stdout)?;
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn discover() -> Result<Vec<Device>> {
+    let status = status()?;
     let mut devices: Vec<_> = status
         .peers
         .unwrap_or_default()
@@ -59,7 +98,25 @@ fn discover() -> Result<Vec<Device>> {
     Ok(devices)
 }
 
-pub fn show() -> Result<()> {
+pub fn show(json: bool) -> Result<()> {
+    if json {
+        let stored = crate::keystore::known();
+        let all: Vec<_> = discover()?
+            .iter()
+            .filter_map(|d| {
+                let ip = d.address()?;
+                // Ports of shares on that device this computer has a key for.
+                let ports: Vec<u16> = stored
+                    .iter()
+                    .filter(|a| *a.ip() == ip)
+                    .map(|a| a.port())
+                    .collect();
+                Some(serde_json::json!({"name": d.name(), "address": ip, "online": d.online, "ports": ports}))
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&all)?);
+        return Ok(());
+    }
     println!("Tailscale peers (online status does not check whether Jalantol is running)");
     for peer in discover()? {
         println!(

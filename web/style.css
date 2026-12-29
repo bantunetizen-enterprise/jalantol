@@ -60,3 +60,8 @@ footer{flex-wrap:wrap}
   .row{padding:14px 12px 14px 10px}
   .row .icon:last-child{margin:0}
 }
+#link{max-width:460px;margin:clamp(24px,10vh,120px) auto;padding:clamp(24px,5vw,38px);text-align:center}
+#link .primary{width:100%;min-height:46px}
+#link:not([hidden]) .big{width:56px;height:56px;margin:0 auto var(--space-3);display:block;color:var(--accent)}
+#linkNote:empty{display:none}
+#inboxNote{margin:var(--space-3) 0 0}

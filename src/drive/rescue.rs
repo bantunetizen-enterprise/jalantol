@@ -55,6 +55,8 @@ struct Inventory {
     older: u64,
     later: u64,
     other: u64,
+    /// Items whose names are hidden with a key that was not given.
+    locked: u64,
 }
 
 /// Which versions to look at.
@@ -63,6 +65,8 @@ pub struct Pick<'a> {
     pub dest: Option<&'a str>,
     /// Only versions uploaded before this time.
     pub before: Option<DateTime<Utc>>,
+    /// Reads names hidden with `--hide-names`.
+    pub key: Option<&'a [u8; 32]>,
 }
 
 /// `--before`: a day (local midnight) or an RFC 3339 time.
@@ -115,7 +119,11 @@ fn scan(google: &google::Google, pick: &Pick) -> Result<Inventory> {
         top = format!("{top}/{d}");
     }
     // Every copy of the folder: older agents could make one twice.
-    let starts = google.find_folders(&top)?;
+    let mut starts = google.find_folders(&top)?;
+    if let (Some(d), Some(key)) = (pick.dest, pick.key) {
+        let hidden = transfer::hide_name(key, "", d)?;
+        starts.extend(google.find_folders(&format!("Jalantol/{}/{hidden}", pick.device))?);
+    }
     ensure!(
         !starts.is_empty(),
         "no {top} folder made by Jalantol in this Drive account"
@@ -127,6 +135,7 @@ fn scan(google: &google::Google, pick: &Pick) -> Result<Inventory> {
         older: 0,
         later: 0,
         other: 0,
+        locked: 0,
     };
     // Objects named by `.jtref` markers, looked up once each.
     let mut targets: BTreeMap<String, Option<Value>> = BTreeMap::new();
@@ -136,6 +145,15 @@ fn scan(google: &google::Google, pick: &Pick) -> Result<Inventory> {
     while let Some((folder, prefix)) = stack.pop() {
         for item in google.children(&folder)? {
             let name = item["name"].as_str().unwrap_or_default();
+            let shown = match transfer::show_name(pick.key, &prefix, name) {
+                transfer::Name::Plain => name.to_owned(),
+                transfer::Name::Shown(name) => name,
+                transfer::Name::Locked => {
+                    inv.locked += 1;
+                    continue;
+                }
+            };
+            let name = shown.as_str();
             let id = item["id"].as_str().unwrap_or_default();
             if !plain_name(name) || !google::valid_id(id) {
                 inv.other += 1;
@@ -239,7 +257,12 @@ fn scan(google: &google::Google, pick: &Pick) -> Result<Inventory> {
             }
             // Uploads since 0.8.2 record their path. Objects without it predate that.
             if let Some(tag) = props["path"].as_str() {
-                found.moved = tag != hex::encode(Sha256::digest(&found.rel));
+                let is = |path: &str| tag == hex::encode(Sha256::digest(path));
+                found.moved = !is(&found.rel)
+                    && !match pick.key {
+                        Some(key) => is(&transfer::hide_path(key, &found.rel)?),
+                        None => false,
+                    };
             }
             inv.all.push((found.created, found.run, found.rel.clone()));
             if pick.before.is_some_and(|b| found.created >= b) {
@@ -261,6 +284,11 @@ fn scan(google: &google::Google, pick: &Pick) -> Result<Inventory> {
             }
         }
     }
+    ensure!(
+        inv.locked == 0 || !inv.newest.is_empty(),
+        "{}",
+        locked(&inv)
+    );
     Ok(inv)
 }
 
@@ -302,6 +330,13 @@ pub fn list(google: &google::Google, pick: &Pick) -> Result<String> {
     Ok(out)
 }
 
+fn locked(inv: &Inventory) -> String {
+    format!(
+        "{} files or folders have hidden names that only their backup key can read: set JALANTOL_BACKUP_KEY or run jalantol drive keys set backup",
+        inv.locked
+    )
+}
+
 fn notes(inv: &Inventory, pick: &Pick) -> String {
     let mut out = String::new();
     if inv.older > 0 {
@@ -319,6 +354,9 @@ fn notes(inv: &Inventory, pick: &Pick) -> String {
     }
     if inv.other > 0 {
         out.push_str(&format!("\n{} other items skipped", inv.other));
+    }
+    if inv.locked > 0 {
+        out.push_str(&format!("\n{}", locked(inv)));
     }
     out
 }
@@ -349,6 +387,7 @@ pub fn timeline(google: &google::Google, pick: &Pick) -> Result<String> {
             device: pick.device,
             dest: pick.dest,
             before: None,
+            key: pick.key,
         },
     )?;
     ensure!(
@@ -701,9 +740,13 @@ pub fn restore_drive(
     });
     let mut failed = failed.into_inner().unwrap();
     failed.sort();
+    let missed = failed.len();
+    if inv.locked > 0 {
+        failed.push(locked(&inv));
+    }
     let mut report = format!(
         "Restored and verified {} of {total} files into {}",
-        total - failed.len(),
+        total - missed,
         crate::server::shown(&root)
     );
     if there > 0 {

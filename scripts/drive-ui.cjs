@@ -54,7 +54,14 @@ const { createInterface } = require("node:readline");
     await click("[data-tab=Files]");
     await click("[data-do=layout]");
     await page.waitForSelector(".tiles");
-    await click("[data-op=inspect]");
+    // Right-click opens a menu that works from the keyboard too.
+    await page.locator("[data-op=inspect]").first().click({ button: "right" });
+    await page.waitForSelector("#rowMenu [role=menuitem]");
+    await page.getByRole("menuitem", { name: "Copy SHA-256" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#rowMenu", { state: "detached" });
+    await page.locator("[data-op=inspect]").first().click({ button: "right" });
+    await page.keyboard.press("Enter");
     await page.getByText("SHA-256", { exact: true }).waitFor();
     await click("[data-do=star]");
     await page.keyboard.press("Control+k");
@@ -196,10 +203,10 @@ const { createInterface } = require("node:readline");
     desktop.on("pageerror",e=>errors.push(e.message));
     await desktop.route("**/*", async route => {
       const name = new URL(route.request().url()).pathname.slice(1);
-      if (!/^((setup|share)\.(html|js|css)|index\.html|(drive|workspace)\.(js|css)|(tokens|components)\.css|storage\.js)$/.test(name)) return route.abort();
+      if (!/^((setup|share|send)\.(html|js|css)|index\.html|(drive|workspace)\.(js|css)|(tokens|components)\.css|(storage|lang)\.js)$/.test(name)) return route.abort();
       await route.fulfill({path:"web/drive/"+name});
     });
-    let signedIn=false, port=0, locked=false, startup=false, sharing=null, opened=false, saved=null, stored=false, restores=0, stopRestore=null;
+    let signedIn=false, port=0, locked=false, startup=false, sharing=null, opened=false, picked=[], sent=null, sends=[], answered=null, copied=[], page2="", menuOn=false, desk={offers:[],received:[],alerts:[]}, grants=[], saved=null, stored=false, restores=0, stopRestore=null;
     const paths=["/source","/restore","/shared"];
     await desktop.exposeFunction("invoke",async (cmd,args={})=>{
       switch(cmd) {
@@ -233,23 +240,45 @@ const { createInterface } = require("node:readline");
           }
           return {folder:"/recovered/Restored snapshot 1 (2)",summary:"Restored and verified 11 files"};
         case "start_drive":
-          assert.deepEqual(args.config,{device:"studio",source:"/source",restore:"/restore",encrypt:false,peers:[]});
+          assert.deepEqual(args.config,{device:"studio",source:"/source",restore:"/restore",encrypt:false,hide_names:false,peers:[]});
           port=7543;return;
         case "unlock":locked=false;return;
         case "share_status": {
-          const running=sharing&&(locked?{folder:sharing.folder,write:sharing.write,tailscale:sharing.tailscale}:sharing);
+          const running=sharing&&(locked?{folder:sharing.folder,write:sharing.write,tailscale:sharing.tailscale}:{...sharing,desk});
           return {running,starting:false,notice:"",saved:locked?null:saved,locked,windows:true,available:true};
         }
         case "share_activity": return;
         case "start_share":
           assert(!locked);
-          assert.deepEqual(args.options,{folder:"/shared",write:true,tailscale:false,keep:true});
+          assert.deepEqual(args.options,{folder:"/shared",write:true,tailscale:false,keep:true,inbox:false,ask:false});
           assert(!sharing);
           saved=args.options;
           sharing={...args.options,url:"http://127.0.0.1:7433/",key:"ab".repeat(24)};
           return sharing;
         case "stop_share": sharing=null; return;
         case "open_share": assert(sharing); opened=true; return;
+        case "send_selection": return {paths:picked,folder:picked[0]==="/source/Trip",backup:picked.length===1&&picked[0].startsWith("/source/")?picked[0].slice(8):null,drive:true,recent:["phone"]};
+        case "send_choose": picked=args.paths; return;
+        case "send_browse": return args.folder?["/source/Trip"]:["/source/photo.jpg","/elsewhere/id_rsa"];
+        case "send_survey": return {files:args.paths.length,bytes:3e6,secrets:args.paths.includes("/elsewhere/id_rsa")?[["id_rsa","private key"]]:[],photos:1,uncleanable:[],skipped:0,unreadable:[]};
+        case "send_devices": return [{name:"laptop",address:"127.0.0.1",online:true,ports:[7433]},{name:"phone",address:"127.0.0.1",online:false,ports:[7433]},{name:"tv",address:"127.0.0.1",online:true,ports:[]}];
+        case "send_start": sent=args.options; picked=[]; sends=[{id:"0123456789ab",host:sent.host,name:"photo.jpg and 1 more",files:2,bytes:3e6,state:"sending",done:1e6,speed:5e5,sent:0}]; return;
+        case "send_jobs": return sends;
+        case "send_pause": sends[0].state="paused"; return;
+        case "send_retry": sends[0].state="done"; sends[0].shown=true; return;
+        case "send_remove": sends=[]; return;
+        case "send_hash": return "ab".repeat(32)+"  /source/photo.jpg\n";
+        case "menu_status": return menuOn?"installed":"missing";
+        case "menu_set": menuOn=args.enable; return "Added.\n";
+        case "open_page": page2=args.page; return;
+        case "answer_offer": answered=args; desk.offers=[]; return;
+        case "access_list": return {keys:grants,trusted:[],log:[{at:1798119907,device:"phone",what:"open",path:""}]};
+        case "access_add": grants.push({name:args.key.name,role:args.key.role,expires:null,path:null}); return "cd".repeat(24);
+        case "access_revoke": grants=grants.filter(g=>g.name!==args.name); return;
+        case "pick_file": return "/shared/a.pdf";
+        case "make_link": assert.deepEqual(args,{file:"/shared/a.pdf",expires:"1d",once:true}); return "http://127.0.0.1:7433/#k="+"ef".repeat(24);
+        case "qr": return {size:29,path:"M4 4h1v1h-1z"};
+        case "copy_secret": copied.push(args.text); return;
         case "drive_request":
           if(args.body.op==="login")return {session:"desktop"};
           if(args.body.op==="lock"){locked=true;return {};}
@@ -344,6 +373,36 @@ const { createInterface } = require("node:readline");
     assert.equal(await desktop.getAttribute("#key", "type"), "text");
     await desktop.click("#open");
     assert(opened);
+    // The key is copied through the app, which clears the clipboard later.
+    await desktop.click("#copyKey");
+    await desktop.getByText(/cleared after a minute/).waitFor();
+    assert.deepEqual(copied, ["ab".repeat(24)]);
+    // An offer appears by itself and is answered with one click.
+    desk={offers:[{id:"0a",from:"phone",files:2,bytes:2e6,names:["a.jpg","b.jpg"]}],received:[],alerts:["laptop tried several wrong access keys"]};
+    await desktop.getByText("phone wants to send 2 files (2.0 MB)").waitFor();
+    await desktop.getByText(/several wrong access keys/).waitFor();
+    await desktop.click("text=Always from this device");
+    await desktop.waitForFunction(()=>!document.querySelector("#offers").children.length);
+    assert.deepEqual(answered,{id:"0a",answer:"always"});
+    // A link to one file, and a key for one device that can be turned off.
+    await desktop.click("#linkBox summary");
+    await desktop.click("#chooseLink");
+    await desktop.waitForSelector("#makeLink:enabled");
+    await desktop.check("#linkOnce");
+    await desktop.click("#makeLink");
+    await desktop.waitForSelector("#linkMade:not([hidden])");
+    assert.match(await desktop.inputValue("#link"), /#k=(ef){24}$/);
+    await desktop.click("#accessBox summary");
+    await desktop.getByText(/phone opened the share/).waitFor();
+    await desktop.fill("#keyName", "Tablet");
+    await desktop.click("#addKey");
+    await desktop.getByText("Tablet · read").waitFor();
+    assert.equal(await desktop.inputValue("#newKey"), "cd".repeat(24));
+    await desktop.click('[aria-label="Turn off Tablet"]');
+    await desktop.getByText(/No device keys yet/).waitFor();
+    await desktop.click("#showQr");
+    await desktop.waitForSelector("#qr path", {state:"attached"});
+    await desktop.screenshot({path:"target/readme/share.png",fullPage:true});
     // Leaving the window hides the key; coming back to a locked desktop hides
     // the address and key at once, without waiting for the next poll, but
     // still allows stopping.
@@ -353,6 +412,8 @@ const { createInterface } = require("node:readline");
     await desktop.evaluate(() => dispatchEvent(new Event("focus")));
     await desktop.waitForSelector("#lockedStop:not([hidden])", {timeout:2000});
     assert.equal(await desktop.inputValue("#key"), "");
+    assert.equal(await desktop.inputValue("#link"), "");
+    assert.equal(await desktop.locator("#qr path").count(), 0);
     assert(!(await desktop.content()).includes("ab".repeat(24)));
     await desktop.click("#lockedStop");
     await desktop.waitForSelector("#lockedStop[hidden]", {state:"attached"});
@@ -367,6 +428,69 @@ const { createInterface } = require("node:readline");
     await desktop.waitForSelector("#start:enabled");
     assert.equal(await desktop.inputValue("#folder"), "/shared");
     assert(await desktop.isChecked("#write"));
+    // The send window: a selection with a likely secret is held back until it
+    // is confirmed, then sent, paused, resumed and cleared.
+    await desktop.goto("http://desktop.test/send.html");
+    await desktop.click("#addFiles");
+    await desktop.getByText(/id_rsa \(private key\)/).waitFor();
+    await desktop.waitForSelector(".device");
+    assert(await desktop.locator(".device").first().isDisabled());
+    await desktop.screenshot({path:"target/readme/send.png",fullPage:true});
+    await desktop.check("#allowSecrets");
+    await desktop.check("#cleanPhotos");
+    // A recent device is offered even when offline; it waits in the outbox.
+    assert.match(await desktop.textContent("#devices"), /Offline · sends when it is back/);
+    await desktop.click(".device:has-text('laptop')");
+    await desktop.getByText(/1\.0 MB of 3\.0 MB/).waitFor();
+    assert.deepEqual(sent,{host:"laptop",paths:["/source/photo.jpg","/elsewhere/id_rsa"],clean:true,secrets:true});
+    await desktop.click("#jobs >> text=Pause");
+    await desktop.click("#jobs >> text=Resume");
+    await desktop.waitForSelector("#jobs >> text=Show in folder");
+    await desktop.click("#jobs >> text=Clear");
+    await desktop.waitForSelector("#transfers[hidden]", {state:"attached"});
+    // One folder: it can be shared, synced and backed up; a file, linked.
+    await desktop.evaluate(()=>window.drop({payload:{type:"drop",paths:["/source/Trip"]}}));
+    await desktop.waitForSelector(".device:enabled");
+    await desktop.click("#more summary");
+    assert(await desktop.locator("#linkIt").isHidden());
+    await desktop.click("#shareIt");
+    assert.equal(page2,"share.html#folder=%2Fsource%2FTrip");
+    await desktop.click("#backup");
+    assert.equal(page2,"index.html#source=Trip");
+    await desktop.click("#clear");
+    await desktop.evaluate(()=>window.drop({payload:{type:"drop",paths:["/source/photo.jpg"]}}));
+    await desktop.waitForSelector(".device:enabled");
+    assert(await desktop.locator("#shareIt").isHidden());
+    await desktop.click("#linkIt");
+    assert.equal(page2,"share.html#link=%2Fsource%2Fphoto.jpg");
+    await desktop.click("#hash");
+    await desktop.getByText(/^abab.*photo\.jpg$/).waitFor();
+    // A pasted share link fills in the address and the key.
+    await desktop.click("#other summary");
+    await desktop.fill("#host", "http://127.0.0.1:7433/#k="+"ab".repeat(24));
+    assert.equal(await desktop.inputValue("#host"), "127.0.0.1:7433");
+    assert.equal(await desktop.inputValue("#key"), "ab".repeat(24));
+    await desktop.click("#menu");
+    await desktop.getByText("Added.").waitFor();
+    assert(menuOn);
+    // The share page opens with what the send window asked for.
+    await desktop.goto("http://desktop.test/share.html#folder=%2Fsource%2FTrip");
+    await desktop.waitForSelector("#start:enabled");
+    assert.equal(await desktop.inputValue("#folder"), "/source/Trip");
+    // Indonesian: every page text, but no name.
+    await desktop.evaluate(() => localStorage.setItem("jtLang", "id"));
+    sharing={folder:"/home/Read",write:true,tailscale:false,url:"http://127.0.0.1:7433/",key:"ab".repeat(24)};
+    await desktop.goto("http://desktop.test/share.html");
+    await desktop.waitForSelector("#running:not([hidden])");
+    assert.equal(await desktop.textContent("#name"), "Read");
+    assert.equal(await desktop.textContent("#mode"), "Baca dan tulis · /home/Read");
+    assert.equal(await desktop.textContent("#stop"), "Berhenti berbagi");
+    await desktop.screenshot({path:"target/readme/share-id.png",fullPage:true});
+    picked=["/elsewhere/Pause"];
+    await desktop.goto("http://desktop.test/send.html");
+    await desktop.getByText("1 file, 3.0 MB").waitFor();
+    assert.equal(await desktop.textContent("#title"), "Pause");
+    await desktop.getByText("Kirim ke").waitFor();
     await desktop.close();
     assert.deepEqual(errors, []);
     console.log("Browser flow passed");

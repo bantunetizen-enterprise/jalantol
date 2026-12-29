@@ -1,6 +1,9 @@
 use crate::{
+    access::{Answer, Proposal},
     files::{self, Chunks, CommitError, DeltaOp, HashCache, Listing, Stamp},
+    harden::Secret,
     runlog::item,
+    server::{Item, Outcome, TRAILER},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{
@@ -42,6 +45,11 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 /// File bytes sent or received over the network by this process, for progress
 /// and the transfer summary. Delta transfers count only what travelled.
 static MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes sent and received by this process so far.
+pub fn moved() -> u64 {
+    MOVED.load(Ordering::Relaxed)
+}
 
 /// Counts what a request body yields towards `MOVED`.
 struct Counted<R>(R);
@@ -153,6 +161,10 @@ struct Features {
     range: bool,
     resume: bool,
     delta: bool,
+    stream: bool,
+    batch: bool,
+    keep: bool,
+    offer: bool,
 }
 
 impl Features {
@@ -163,7 +175,66 @@ impl Features {
             range: has("range"),
             resume: has("resume"),
             delta: has("delta"),
+            stream: has("stream"),
+            batch: has("batch"),
+            keep: has("keep"),
+            offer: has("offer"),
         }
+    }
+}
+
+/// How new files are placed on the host.
+#[derive(Clone, Default)]
+pub struct How {
+    /// Keep both files when a name is taken.
+    pub keep: bool,
+    /// An offer the host's owner accepted.
+    pub offer: Option<String>,
+}
+
+impl How {
+    fn query(&self) -> Vec<(&'static str, &str)> {
+        let keep = self.keep.then_some(("keep", "true"));
+        let offer = self.offer.as_deref().map(|id| ("offer", id));
+        keep.into_iter().chain(offer).collect()
+    }
+}
+
+/// True when the host wants its owner to accept the files first.
+pub fn must_ask(e: &anyhow::Error) -> bool {
+    status(e) == Some(StatusCode::PRECONDITION_REQUIRED)
+}
+
+/// An upload body that hashes the file as it is read and ends with the hash,
+/// so the file is read once. If the file changed meanwhile, the checksum is
+/// zeros, which the host refuses.
+struct Hashed {
+    file: io::Take<File>,
+    digest: Option<Sha256>,
+    stamp: Stamp,
+    end: io::Cursor<Vec<u8>>,
+}
+
+impl Read for Hashed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(digest) = &mut self.digest {
+            let n = self.file.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                digest.update(&buf[..n]);
+                return Ok(n);
+            }
+            let same =
+                self.file.limit() == 0 && Stamp::of(&self.file.get_ref().metadata()?) == self.stamp;
+            if self.file.limit() > 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let hash = self.digest.take().map(|d| hex::encode(d.finalize()));
+            self.end = io::Cursor::new(match hash {
+                Some(hash) if same => hash.into_bytes(),
+                _ => vec![b'0'; TRAILER as usize],
+            });
+        }
+        self.end.read(buf)
     }
 }
 
@@ -174,7 +245,7 @@ pub struct Peer {
     // a vanished peer.
     uploader: Client,
     url: String,
-    token: String,
+    token: Secret,
     features: Mutex<Option<Features>>,
 }
 
@@ -304,6 +375,12 @@ fn receive(response: &mut Response, out: &mut impl Write, digest: &mut Sha256) -
 }
 
 #[derive(Deserialize)]
+struct Offered {
+    id: String,
+    state: Answer,
+}
+
+#[derive(Deserialize)]
 struct Offset {
     offset: u64,
 }
@@ -412,16 +489,31 @@ impl Peer {
     }
 
     /// A peer that uses `key`, whatever JALANTOL_TOKEN or the key store say.
-    pub fn with_key(host: &str, key: String) -> Result<Self> {
+    pub fn with_key(host: &str, key: Secret) -> Result<Self> {
         Self::at(crate::devices::resolve(host)?, key)
     }
 
     /// Lists the share's top folder: proves the host answers and takes the key.
+    /// Asks the host whether it takes the key. Not by listing the folder: an
+    /// inbox key or a link may not do that.
     pub fn check(&self) -> Result<()> {
-        self.list("", false).map(drop)
+        let answer = self
+            .client
+            .get(format!("{}/whoami", self.url))
+            .bearer_auth(&*self.token)
+            .send()
+            .map_err(unreachable)?;
+        if answer.status() == StatusCode::NOT_FOUND {
+            // A host from before keys had roles.
+            return self.list("", false).map(drop);
+        }
+        if !answer.status().is_success() {
+            return Err(failed(answer));
+        }
+        Ok(())
     }
 
-    fn at(addr: std::net::SocketAddrV4, key: String) -> Result<Self> {
+    fn at(addr: std::net::SocketAddrV4, key: Secret) -> Result<Self> {
         let build = |idle: Option<Duration>| {
             // The blocking client applies its timeout to waiting for the
             // response head and then to each body read separately, which makes
@@ -470,7 +562,7 @@ impl Peer {
         match self
             .client
             .get(format!("{}/features", self.url))
-            .bearer_auth(&self.token)
+            .bearer_auth(&*self.token)
             .send()
         {
             Ok(r) if r.status().is_success() || r.status() == StatusCode::NOT_FOUND => {
@@ -484,7 +576,7 @@ impl Peer {
     fn get_file(&self, path: &str) -> RequestBuilder {
         self.client
             .get(format!("{}/file", self.url))
-            .bearer_auth(&self.token)
+            .bearer_auth(&*self.token)
             .query(&[("path", path)])
     }
 
@@ -492,7 +584,7 @@ impl Peer {
         let req = self
             .client
             .get(format!("{}/list", self.url))
-            .bearer_auth(&self.token)
+            .bearer_auth(&*self.token)
             .query(&[("path", path)])
             .query(&[flag]);
         let response = checked(req)?;
@@ -513,7 +605,7 @@ impl Peer {
         let req = self
             .client
             .get(format!("{}/chunks", self.url))
-            .bearer_auth(&self.token)
+            .bearer_auth(&*self.token)
             .query(&[("path", path)]);
         Ok(checked(req)?.json()?)
     }
@@ -611,7 +703,7 @@ impl Peer {
             let head = checked(
                 self.client
                     .head(format!("{}/file", self.url))
-                    .bearer_auth(&self.token)
+                    .bearer_auth(&*self.token)
                     .query(&[("path", path)]),
             )?;
             (
@@ -889,17 +981,169 @@ impl Peer {
         Ok(())
     }
 
-    pub fn send(&self, file: &Path, remote: Option<String>) -> Result<()> {
-        ensure!(file.is_file(), "select a file");
-        let name = file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("invalid filename")?;
-        let path = remote.as_deref().unwrap_or(name);
-        files::validate(path)?;
-        self.upload(file, path, &files::hash(file)?, None)?;
-        println!("Sent {path}");
+    /// Tells the host what is coming. `None`: an older host, which never asks.
+    pub fn offer(&self, want: &Proposal) -> Result<Option<(String, Answer)>> {
+        if !self.features().offer {
+            return Ok(None);
+        }
+        let made: Offered = retrying(|| {
+            Ok(self
+                .client
+                .post(format!("{}/offer", self.url))
+                .bearer_auth(&*self.token)
+                .json(want))
+        })?
+        .json()?;
+        Ok(Some((made.id, made.state)))
+    }
+
+    /// The owner's answer; the host holds the request until there is one.
+    pub fn offer_state(&self, id: &str) -> Result<Answer> {
+        let state: Offered = retrying(|| {
+            Ok(self
+                .client
+                .get(format!("{}/offer", self.url))
+                .bearer_auth(&*self.token)
+                .query(&[("offer", id)]))
+        })?
+        .json()?;
+        Ok(state.state)
+    }
+
+    /// Uploads small new files in one request; one result per file, in order.
+    pub fn put_batch(
+        &self,
+        items: Vec<(Item, Vec<u8>)>,
+        how: &How,
+    ) -> Result<Vec<Option<anyhow::Error>>> {
+        if !self.features().batch {
+            return items
+                .into_iter()
+                .map(|(item, data)| {
+                    self.can_keep(how)?;
+                    let sent = retrying(|| {
+                        Ok(self
+                            .uploader
+                            .put(format!("{}/file", self.url))
+                            .bearer_auth(&*self.token)
+                            .query(&[("path", &item.path), ("hash", &item.hash)])
+                            .query(&how.query())
+                            .body(data.clone()))
+                    });
+                    match sent {
+                        Ok(_) => Ok(None),
+                        Err(e) if status(&e).is_none() => Err(e),
+                        Err(e) => Ok(Some(e)),
+                    }
+                })
+                .collect();
+        }
+        let count = items.len();
+        let mut body = vec![];
+        for (item, data) in items {
+            let head = serde_json::to_vec(&item)?;
+            body.extend((head.len() as u32).to_be_bytes());
+            body.extend(head);
+            body.extend(data);
+        }
+        let body: std::sync::Arc<[u8]> = body.into();
+        let outcomes: Vec<Outcome> = retrying(|| {
+            let len = body.len() as u64;
+            Ok(self
+                .uploader
+                .post(format!("{}/batch", self.url))
+                .bearer_auth(&*self.token)
+                .query(&how.query())
+                .body(Body::sized(Counted(io::Cursor::new(body.clone())), len)))
+        })?
+        .json()?;
+        ensure!(outcomes.len() == count, "the host answered for other files");
+        Ok(outcomes
+            .into_iter()
+            .map(|o| {
+                let status = StatusCode::from_u16(o.status).ok()?;
+                Some(
+                    HttpError {
+                        status,
+                        message: o.error,
+                    }
+                    .into(),
+                )
+            })
+            .collect())
+    }
+
+    fn can_keep(&self, how: &How) -> Result<()> {
+        ensure!(
+            !how.keep || self.features().keep,
+            "the other device runs an older Jalantol that cannot keep both files; update it, or send without --keep-both"
+        );
         Ok(())
+    }
+
+    /// Uploads a new file, reading it once: its checksum follows its bytes.
+    /// `token` names this upload, so another run continues it.
+    pub fn put_streamed(&self, file: &Path, path: &str, token: &str, how: &How) -> Result<()> {
+        self.can_keep(how)?;
+        let features = self.features();
+        if !features.stream {
+            return self.upload(file, path, &files::hash(file)?, None);
+        }
+        let mut attempt = 0;
+        loop {
+            let mut input = File::open(file)?;
+            let stamp = Stamp::of(&input.metadata()?);
+            let size = stamp.size;
+            let resumable = size >= RESUME_MIN;
+            let offset = if resumable {
+                let have = retrying(|| {
+                    Ok(self
+                        .client
+                        .get(format!("{}/resume", self.url))
+                        .bearer_auth(&*self.token)
+                        .query(&[("path", path), ("stream", token)]))
+                })?
+                .json::<Offset>()?
+                .offset;
+                if have > size { 0 } else { have }
+            } else {
+                0
+            };
+            if offset > 0 && attempt == 0 {
+                item!("RESUME  {path}  ({offset} of {size} bytes kept)");
+            }
+            // The checksum covers the whole file, also what is there already.
+            let digest = files::digest_of(&mut (&mut input).take(offset))?;
+            let len = size - offset + TRAILER;
+            let body = Hashed {
+                file: input.take(size - offset),
+                digest: Some(digest),
+                stamp,
+                end: io::Cursor::default(),
+            };
+            let mut req = self
+                .uploader
+                .put(format!("{}/file", self.url))
+                .bearer_auth(&*self.token)
+                .query(&[("path", path), ("stream", token)])
+                .query(&[("size", size)])
+                .query(&how.query());
+            if resumable {
+                req = req.query(&[("offset", offset)]);
+            }
+            match checked(
+                req.header("content-length", len)
+                    .body(Body::sized(Counted(body), len)),
+            ) {
+                Ok(_) => return Ok(()),
+                Err(e) if attempt < 3 && transient(&e) => {
+                    attempt += 1;
+                    eprintln!("Upload of {path} interrupted ({e:#}); trying again");
+                    std::thread::sleep(Duration::from_secs(1 << attempt));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn upload(&self, file: &Path, path: &str, hash: &str, old: Option<&str>) -> Result<()> {
@@ -930,7 +1174,7 @@ impl Peer {
             let mut req = self
                 .uploader
                 .put(format!("{}/file", self.url))
-                .bearer_auth(&self.token)
+                .bearer_auth(&*self.token)
                 .query(&[("path", path), ("hash", hash)]);
             if let Some(old) = old {
                 req = req.query(&[("old", old)])
@@ -957,7 +1201,7 @@ impl Peer {
             let offset = checked(
                 self.client
                     .get(format!("{}/resume", self.url))
-                    .bearer_auth(&self.token)
+                    .bearer_auth(&*self.token)
                     .query(&[("path", path), ("hash", hash)]),
             )?
             .json::<Offset>()?
@@ -972,7 +1216,7 @@ impl Peer {
             let mut req = self
                 .uploader
                 .put(format!("{}/file", self.url))
-                .bearer_auth(&self.token)
+                .bearer_auth(&*self.token)
                 .query(&[("path", path), ("hash", hash)])
                 .query(&[("size", size), ("offset", offset)]);
             if let Some(old) = old {
@@ -1043,7 +1287,7 @@ impl Peer {
         checked(
             self.uploader
                 .post(format!("{}/delta", self.url))
-                .bearer_auth(&self.token)
+                .bearer_auth(&*self.token)
                 .query(&[("path", path), ("hash", hash), ("old", old)])
                 .query(&[("size", local.size)])
                 .header("content-length", length)
@@ -1122,6 +1366,15 @@ impl Peer {
                     }
                 });
             }
+            let rest = if self.features().batch {
+                let (new, rest): (Vec<&Job>, Vec<&Job>) = rest
+                    .into_iter()
+                    .partition(|j| j.push && j.old.is_none() && j.size < SMALL);
+                self.push_small(root, &new, &done, &finished, &failures);
+                rest
+            } else {
+                rest
+            };
             for (jobs, workers) in [(&small, SMALL_WORKERS), (&rest, WORKERS)] {
                 let next = AtomicUsize::new(0);
                 std::thread::scope(|scope| {
@@ -1162,6 +1415,65 @@ impl Peer {
             .unwrap_or_else(PoisonError::into_inner);
         failures.sort();
         failures
+    }
+
+    /// Sends new small files of a sync many at a time.
+    fn push_small(
+        &self,
+        root: &Path,
+        jobs: &[&Job],
+        done: &(impl Fn(&Job) + Sync),
+        finished: &AtomicUsize,
+        failures: &Mutex<Vec<String>>,
+    ) {
+        let fail = |job: &Job, e: &anyhow::Error| {
+            eprintln!("FAILED  {}  ({e:#})", job.path);
+            failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(job.path.clone());
+        };
+        for group in jobs.chunks(200) {
+            if crate::runlog::stopping() {
+                return;
+            }
+            let (mut items, mut sent) = (vec![], vec![]);
+            for job in group {
+                let read = || -> Result<Vec<u8>> {
+                    let file = files::resolve(root, &job.path)?;
+                    let data = fs::read(&file)?;
+                    // What was planned, not what the file became since.
+                    ensure!(sha256(&data) == job.hash, "source changed since scan");
+                    Ok(data)
+                };
+                match read() {
+                    Ok(data) => {
+                        let item = Item {
+                            path: job.path.clone(),
+                            size: data.len() as u64,
+                            hash: job.hash.clone(),
+                        };
+                        items.push((item, data));
+                        sent.push(*job);
+                    }
+                    Err(e) => fail(job, &e),
+                }
+            }
+            if !items.is_empty() {
+                match self.put_batch(items, &How::default()) {
+                    Ok(results) => {
+                        for (job, error) in sent.into_iter().zip(results) {
+                            match error {
+                                None => done(job),
+                                Some(e) => fail(job, &e),
+                            }
+                        }
+                    }
+                    Err(e) => sent.into_iter().for_each(|job| fail(job, &e)),
+                }
+            }
+            finished.fetch_add(group.len(), Ordering::Relaxed);
+        }
     }
 
     fn reconcile(

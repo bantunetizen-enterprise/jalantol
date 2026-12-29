@@ -8,6 +8,8 @@ Jalantol {VERSION} for Windows x64
    choose Share a folder. Windows needs WebView2. When you share on
    Tailscale, allow jalantol.exe through Windows Firewall on private
    networks.
+   To send files from the right-click menu, choose Send files there and turn
+   on the switch at the bottom. Keep this folder where it is afterwards.
 4. For Drive backup, open jalantol-desktop.exe and follow the setup screen
    to connect Google Drive and choose separate source and restore folders.
 5. For Baper, put the two executables directly in

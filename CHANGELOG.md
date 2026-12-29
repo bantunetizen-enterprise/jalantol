@@ -3,6 +3,64 @@
 Release notes for each tagged version. Older releases are described on the
 [GitHub releases page](https://github.com/gungunfebrianza/jalantol/releases).
 
+## Unreleased
+
+### Send to Jalantol, from the right-click menu
+
+- `jalantol menu install` (or the switch in the desktop app's **Send files**
+  window) adds **Send to Jalantol** for files and folders, for your account
+  only: Files, Dolphin and Nemo on Linux, **Send to** on Windows, a Quick
+  Action in Finder on macOS. `menu status` and `menu remove` go with it.
+- It opens a small window: send to a device, back up to Drive, find previous
+  versions, share the folder, make a link, keep a folder synced or show a
+  SHA-256. Files can also be dropped on the desktop app.
+- Transfers can be paused, resumed and retried. One for a device that is
+  offline waits and is sent when the device is back, also after a restart.
+- `jalantol send` takes folders and several files, with `--keep-both`,
+  `--strip-location`, `--later` and `--paths-from`; `jalantol outbox` lists,
+  runs and removes what waits. `jalantol hash` prints SHA-256.
+
+### Who may do what
+
+- `serve --inbox` only receives: its key cannot list, open or replace files,
+  and a taken name keeps both. `--ask` asks before taking files from a new
+  device, in the terminal or the desktop app.
+- `jalantol access add` gives each device its own key, with a role, an expiry
+  and optionally one Tailscale device it works from; `access revoke` turns off
+  one key at once, `access log` shows who opened, downloaded or sent what.
+- `jalantol link` makes a link to one file that expires, optionally after one
+  download. `--qr` shows a share or link as a QR code.
+
+### Fewer leaks
+
+- Private keys, password stores and similar files are held back until you
+  confirm them. `--strip-location` removes location and camera data from JPEG,
+  PNG and WebP photos, and refuses formats it cannot clean.
+- `drive run --encrypt --hide-names` also hides file and folder names from
+  Google Drive. The device name, sizes and dates stay visible.
+- Files received in an inbox are marked as downloaded on Windows and macOS.
+- Several wrong keys from one device raise an alert. A share takes at most
+  512 connections, 128 per address.
+- Keys are wiped from memory after use, crash dumps are off, and a key copied
+  in the desktop app leaves the clipboard after a minute.
+
+### Faster
+
+- Checksums on ARM64 use the CPU's SHA-256 instructions. On a DGX Spark, over
+  loopback, sending one 2 GB file went from about 12 to 5 seconds and pushing
+  3000 files of 4 KB from about 13.5 to 2.7 seconds (medians of 5 and 6 runs
+  on a machine doing other work). Small files travel in batches,
+  and a file is read once while it is sent. Older hosts still work.
+
+### Also
+
+- The share page and the desktop app's sending, sharing and setup pages are
+  available in Indonesian. The Drive dashboard is still in English.
+- Right-clicking a row in the dashboard opens a menu.
+- `key save` accepts inbox keys.
+- CI fuzzes a running share, audits dependencies weekly and requires a reason
+  on every `unsafe` block.
+
 ## 0.8.4
 
 0.8.3 was tagged but never released: its build stopped on a test that only

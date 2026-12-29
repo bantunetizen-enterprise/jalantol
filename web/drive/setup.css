@@ -13,7 +13,7 @@ b{display:inline-grid;place-items:center;width:28px;height:28px;margin-right:6px
 .eyebrow{color:var(--accent);font-size:11px;font-weight:700;letter-spacing:2px}
 p,small{margin:var(--space-2) 0 var(--space-4);color:var(--hint);overflow-wrap:anywhere}
 small{display:block;margin:7px 0;font-size:12px}
-input:not([type=checkbox]){width:100%;min-width:0}
+input:not([type=checkbox],[type=radio]){width:100%;min-width:0}
 label{display:block;margin:var(--space-3) 0 5px;font-size:var(--text-sm);font-weight:600}
 input[type=checkbox]{width:17px;height:17px}
 details{margin-top:var(--space-4)}summary{cursor:pointer;font-weight:600}

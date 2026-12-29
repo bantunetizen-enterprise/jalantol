@@ -13,7 +13,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_jalantol");
 const KEY: &str = "fedcba0987654321fedcba0987654321";
 
 /// A share with a fixed key, its address, and the banner it printed.
-struct Share(Child, String, Vec<String>);
+struct Share(
+    Child,
+    String,
+    Vec<String>,
+    #[allow(dead_code)] tempfile::TempDir,
+);
 impl Drop for Share {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -21,8 +26,11 @@ impl Drop for Share {
     }
 }
 fn share(root: &Path) -> Share {
+    let state = tempdir().unwrap();
     let mut child = Command::new(BIN)
         .env("JALANTOL_TOKEN", KEY)
+        .env("JALANTOL_STATE_DIR", state.path())
+        .env("JALANTOL_CACHE_DIR", state.path().join("cache"))
         .arg("serve")
         .arg(root)
         .args(["--port", "0"])
@@ -42,7 +50,7 @@ fn share(root: &Path) -> Share {
             break;
         }
     }
-    Share(child, addr, banner)
+    Share(child, addr, banner, state)
 }
 
 fn jalantol(key: &str, args: &[&str]) -> std::process::Output {

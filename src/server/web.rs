@@ -105,9 +105,9 @@ fn leaf(path: &str) -> &str {
 
 /// One page of a folder, or of its whole subtree when `deep`, filtered by name
 /// and sorted the way the browser shows it. Never hashes files.
-pub(super) fn page(s: &Share, q: &Params) -> Result<Page, Failure> {
+pub(super) fn page(s: &Share, q: &Params, write: bool) -> Result<Page, Failure> {
     let source = files::Source::Confined(&s.dir);
-    let list = |rel: &str| files::list_from(&source, &s.root, rel, false, s.write, None);
+    let list = |rel: &str| files::list_from(&source, &s.root, rel, false, write, None);
     let mut listing = list(&q.path).map_err(|_| INVALID)?;
     let term = q.q.to_lowercase();
     let matching =
@@ -187,10 +187,16 @@ pub(super) struct Archive {
 /// Stream the chosen files and folders as one uncompressed ZIP.
 pub(super) async fn archive(
     State(s): State<Shared>,
+    Extension(From(ip)): Extension<From>,
     Form(form): Form<Archive>,
 ) -> Result<Response, Failure> {
-    if !bool::from(s.token.as_bytes().ct_eq(form.key.as_bytes())) {
-        return Err(DENIED);
+    let key = Secret::from(form.key);
+    let caller = authorize(&s, &key, ip)?;
+    if caller.path.is_some() {
+        return Err(ONE_FILE);
+    }
+    if caller.role == Role::Drop {
+        return Err(SEND_ONLY);
     }
     let paths: Vec<String> = serde_json::from_str(&form.paths).map_err(|_| INVALID)?;
     if paths.is_empty() {
@@ -227,6 +233,9 @@ pub(super) async fn archive(
     spawn_blocking(move || {
         let _permit = permit;
         let out = io::BufWriter::with_capacity(256 * 1024, Channel(tx.clone()));
+        let what = items.iter().map(|(p, _)| p.as_str()).take(20);
+        let what = what.collect::<Vec<_>>().join(", ");
+        s.note(ip, &caller.name, "download", &what, None);
         if let Err(e) = write_zip(&s, items, strip, out) {
             // Ends the body with an error, so a partial archive never looks whole.
             let _ = tx.blocking_send(Err(e));

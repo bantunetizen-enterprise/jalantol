@@ -3,7 +3,7 @@
 <title>Jalantol · Share a folder</title><link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="components.css"><link rel="stylesheet" href="setup.css"><link rel="stylesheet" href="share.css"></head>
 <body>
 <header><span class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#096848"/><path d="M9 31L16 9M31 31L24 9" stroke="white" stroke-width="3"/><path d="M20 10V31" stroke="#ffcb6c" stroke-width="2.5" stroke-dasharray="5 4"/></svg>Jalantol</span>
-<nav aria-label="Desktop sections"><a href="setup.html">Drive backup</a><a href="share.html" aria-current="page">Share a folder</a></nav>
+<nav aria-label="Desktop sections"><a href="setup.html">Drive backup</a><a href="share.html" aria-current="page">Share a folder</a><button id="sendFiles">Send files</button></nav>
 <span id="status" role="status">Checking this computer…</span></header>
 <main>
 <aside><span class="eyebrow">FOLDER SHARING</span><h1>Open it<br>anywhere.</h1>
@@ -18,19 +18,46 @@
 <label class="check"><input type="checkbox" id="tailscale">Reachable from my Tailscale devices</label>
 <small>Off: only this computer can open the share, which is handy for a first try.</small>
 <small id="firewall" hidden>Windows may ask whether Jalantol can use the network. Choose <strong>Allow</strong> for private networks, or your other devices cannot connect.</small>
-<label class="check"><input type="checkbox" id="write">Allow uploads and replacements</label>
-<small id="writeHint">Anyone with the key can add files, and replace files through sync, anywhere in this folder. To only receive files, share a dedicated inbox.</small>
+<div role="radiogroup" aria-label="What others can do">
+<label class="check"><input type="radio" name="access" id="read" checked>Read only</label>
+<label class="check"><input type="radio" name="access" id="write">Read, upload and replace</label>
+<small>Anyone with the key can add files, and replace files through sync, anywhere in this folder.</small>
+<label class="check"><input type="radio" name="access" id="inbox">Inbox: receive files only</label>
+<small>Others can send files here but cannot see, open or replace anything in the folder.</small></div>
+<div id="askRow" hidden><label class="check"><input type="checkbox" id="ask">Ask me before a new device sends files</label>
+<small>You can accept once or always for that device.</small></div>
 <label class="check"><input type="checkbox" id="keep">Keep the same access key next time</label>
 <small>For devices that sync on a schedule: they keep working after this share restarts. The key is kept in this computer's credential store. Turn it off to retire the key; the next one is new.</small>
 <button class="primary" id="start" disabled>Start sharing →</button>
 <small id="missing" aria-live="polite"></small>
 </div>
 <div id="running" hidden>
-<h2>Sharing <span id="name"></span></h2>
+<div id="offers" aria-live="assertive"></div>
+<div id="alerts" class="notice" hidden role="status"></div>
+<h2>Sharing <span id="name" translate="no"></span></h2>
 <p id="mode"></p>
 <label for="url">Address</label><div class="path"><input id="url" readonly><button id="copyUrl">Copy</button><button id="open">Open</button></div>
-<label for="key">Access key</label><div class="path"><input id="key" type="password" readonly autocomplete="off"><button id="reveal" aria-pressed="false">Show</button><button id="copyKey">Copy</button></div>
+<label for="key">Access key</label><div class="path"><input id="key" type="password" readonly autocomplete="off"><button id="reveal" aria-pressed="false">Show</button><button id="copyKey">Copy</button><button id="showQr" aria-expanded="false">QR code</button></div>
+<div id="qrBox" hidden><svg id="qr" role="img" aria-label="QR code that opens this share with its key"></svg><small>Scan with a phone on your tailnet. The code holds the access key, so show it only to people you trust.</small></div>
 <small id="keyHint">Send the address and key separately. A new key is made each time the share starts, so stopping it locks everyone out.</small>
+<div id="receivedBox" hidden><h3>Received</h3><ul id="received"></ul><button id="openFolder">Open folder</button></div>
+<details id="linkBox"><summary>Link to one file</summary>
+<label for="linkFile">File in this folder</label><div class="path"><input id="linkFile" readonly placeholder="Choose a file"><button id="chooseLink">Browse</button></div>
+<label for="linkFor">The link works for</label><select id="linkFor"><option value="1h">1 hour</option><option value="1d" selected>1 day</option><option value="7d">7 days</option></select>
+<label class="check"><input type="checkbox" id="linkOnce">Only one download</label>
+<button id="makeLink">Make link</button>
+<div id="linkMade" hidden><div class="path"><input id="link" readonly aria-label="Link"><button id="copyLink">Copy</button></div>
+<svg id="linkQr" role="img" aria-label="QR code of the link"></svg></div></details>
+<details id="accessBox"><summary>Devices and activity</summary>
+<p>Give each device its own key. Turning one off leaves the others working.</p>
+<ul id="keys"></ul>
+<label for="keyName">New key for</label><input id="keyName" maxlength="40" autocomplete="off" placeholder="Phone">
+<label for="keyRole">It may</label><select id="keyRole"><option value="read">Read</option><option value="drop">Send files only</option><option value="write">Read and write</option></select>
+<label for="keyDevice">Only from this Tailscale device (optional)</label><input id="keyDevice" autocomplete="off" spellcheck="false">
+<label for="keyFor">It works for</label><select id="keyFor"><option value="">Until I turn it off</option><option value="1d">1 day</option><option value="30d">30 days</option></select>
+<button id="addKey">Make key</button>
+<div id="keyMade" hidden><div class="path"><input id="newKey" readonly aria-label="New key"><button id="copyNew">Copy</button></div><small>This key is shown only now.</small></div>
+<h3>Recent activity</h3><ul id="log" translate="no"></ul></details>
 <small id="firewallRunning" hidden>Another device cannot connect? Check that Windows Firewall allows <code>jalantol.exe</code> on private networks.</small>
 <small>This computer stays awake while the folder is shared, also on battery. Closing a laptop's lid can still put it to sleep, so keep it open and plugged in for long transfers. The tray menu shows the share and can stop it when this window is closed.</small>
 <button class="primary danger" id="stop">Stop sharing</button>
@@ -42,4 +69,4 @@
 <button class="primary danger" id="lockedStop" hidden>Stop sharing</button>
 </div>
 <p id="message" role="alert"></p></section></main>
-<script src="share.js"></script></body></html>
+<script src="lang.js"></script><script src="share.js"></script></body></html>

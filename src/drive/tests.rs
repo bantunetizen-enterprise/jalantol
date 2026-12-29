@@ -298,6 +298,9 @@ fn listener() -> (TcpListener, String) {
     (l, url)
 }
 fn fixture(encrypted: bool) -> (tempfile::TempDir, Arc<Hub>, Data) {
+    fixture_with(encrypted, false)
+}
+fn fixture_with(encrypted: bool, hide_names: bool) -> (tempfile::TempDir, Arc<Hub>, Data) {
     let (l, base) = listener();
     let data = Data::default();
     let state = data.clone();
@@ -332,6 +335,7 @@ fn fixture(encrypted: bool) -> (tempfile::TempDir, Arc<Hub>, Data) {
         vault: zeroize::Zeroizing::new([8; 32]),
         backup: Some(zeroize::Zeroizing::new([9; 32])),
         encrypted,
+        hide_names,
         peers: BTreeMap::new(),
         coordinator: None,
         pair: None,
@@ -1137,6 +1141,7 @@ fn pick<'a>(device: &'a str, dest: Option<&'a str>) -> rescue::Pick<'a> {
         device,
         dest,
         before: None,
+        key: None,
     }
 }
 
@@ -2584,6 +2589,7 @@ fn the_timeline_finds_the_run_that_changed_everything_and_compare_proves_it() ->
             device: "studio",
             dest: None,
             before: Some(rescue::parse_before(before)?),
+            key: None,
         };
         // The damaged folder, against the backup before the attack.
         let key = h.backup.as_deref();
@@ -2953,5 +2959,115 @@ fn the_timeline_shows_files_renamed_by_ransomware() -> Result<()> {
             && row.contains("<- 6 of 6 earlier files renamed at once"),
         "{timeline}"
     );
+    Ok(())
+}
+
+#[test]
+fn hidden_names_reveal_nothing_and_restore_with_the_key() -> Result<()> {
+    let (tmp, h, data) = fixture_with(true, true);
+    let key = *h.backup.as_deref().unwrap();
+    fs::create_dir_all(h.root.join("Klien Rahasia/2026"))?;
+    fs::write(h.root.join("Klien Rahasia/2026/kontrak.pdf"), "isi kontrak")?;
+    fs::write(h.root.join("Klien Rahasia/catatan.txt"), "catatan")?;
+    // The same contents under another path become a `.jtref` marker.
+    fs::write(h.root.join("Klien Rahasia/salinan.txt"), "catatan")?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    // Nothing Drive stores names a file, a folder or a guessable path.
+    {
+        let s = data.lock().unwrap();
+        let mut hidden = 0;
+        for m in s.meta.values() {
+            let text = m.to_string();
+            for word in [
+                "Rahasia",
+                "2026/",
+                "kontrak",
+                "catatan",
+                "salinan",
+                "\"archive",
+            ] {
+                assert!(!text.contains(word), "{word}: {text}");
+            }
+            for path in [
+                "archive/Klien Rahasia/catatan.txt",
+                "archive/Klien Rahasia/salinan.txt",
+            ] {
+                assert!(!text.contains(&hex::encode(Sha256::digest(path))), "{text}");
+            }
+            hidden += usize::from(m["name"].as_str().is_some_and(|n| n.starts_with("jt1~")));
+        }
+        // Three folders and three objects.
+        assert_eq!(hidden, 6);
+    }
+    // A second run finds its folders again and uploads nothing twice.
+    let before = data.lock().unwrap().meta.len();
+    fs::write(h.root.join("Klien Rahasia/baru.txt"), "baru")?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    assert_eq!(data.lock().unwrap().meta.len(), before + 1);
+
+    let locked = rescue::list(&h.google, &pick("studio", None)).unwrap_err();
+    assert!(locked.to_string().contains("hidden names"), "{locked}");
+    let with = |dest, key| rescue::Pick {
+        key: Some(key),
+        ..pick("studio", dest)
+    };
+    assert!(rescue::list(&h.google, &with(None, &[1; 32])).is_err());
+    for dest in [None, Some("archive")] {
+        let out = tmp.path().join(format!("out-{}", dest.is_some()));
+        let report = rescue::restore_drive(&h.google, &with(dest, &key), &out, false, Some(&key))?;
+        assert!(report.contains("4 of 4 files"), "{report}");
+        let folder = out.join("archive/Klien Rahasia");
+        assert_eq!(fs::read(folder.join("2026/kontrak.pdf"))?, b"isi kontrak");
+        assert_eq!(fs::read(folder.join("salinan.txt"))?, b"catatan");
+    }
+    // An object somebody renamed in Drive is still noticed.
+    let object = h.version(1)?;
+    let meta = h.google.meta(&object.remote)?.unwrap();
+    assert!(object.same(&meta));
+    let mut renamed = meta.clone();
+    renamed["name"] = json!("lain.jtenc");
+    assert!(!object.same(&renamed));
+    Ok(())
+}
+
+/// Turning the option on later leaves earlier uploads where they are, and one
+/// restore brings back both.
+#[test]
+fn hidden_and_plain_names_restore_together() -> Result<()> {
+    let (tmp, h, _data) = fixture(true);
+    let key = *h.backup.as_deref().unwrap();
+    fs::write(h.root.join("lama.txt"), "lama")?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    let google = &h.google;
+    let hidden = transfer::hide_path(&key, "archive/baru.txt")?;
+    let (folder, name) = hidden.split_once('/').unwrap();
+    let parent = google.folder(&format!("Jalantol/studio/{folder}"))?;
+    google.create_empty(&json!({"id":google.id()?,"name":format!("{name}.jtenc"),
+        "parents":[parent],"mimeType":"application/octet-stream","appProperties":{
+        "jalantol":"encrypted-v2","length":"0",
+        "path":hex::encode(Sha256::digest(&hidden))}}))?;
+    let list = rescue::list(
+        google,
+        &rescue::Pick {
+            key: Some(&key),
+            ..pick("studio", None)
+        },
+    )?;
+    assert!(
+        list.contains("archive/lama.txt") && list.contains("archive/baru.txt"),
+        "{list}"
+    );
+    assert!(!list.contains("renamed"), "{list}");
+    // A file that only looks like a hidden name keeps it.
+    for name in ["jt1~notes.txt", "jt1~", "jt1~YWJj"] {
+        assert!(matches!(
+            transfer::show_name(Some(&key), "", name),
+            transfer::Name::Plain
+        ));
+    }
+    let _ = tmp;
     Ok(())
 }

@@ -10,12 +10,19 @@ use std::{
     process::Command,
 };
 
+/// What people can do with the share.
+#[derive(Clone, Copy)]
+pub struct Mode {
+    pub write: bool,
+    pub inbox: bool,
+}
+
 /// What `service install` writes into the unit.
 pub struct Unit<'a> {
     pub exe: &'a Path,
     pub folder: &'a Path,
     pub env: &'a Path,
-    pub write: bool,
+    pub mode: Mode,
     pub port: u16,
     /// A specific address instead of this machine's Tailscale address.
     pub bind: Option<std::net::Ipv4Addr>,
@@ -63,8 +70,11 @@ impl Unit<'_> {
         if self.port != 7433 {
             exec.extend(["--port".into(), self.port.to_string()]);
         }
-        if self.write {
+        if self.mode.write {
             exec.push("--write".into());
+        }
+        if self.mode.inbox {
+            exec.push("--inbox".into());
         }
         format!(
             "# Written by `jalantol service install`. Change it with that command.\n\
@@ -222,7 +232,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
 pub fn install(
     folder: &Path,
     name: &str,
-    write: bool,
+    mode: Mode,
     port: u16,
     bind: Option<std::net::Ipv4Addr>,
     rotate: bool,
@@ -234,6 +244,9 @@ pub fn install(
     check_name(name)?;
     let folder = folder.canonicalize().context("select an existing folder")?;
     ensure!(folder.is_dir(), "select a folder");
+    if mode.inbox {
+        crate::access::check_inbox(&folder)?;
+    }
     let exe = std::env::current_exe()?.canonicalize()?;
     let p = paths(name)?;
     fs::create_dir_all(p.env.parent().unwrap())?;
@@ -247,7 +260,7 @@ pub fn install(
         exe: &exe,
         folder: &folder,
         env: &p.env,
-        write,
+        mode,
         port,
         bind,
     };
@@ -345,13 +358,16 @@ mod tests {
             exe: Path::new("/usr/local/bin/jalantol"),
             folder: Path::new("/home/nama/hasil training/100%"),
             env: Path::new("/home/nama/.config/jalantol/share.env"),
-            write: true,
+            mode: Mode {
+                write: true,
+                inbox: true,
+            },
             port: 7434,
             bind: None,
         }
         .render();
         assert!(unit.contains(
-            "ExecStart=/usr/local/bin/jalantol serve \"/home/nama/hasil training/100%%\" --tailscale --port 7434 --write\n"
+            "ExecStart=/usr/local/bin/jalantol serve \"/home/nama/hasil training/100%%\" --tailscale --port 7434 --write --inbox\n"
         ), "{unit}");
         assert!(unit.contains("EnvironmentFile=/home/nama/.config/jalantol/share.env\n"));
         assert!(unit.contains("Restart=on-failure\n"));
@@ -365,7 +381,10 @@ mod tests {
             exe: Path::new("/opt/jt/jalantol"),
             folder: Path::new("/srv/data$1"),
             env: Path::new("/e"),
-            write: false,
+            mode: Mode {
+                write: false,
+                inbox: false,
+            },
             port: 7433,
             bind: Some(std::net::Ipv4Addr::LOCALHOST),
         }

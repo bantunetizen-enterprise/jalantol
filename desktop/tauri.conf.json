@@ -24,7 +24,8 @@
         {
           "identifier": "main",
           "windows": [
-            "main"
+            "main",
+            "send"
           ],
           "permissions": [
             "core:default"

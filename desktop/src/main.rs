@@ -1,4 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod desk;
+mod send;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -21,6 +24,8 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
+use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, String>;
 type Shared = Arc<Mutex<Supervisor>>;
@@ -87,6 +92,9 @@ struct Config {
     peers: Vec<String>,
     #[serde(default)]
     encrypt: bool,
+    /// Hide file and folder names from Drive; only with `encrypt`.
+    #[serde(default)]
+    hide_names: bool,
 }
 impl Config {
     fn check(&self) -> Result<()> {
@@ -453,20 +461,26 @@ struct ShareOptions {
     /// Keep the same access key across restarts, for scheduled syncs.
     #[serde(default)]
     keep: bool,
+    /// Receive only: the key can add files but not see any.
+    #[serde(default)]
+    inbox: bool,
+    /// Ask before an unknown device may send files to the inbox.
+    #[serde(default)]
+    ask: bool,
 }
 /// The credential-store entry for a folder's kept share key.
 fn kept_entry(folder: &Path) -> Result<keyring::Entry> {
     keyring::Entry::new("jalantol-desktop-share", &folder.display().to_string()).map_err(error)
 }
 /// The folder's kept key, made and stored the first time.
-fn kept_key(folder: &Path) -> Result<String> {
+fn kept_key(folder: &Path) -> Result<Zeroizing<String>> {
     let entry = kept_entry(folder)?;
     if let Ok(key) = entry.get_password() {
-        return Ok(key);
+        return Ok(key.into());
     }
-    let mut bytes = [0; 24];
-    getrandom::fill(&mut bytes).map_err(error)?;
-    let key = hex::encode(bytes);
+    let mut bytes = Zeroizing::new([0; 24]);
+    getrandom::fill(&mut *bytes).map_err(error)?;
+    let key = Zeroizing::new(hex::encode(*bytes));
     entry
         .set_password(&key)
         .map_err(|e| format!("Could not store the key in this computer's credential store: {e}"))?;
@@ -506,8 +520,9 @@ struct Sharing {
     stdin: Option<ChildStdin>,
     options: ShareOptions,
     url: String,
-    key: String,
+    key: Zeroizing<String>,
     stopped: bool,
+    desk: Arc<Mutex<desk::Desk>>,
     /// Dropped after `stop`, so the computer may sleep once the share ends.
     _awake: Option<awake::Awake>,
 }
@@ -533,10 +548,12 @@ impl Sharing {
     /// What the share page shows. A locked desktop hides the address and key.
     fn info(&self, locked: bool) -> Value {
         let mut info = json!({"folder":self.options.folder,"write":self.options.write,
-            "tailscale":self.options.tailscale,"keep":self.options.keep});
+            "tailscale":self.options.tailscale,"keep":self.options.keep,
+            "inbox":self.options.inbox,"ask":self.options.ask});
         if !locked {
             info["url"] = json!(self.url);
-            info["key"] = json!(self.key);
+            info["key"] = json!(*self.key);
+            info["desk"] = self.desk.lock().unwrap().show();
         }
         info
     }
@@ -553,7 +570,9 @@ impl Sharing {
     /// The tray item that stops this share.
     fn label(&self) -> String {
         let name = self.name();
-        let access = if self.options.write {
+        let access = if self.options.inbox {
+            "inbox"
+        } else if self.options.write {
             "read + write"
         } else {
             "read only"
@@ -571,7 +590,7 @@ impl Drop for Sharing {
 #[derive(Default, Debug, PartialEq)]
 struct Banner {
     url: String,
-    key: String,
+    key: Zeroizing<String>,
 }
 impl Banner {
     /// Reads one line of `jalantol serve` output; true once the share is ready.
@@ -584,7 +603,7 @@ impl Banner {
         if let Some(key) = line.strip_prefix("Access key: ")
             && !key.trim().contains(' ')
         {
-            self.key = key.trim().into();
+            self.key = Zeroizing::new(key.trim().into());
         }
         line.starts_with("Press Ctrl") && !self.url.is_empty() && !self.key.is_empty()
     }
@@ -651,7 +670,7 @@ fn serve(
         None
     };
     match &kept {
-        Some(key) => cmd.env("JALANTOL_TOKEN", key),
+        Some(key) => cmd.env("JALANTOL_TOKEN", key.as_str()),
         None => cmd.env_remove("JALANTOL_TOKEN"),
     };
     cmd.arg("serve")
@@ -662,7 +681,12 @@ fn serve(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if options.write {
+    if options.inbox {
+        cmd.arg("--inbox");
+        if options.ask {
+            cmd.arg("--ask");
+        }
+    } else if options.write {
         cmd.arg("--write");
     }
     if options.tailscale {
@@ -679,8 +703,9 @@ fn serve(
         stdin,
         options,
         url: String::new(),
-        key: String::new(),
+        key: Zeroizing::default(),
         stopped: false,
+        desk: Default::default(),
         _awake,
     };
     let detail = Arc::new(Mutex::new(String::new()));
@@ -695,10 +720,13 @@ fn serve(
             });
         });
     }
-    let (tx, lines) = mpsc::channel::<String>();
+    let (tx, lines) = mpsc::channel::<Zeroizing<String>>();
+    let desk = sharing.desk.clone();
     thread::spawn(move || {
         each_line(stdout, |line| {
-            let _ = tx.send(line);
+            if !desk.lock().unwrap().read(&line) {
+                let _ = tx.send(line.into());
+            }
         })
     });
     // A kept key is not printed by the share: the app already knows it.
@@ -962,6 +990,9 @@ fn start(config: &Config, log: &Log) -> Result<Running> {
     }
     if config.encrypt {
         cmd.arg("--encrypt");
+        if config.hide_names {
+            cmd.arg("--hide-names");
+        }
     }
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -1785,6 +1816,14 @@ fn monitor(
             }
             s.reap_share();
             share_item(&share, &s);
+            let news = s
+                .share
+                .as_ref()
+                .map(|r| r.desk.lock().unwrap().news())
+                .unwrap_or_default();
+            for text in news {
+                notify(&app, &text);
+            }
             if s.running
                 .as_mut()
                 .is_some_and(|r| r.child.try_wait().ok().flatten().is_some())
@@ -1867,7 +1906,61 @@ fn shutdown(state: &Shared) {
     let _ = share.join();
 }
 
+fn notify(app: &tauri::AppHandle, text: &str) {
+    let _ = app
+        .notification()
+        .builder()
+        .title("Jalantol")
+        .body(text)
+        .show();
+}
+/// Opens the send window with `paths`, or as it is when there are none.
+/// Building a window waits for the event loop, so never from inside it.
+fn open_send(app: &tauri::AppHandle, paths: Vec<PathBuf>) {
+    let app = app.clone();
+    thread::spawn(move || {
+        if !paths.is_empty() {
+            app.state::<send::Shared>().lock().unwrap().pick(paths);
+        }
+        if let Some(win) = app.get_webview_window("send") {
+            let _ = win.eval("location.reload()");
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            return;
+        }
+        let page = tauri::WebviewUrl::App("send.html".into());
+        let _ = tauri::WebviewWindowBuilder::new(&app, "send", page)
+            .title("Send with Jalantol")
+            .inner_size(620.0, 760.0)
+            .min_inner_size(420.0, 480.0)
+            .center()
+            .build();
+    });
+}
+#[tauri::command]
+fn open_send_window(app: tauri::AppHandle, paths: Vec<PathBuf>) {
+    open_send(&app, paths);
+}
+/// Shows a page of the main window, from the send window.
+#[tauri::command]
+fn open_page(app: tauri::AppHandle, page: String) -> Result<()> {
+    let known = ["share.html", "index.html", "setup.html"];
+    if !known.contains(&page.split('#').next().unwrap_or_default()) {
+        return Err("Unknown page.".into());
+    }
+    let win = app
+        .get_webview_window("main")
+        .ok_or("The main window is closed.")?;
+    // As a JSON string, so nothing in the address can end the statement.
+    win.eval(format!("location.assign({})", json!(page)))
+        .map_err(error)?;
+    show(&app);
+    Ok(())
+}
+
 fn main() {
+    desk::no_crash_dumps();
     // WebKitGTK's DMA-BUF renderer can leave the window blank on NVIDIA's driver
     // ("Failed to create GBM buffer"). An existing setting wins.
     #[cfg(target_os = "linux")]
@@ -1881,15 +1974,26 @@ fn main() {
     let _ = client();
     let state = Shared::default();
     let shared = state.clone();
+    let sends = send::Shared::default();
+    send::load(&sends);
+    let sending = sends.clone();
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let args = args.into_iter().map(Into::into);
+            match send::arguments(args, Path::new(&cwd)) {
+                Some(paths) => open_send(app, paths),
+                None => show(app),
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .arg("--startup")
                 .build(),
         )
         .manage(state)
+        .manage(sends.clone())
         .invoke_handler(tauri::generate_handler![
             diagnostics,
             startup,
@@ -1912,16 +2016,44 @@ fn main() {
             share_status,
             start_share,
             stop_share,
-            open_share
+            open_share,
+            open_send_window,
+            open_page,
+            send::send_selection,
+            send::send_choose,
+            send::send_browse,
+            send::send_survey,
+            send::send_devices,
+            send::send_save_key,
+            send::send_start,
+            send::send_jobs,
+            send::send_pause,
+            send::send_retry,
+            send::send_remove,
+            send::send_reveal,
+            send::send_hash,
+            send::send_schedule,
+            send::menu_status,
+            send::menu_set,
+            desk::answer_offer,
+            desk::access_list,
+            desk::access_add,
+            desk::access_revoke,
+            desk::make_link,
+            desk::pick_file,
+            desk::open_shared_folder,
+            desk::qr,
+            desk::copy_secret
         ])
         .setup(move |app| {
             let show_item = MenuItem::with_id(app, "show", "Open Jalantol", true, None::<&str>)?;
+            let files = MenuItem::with_id(app, "send", "Send files…", true, None::<&str>)?;
             let progress =
                 MenuItem::with_id(app, "progress", "Checking connection…", false, None::<&str>)?;
             let sharing =
                 MenuItem::with_id(app, "share", "Not sharing a folder", false, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit and stop agent", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &progress, &sharing, &quit])?;
+            let menu = Menu::with_items(app, &[&show_item, &files, &progress, &sharing, &quit])?;
             let tray = TrayIconBuilder::new()
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/icon.png"
@@ -1930,6 +2062,7 @@ fn main() {
                 .tooltip("Jalantol Drive")
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show(app),
+                    "send" => open_send(app, vec![]),
                     "share" => {
                         let state = app.state::<Shared>().inner().clone();
                         let app = app.clone();
@@ -1980,6 +2113,23 @@ fn main() {
                 });
             }
             let handle = app.handle().clone();
+            let teller = handle.clone();
+            thread::spawn(move || {
+                loop {
+                    if let Some(note) = send::tick(&sending) {
+                        notify(&teller, &note);
+                    }
+                    thread::sleep(POLL);
+                }
+            });
+            // Started from the right-click menu: only the small window.
+            let cwd = std::env::current_dir().unwrap_or_default();
+            if let Some(paths) = send::arguments(std::env::args_os(), &cwd) {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+                open_send(&handle, paths);
+            }
             thread::spawn(move || monitor(handle, shared, progress, sharing));
             Ok(())
         })
@@ -1987,6 +2137,7 @@ fn main() {
         .expect("Jalantol could not open");
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
+            send::shutdown(app.state::<send::Shared>().inner());
             shutdown(app.state::<Shared>().inner());
         }
     });
@@ -2002,6 +2153,7 @@ mod tests {
             restore: base.clone(),
             device: "windows".into(),
             encrypt: false,
+            hide_names: false,
             peers: vec![],
         };
         assert!(cfg.check().is_err());
@@ -2074,13 +2226,13 @@ mod tests {
         assert_eq!(banner.key.len(), 48);
         // A kept key is filled in by the app; the share prints only a fingerprint.
         let mut kept = Banner {
-            key: "kept".into(),
+            key: Zeroizing::new("kept".into()),
             ..Banner::default()
         };
         kept.read("Open: http://100.64.0.10:7433/");
         kept.read("Access key: set by JALANTOL_TOKEN (fingerprint 0a1b2c3d4e5f)");
         assert!(kept.read("Press Ctrl+C to stop."));
-        assert_eq!(kept.key, "kept");
+        assert_eq!(*kept.key, "kept");
     }
     #[test]
     fn shares_only_ordinary_folders() {
@@ -2090,6 +2242,8 @@ mod tests {
             write: false,
             tailscale: false,
             keep: false,
+            inbox: false,
+            ask: false,
         };
         assert!(share(base.join("src")).check().is_ok());
         assert!(share(PathBuf::from("src")).check().is_err(), "relative");
@@ -2145,6 +2299,8 @@ mod tests {
             write: false,
             tailscale: false,
             keep: true,
+            inbox: false,
+            ask: false,
         };
         let started = start_sharing_with(
             || panic!("a kept share must not start on another port"),
@@ -2174,6 +2330,8 @@ mod tests {
             write: false,
             tailscale: false,
             keep: false,
+            inbox: false,
+            ask: false,
         };
         let sharing = start_sharing_with(|| Ok(Command::new(&agent)), options, &log)
             .unwrap_or_else(|e| panic!("{e}: {:?}", log.lock().unwrap()));
@@ -2187,7 +2345,7 @@ mod tests {
         assert_eq!(sharing.key.len(), 48);
         let list = reqwest::blocking::Client::new()
             .get(format!("{}list?path=", sharing.url))
-            .bearer_auth(&sharing.key)
+            .bearer_auth(sharing.key.as_str())
             .send()
             .unwrap();
         assert!(list.status().is_success());
@@ -2217,6 +2375,73 @@ mod tests {
             "the share ignored its closed stdin"
         );
         assert!(std::net::TcpStream::connect(&address).is_err());
+    }
+    /// The whole way: a sender asks, the desktop shows it, a locked desktop
+    /// cannot accept, an unlocked one can, and the file arrives.
+    #[test]
+    fn an_inbox_takes_files_only_after_the_owner_accepts() {
+        let Some(agent) = built_agent() else {
+            eprintln!("skipped: build jalantol first");
+            return;
+        };
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("jalantol-inbox-{}", std::process::id())));
+        let folder = scratch.0.join("inbox");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = scratch.0.join("a photo.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let base = || {
+            let mut cmd = Command::new(&agent);
+            cmd.env("JALANTOL_STATE_DIR", scratch.0.join("state"));
+            cmd
+        };
+        let options = ShareOptions {
+            folder: folder.clone(),
+            write: false,
+            tailscale: false,
+            keep: false,
+            inbox: true,
+            ask: true,
+        };
+        let sharing = start_sharing_with(|| Ok(base()), options, &Log::default()).unwrap();
+        let host = sharing.url.replace("http://", "").replace('/', "");
+        let key = sharing.key.to_string();
+        let mut s = Supervisor {
+            share: Some(sharing),
+            ..Default::default()
+        };
+        let mut sender = base()
+            .args(["send", &host])
+            .arg(&file)
+            .env("JALANTOL_TOKEN", key)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let shown = |s: &mut Supervisor| share_state(s)["running"]["desk"].clone();
+        let until = Instant::now() + Duration::from_secs(20);
+        while shown(&mut s)["offers"][0]["id"].is_null() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let offer = shown(&mut s)["offers"][0].clone();
+        assert_eq!(offer["names"][0], "a photo.txt");
+        let id = offer["id"].as_str().unwrap();
+        s.locked = true;
+        assert!(shown(&mut s).is_null(), "a locked desktop shows no offer");
+        assert!(desk::reply(&mut s, id, "accept").is_err());
+        assert!(!folder.join("a photo.txt").exists());
+        s.locked = false;
+        assert!(desk::reply(&mut s, id, "accept\nalways 1").is_err());
+        desk::reply(&mut s, id, "accept").unwrap();
+        assert!(sender.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("a photo.txt")).unwrap(),
+            "hello"
+        );
+        while shown(&mut s)["received"][0].is_null() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(shown(&mut s)["received"][0]["path"], "a photo.txt");
+        assert!(desk::reply(&mut s, id, "accept").is_err(), "answered once");
     }
     #[test]
     fn a_share_without_drive_still_locks() {

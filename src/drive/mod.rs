@@ -260,6 +260,10 @@ pub struct Options {
     /// Always encrypt new uploads on this device with JALANTOL_BACKUP_KEY.
     #[arg(long)]
     encrypt: bool,
+    /// Also hide file and folder names in new uploads from Drive. The device
+    /// name, sizes and dates stay visible. Needs --encrypt.
+    #[arg(long, requires = "encrypt")]
+    hide_names: bool,
     /// Allow paired dashboard access to status only.
     #[arg(long)]
     read_only: bool,
@@ -546,6 +550,7 @@ struct Hub {
     vault: zeroize::Zeroizing<[u8; 32]>,
     backup: Option<zeroize::Zeroizing<[u8; 32]>>,
     encrypted: bool,
+    hide_names: bool,
     peers: BTreeMap<String, String>,
     coordinator: Option<String>,
     runtime: Runtime,
@@ -803,16 +808,6 @@ pub fn run(action: Action) -> Result<()> {
     // Take every key out of the environment before any thread or child process
     // starts, so helpers, notifications and browsers never inherit them.
     auth::capture_env();
-    // Keys live in this process's memory: never write them into a core dump.
-    #[cfg(unix)]
-    {
-        let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: setrlimit only reads the struct passed by reference.
-        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
-    }
     if let Action::Recover {
         drive_id,
         input,
@@ -949,10 +944,12 @@ pub fn run(action: Action) -> Result<()> {
         } => {
             validate_device(&device)?;
             let (google, vault) = signed_in(&base)?;
+            let backup = auth::key_or_stored(&base, "JALANTOL_BACKUP_KEY", || Ok(vault.clone()))?;
             let pick = rescue::Pick {
                 device: &device,
                 dest: dest.as_deref(),
                 before: before.as_deref().map(rescue::parse_before).transpose()?,
+                key: backup.as_deref(),
             };
             if timeline {
                 println!("{}", rescue::timeline(&google, &pick)?);
@@ -963,15 +960,11 @@ pub fn run(action: Action) -> Result<()> {
                     output.is_none(),
                     "give --compare FOLDER or an output folder, not both"
                 );
-                // Names and sizes need no key.
-                let backup = if quick {
-                    None
-                } else {
-                    auth::key_or_stored(&base, "JALANTOL_BACKUP_KEY", || Ok(vault.clone()))?
-                };
+                // Sizes need no key.
+                let backup = backup.as_ref().filter(|_| !quick);
                 println!(
                     "{}",
-                    rescue::compare(&google, &pick, &folder, backup.as_deref(), quick)?
+                    rescue::compare(&google, &pick, &folder, backup.map(|k| &**k), quick)?
                 );
                 return Ok(());
             }
@@ -979,7 +972,6 @@ pub fn run(action: Action) -> Result<()> {
                 println!("{}", rescue::list(&google, &pick)?);
                 return Ok(());
             };
-            let backup = auth::key_or_stored(&base, "JALANTOL_BACKUP_KEY", || Ok(vault.clone()))?;
             let report = rescue::restore_drive(&google, &pick, &output, resume, backup.as_deref())?;
             println!("{report}");
             return Ok(());
@@ -1186,6 +1178,7 @@ pub fn run(action: Action) -> Result<()> {
         vault,
         backup,
         encrypted: opts.encrypt,
+        hide_names: opts.hide_names,
         peers,
         coordinator,
         pair,

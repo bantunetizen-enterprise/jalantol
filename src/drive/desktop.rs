@@ -154,6 +154,7 @@ pub fn monitor(h: Arc<Hub>) {
                     fn SetThreadExecutionState(flags: u32) -> u32;
                 }
                 // Thread-local inhibition is reset by clearing ES_SYSTEM_REQUIRED or thread exit.
+                // SAFETY: a plain Win32 call that takes flags and no pointers.
                 unsafe {
                     SetThreadExecutionState(0x80000000 | u32::from(awake));
                 }

@@ -5,6 +5,13 @@ const selected = new Set(),
 let initialSource = null, projectQueue = null;
 function prefill() {
   const args = new URLSearchParams(location.hash.slice(1));
+  if (args.has("find")) {
+    // From "Previous versions" in the send window.
+    history.replaceState(null, "", location.pathname);
+    $("search").value = args.get("find");
+    go("History");
+    return;
+  }
   if (!args.has("source")) return;
   history.replaceState(null, "", location.pathname);
   const source = args.get("source");
@@ -899,8 +906,86 @@ $("rows").oncontextmenu = (e) => {
   const row = e.target.closest("[data-id]");
   if (!row) return;
   e.preventDefault();
-  row.querySelector("[data-op=inspect],[data-op=details]")?.click();
+  rowMenu(row, e.clientX, e.clientY);
 };
+/* The right-click menu of a row: its own buttons, then what the details offer. */
+let closeMenu = () => {};
+function rowMenu(row, x, y) {
+  closeMenu();
+  const { device } = row.dataset,
+    id = +row.dataset.id,
+    opener = row.querySelector("[data-op=inspect],[data-op=details]"),
+    saved = opener?.dataset.op === "inspect" && allJobs("history").find((j) => j.device === device && j.id === id);
+  const items = [];
+  if (opener) items.push(["Details", () => opener.click()]);
+  for (const b of row.querySelectorAll("button[data-op],button[data-do]"))
+    if (b !== opener && !b.disabled) items.push([b.getAttribute("aria-label") || b.textContent.trim(), () => b.click()]);
+  if (saved) {
+    const windows = /^Win/.test(navigator.platform);
+    const through = (op) => () => {
+      inspect(device, id);
+      $("form").querySelector("[data-do=" + op + "]")?.click();
+    };
+    const put = (text) => run(async () => {
+      await copy(text);
+      notify("Copied");
+    });
+    items.push(
+      ["Restore to a device", through("another")],
+      ["Upload new version", through("version")],
+      ["Open source folder", through("open")],
+      ["Copy path", put(windows ? saved.path.replaceAll("/", "\\") : saved.path)],
+      ["Copy SHA-256", put(saved.hash)],
+      ["Copy private Drive URL", put("https://drive.google.com/open?id=" + saved.remote)],
+    );
+  }
+  if (!items.length) return;
+  const box = document.createElement("div"),
+    before = document.activeElement;
+  box.id = "rowMenu";
+  box.setAttribute("role", "menu");
+  for (const [text, act] of items) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = text;
+    b.setAttribute("role", "menuitem");
+    b.onclick = () => {
+      closeMenu();
+      act();
+    };
+    box.append(b);
+  }
+  document.body.append(box);
+  // The Menu key gives no pointer position: open at the row.
+  if (!x && !y) ({ left: x, top: y } = row.getBoundingClientRect());
+  box.style.left = Math.max(4, Math.min(x, innerWidth - box.offsetWidth - 4)) + "px";
+  box.style.top = Math.max(4, Math.min(y, innerHeight - box.offsetHeight - 4)) + "px";
+  box.firstChild.focus();
+  const outside = (e) => box.contains(e.target) || closeMenu();
+  box.onkeydown = (e) => {
+    const all = [...box.children],
+      at = all.indexOf(document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: -1 }[e.key];
+    if (e.key === "Escape" || e.key === "Tab") {
+      e.preventDefault();
+      closeMenu();
+      before?.focus?.();
+    } else if (to !== undefined) {
+      e.preventDefault();
+      all.at(to % all.length).focus();
+    }
+  };
+  document.addEventListener("pointerdown", outside, true);
+  document.addEventListener("scroll", outside, true);
+  addEventListener("blur", outside);
+  closeMenu = () => {
+    closeMenu = () => {};
+    box.remove();
+    document.removeEventListener("pointerdown", outside, true);
+    document.removeEventListener("scroll", outside, true);
+    removeEventListener("blur", outside);
+  };
+}
 function palette() {
   modal(
     "Search Jalantol",

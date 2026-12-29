@@ -11,11 +11,16 @@ custom-protocol = ["tauri/custom-protocol"]
 [build-dependencies]
 tauri-build = "2"
 
+# Every `unsafe` block says why it is sound.
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 [dependencies]
 tauri = { version = "2", features = ["tray-icon","image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "7"
@@ -24,6 +29,13 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking","
 keyring = { version = "3.6", features = ["windows-native","apple-native","sync-secret-service","crypto-rust","vendored"] }
 getrandom = "0.4"
 hex = "0.4"
+zeroize = "1"
+qrcode = { version = "0.15", default-features = false }
+# Copies keys outside clipboard histories and clears them again.
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security","Win32_System_JobObjects","Win32_System_Power","Win32_System_Threading"] }

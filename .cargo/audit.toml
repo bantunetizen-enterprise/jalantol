@@ -1,0 +1,13 @@
+# `cargo audit` fails on every known vulnerability except these. Each has a
+# reason and goes away once its condition is met.
+[advisories]
+ignore = [
+    # SQLite reads stale memory from a crafted database with a crafted `-wal`
+    # file. Jalantol opens only catalogs it wrote itself, and recovery kits
+    # after checking their seal. The SQLCipher build has no fixed version yet.
+    "RUSTSEC-2026-0459",
+    # zbus 4 comes with keyring 3 (Secret Service). A local program could cut
+    # the connection; reading a key then fails and is reported. Fixed once
+    # keyring moves to zbus 5.
+    "RUSTSEC-2026-0724",
+]
