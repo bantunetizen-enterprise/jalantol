@@ -91,7 +91,7 @@ pub fn open_checked(root: &std::path::Path, rel: &str) -> Result<fs::File> {
     ensure!(
         f.metadata()?.is_file()
             && same_file::Handle::from_file(f.try_clone()?)?
-                == same_file::Handle::from_path(files::resolve(root, rel)?)?,
+                == same_file::Handle::from_path(&path)?,
         "source replaced during open"
     );
     Ok(f)
@@ -220,11 +220,16 @@ struct Batch {
     examples: Vec<Value>,
     reasons: Vec<String>,
     signals: guard::Signals,
+    /// Paths left out, to count those that were backed up before.
+    skipped_paths: Vec<String>,
 }
 impl Batch {
     fn skip(&mut self, path: &str, reason: &str) {
         self.deferred |= reason != "excluded";
         self.excluded += 1;
+        if self.skipped_paths.len() < 100_000 {
+            self.skipped_paths.push(path.to_owned());
+        }
         if self.reasons.len() < 12 {
             self.reasons.push(format!("{path} · {reason}"))
         }
@@ -282,16 +287,17 @@ fn walk(
         } else {
             format!("{source}/{name}")
         };
+        let meta = item.metadata()?;
         if item.file_name().to_str().is_none()
             || files::validate(&path).is_err()
             || ignored(&path)
-            || !files::regular(&item.metadata()?)
+            || !files::regular(&meta)
             || p.excludes.iter().any(|s| !s.is_empty() && path.contains(s))
         {
             b.lock().unwrap().skip(&path, "excluded");
             continue;
         }
-        if item.metadata()?.is_dir() {
+        if meta.is_dir() {
             ensure!(path.matches('/').count() < 128, "folder tree too deep");
             walk(root, &path, p, b, tx, stop)?;
         } else {
@@ -310,7 +316,7 @@ impl Hub {
             .is_some_and(|t| now() - t < 900);
         if fresh
             && let Some(data) = self
-                .db()
+                .reader()?
                 .prepare_cached("SELECT data FROM remote_state WHERE remote=?")?
                 .query_row([&j.remote], |r| r.get::<_, String>(0))
                 .optional()?
@@ -354,6 +360,7 @@ impl Hub {
             examples: vec![],
             reasons: vec![],
             signals: guard::Signals::default(),
+            skipped_paths: vec![],
         });
         // One time for every upload this scan plans: its backup run.
         let run = run_id();
@@ -437,11 +444,37 @@ impl Hub {
                                         }
                                         let hash = hex::encode(hash.finalize());
                                         if st.change != 0 && !st.file_id.is_empty() {
-                                            learned.lock().unwrap().push((
-                                                path.clone(),
-                                                scan_stamp(&f)?,
-                                                hash.clone(),
-                                            ));
+                                            let flush_batch = {
+                                                let mut l = learned.lock().unwrap();
+                                                l.push((
+                                                    path.clone(),
+                                                    scan_stamp(&f)?,
+                                                    hash.clone(),
+                                                ));
+                                                (l.len() >= 1000).then(|| std::mem::take(&mut *l))
+                                            };
+                                            if let Some(chunk) = flush_batch {
+                                                let mut db = self.db();
+                                                if let Ok(tx) = db.transaction() {
+                                                    let t = now();
+                                                    for (p, st, h) in chunk {
+                                                        let _ = tx
+                                                            .prepare_cached("INSERT OR REPLACE INTO hash_cache VALUES(?,?,?,?,?,?,?)")
+                                                            .and_then(|mut q| {
+                                                                q.execute(params![
+                                                                    p,
+                                                                    st.size as i64,
+                                                                    st.modified as i64,
+                                                                    st.change as i64,
+                                                                    st.file_id,
+                                                                    h,
+                                                                    t
+                                                                ])
+                                                            });
+                                                    }
+                                                    let _ = tx.commit();
+                                                }
+                                            }
                                         }
                                         hash
                                     }
@@ -453,6 +486,7 @@ impl Hub {
                                 "file changed while scanning. Preview again"
                             );
                             let had = last.is_some();
+                            let was_odd = last.as_ref().is_some_and(|(_, j)| j.odd);
                             if let Some((id, j)) = last
                                 && j.hash == hash
                                 && j.size == size
@@ -467,7 +501,7 @@ impl Hub {
                                     Some(id),
                                 );
                             }
-                            let j = Job {
+                            let mut j = Job {
                                 path,
                                 hash,
                                 size,
@@ -490,6 +524,7 @@ impl Hub {
                                 change: st.change,
                                 file_id: st.file_id,
                                 quarantined: 0,
+                                odd: false,
                                 run,
                                 claim: 0,
                             };
@@ -501,8 +536,7 @@ impl Hub {
                             // A changed file that stopped looking like its type,
                             // or one of another type that now looks random:
                             // what encrypting it in place leaves.
-                            let wrong = had
-                                && guard::checked_type(&j.path)
+                            let wrong_type = guard::checked_type(&j.path)
                                 && size >= guard::HEAD as u64
                                 && {
                                     let mut head = [0u8; guard::HEAD];
@@ -510,22 +544,43 @@ impl Hub {
                                     f.read_exact(&mut head)?;
                                     guard::looks_wrong(&j.path, &head)
                                 };
-                            let scrambled = had
-                                && !wrong
-                                && guard::sampled_type(&j.path)
+                            let renamed_orig = (!had)
+                                .then(|| guard::renamed_original(&j.path))
+                                .flatten()
+                                .filter(|orig| !self.root.join(orig).exists());
+                            let is_renamed_encrypted = match renamed_orig {
+                                Some(orig) => self.backed_up(orig, dest)?,
+                                None => false,
+                            };
+                            let random = !wrong_type
+                                && (guard::sampled_type(&j.path) || is_renamed_encrypted)
                                 && size >= guard::SAMPLE_MIN
                                 && {
-                                    let mut sample = vec![0u8; size.min(guard::SAMPLE as u64) as usize];
+                                    let mut sample =
+                                        vec![0u8; size.min(guard::SAMPLE as u64) as usize];
                                     f.seek(SeekFrom::Start(0))?;
                                     f.read_exact(&mut sample)?;
                                     guard::looks_random(&sample)
                                 };
+                            j.odd = wrong_type || random;
+                            let wrong = had && !was_odd && wrong_type;
+                            let scrambled = had && !was_odd && random;
                             let back = had
                                 && !wrong
                                 && !scrambled
                                 && self.earlier_version(&j.path, dest, &j.hash)?;
+                            // Its copy on Drive was trashed or failed a check,
+                            // but the file itself is what was backed up.
+                            let same = !had && self.earlier_version(&j.path, dest, &j.hash)?;
                             let mut b = batch.lock().unwrap();
-                            b.signals.note(&j.path, had, wrong, scrambled, back);
+                            if same {
+                                b.signals.unchanged();
+                            } else {
+                                b.signals.note(&j.path, had, wrong, scrambled, back);
+                                if is_renamed_encrypted && random {
+                                    b.signals.note_renamed_encrypted(&j.path);
+                                }
+                            }
                             b.put(j, None)
                         })();
                         if let Err(e) = result {
@@ -571,9 +626,26 @@ impl Hub {
         let mut b = batch.into_inner().unwrap();
         b.plan.execute_batch("COMMIT")?;
         let mut signals = std::mem::take(&mut b.signals);
-        signals.identical = b.identical;
-        signals.skipped = b.excluded;
-        signals.partial = delta.is_some();
+        signals.identical += b.identical;
+        if !b.skipped_paths.is_empty() || delta.is_some() {
+            let rdb = self.reader()?;
+            let mut q = rdb.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE j_path=? AND j_dest=? AND state IN ('done','restoring'))",
+            )?;
+            for path in &b.skipped_paths {
+                let backed: bool = q.query_row(params![path, dest], |r| r.get(0))?;
+                signals.skipped += u64::from(backed);
+            }
+            if let Some((_, paths)) = &delta {
+                signals.partial = true;
+                for path in paths {
+                    if !self.root.join(path).exists() {
+                        let backed: bool = q.query_row(params![path, dest], |r| r.get(0))?;
+                        signals.gone += u64::from(backed);
+                    }
+                }
+            }
+        }
         let token = hex::encode(auth::random::<24>()?);
         let (reused, avoided) = if prefs.dedup {
             self.reuse_plan(&b.plan)?

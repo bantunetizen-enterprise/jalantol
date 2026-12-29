@@ -147,12 +147,15 @@ fn sha(data: &str) -> String {
 fn an_inbox_key_adds_files_and_nothing_else() {
     let s = Share::start(&["--inbox"]);
     fs::write(s.root.path().join("private.txt"), "secret").unwrap();
-    for path in [
-        "/list?path=",
-        "/list?tree=true",
-        "/file?path=private.txt",
-        "/chunks?path=private.txt",
-    ] {
+    // Asking for a list tells the folder's name, and nothing that is in it.
+    for path in ["/list?path=", "/list?tree=true", "/list?recursive=true"] {
+        let res = s.get(KEY, path);
+        assert_eq!(res.status(), 200, "{path}");
+        let list: Value = res.json().unwrap();
+        assert_eq!(list["entries"], json!([]), "{path}");
+        assert!(!list.to_string().contains("private"), "{list}");
+    }
+    for path in ["/file?path=private.txt", "/chunks?path=private.txt"] {
         let res = s.get(KEY, path);
         assert_eq!(res.status(), 403, "{path}");
         assert!(!res.text().unwrap().contains("secret"));
@@ -199,7 +202,9 @@ fn device_keys_stop_the_moment_they_are_revoked() {
     let writer = s.add_key("pc", &["--role", "write"]);
     assert_eq!(s.get(&reader, "/file?path=a.txt").text().unwrap(), "a");
     assert_eq!(s.put(&reader, "path=b.txt", "b").status(), 403);
-    assert_eq!(s.get(&sender, "/list?path=").status(), 403);
+    let list = s.get(&sender, "/list?path=").text().unwrap();
+    assert!(!list.contains("a.txt"), "{list}");
+    assert_eq!(s.get(&sender, "/file?path=a.txt").status(), 403);
     assert_eq!(s.put(&sender, "path=c.txt", "c").status(), 201);
     let res = s.put(&writer, "path=c.txt&keep=true", "d");
     assert_eq!(res.headers()["x-jalantol-saved"], "c%20%282%29%2Etxt");
@@ -414,4 +419,72 @@ fn a_home_folder_cannot_be_an_inbox() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("made for received files"));
+}
+
+/// A guest link and a preview address work without a key, so neither may
+/// outlive the device key behind it.
+#[test]
+fn a_device_key_leaves_nothing_behind() {
+    let s = Share::start(&["--write"]);
+    fs::write(s.root.path().join("a.txt"), "inside").unwrap();
+    let writer = s.add_key("pc", &["--role", "write"]);
+    let reader = s.add_key("mac", &[]);
+    let sender = s.add_key("phone", &["--role", "drop"]);
+    let ask = |key: &str, path: &str| {
+        let body = json!({"path": "a.txt"}).to_string();
+        let post = client().post(format!("{}{path}", s.url)).body(body);
+        s.send(key, post.header("content-type", "application/json"))
+    };
+    for key in [&writer, &reader, &sender] {
+        assert_eq!(ask(key, "/guest-link").status(), 403);
+        assert_eq!(s.get(key, "/guest-links").status(), 403);
+        let end = client().delete(format!("{}/guest-link/{}", s.url, "ab".repeat(24)));
+        assert_eq!(s.send(key, end).status(), 403);
+    }
+    let link: Value = ask(KEY, "/guest-link").json().unwrap();
+    assert!(link.to_string().contains("/g/"), "{link}");
+
+    assert_eq!(ask(&sender, "/media-ticket").status(), 403);
+    let ticket: Value = ask(&reader, "/media-ticket").json().unwrap();
+    let ticket = ticket["ticket"].as_str().unwrap();
+    let view = || client().get(format!("{}/stream/{ticket}", s.url)).send();
+    assert_eq!(view().unwrap().text().unwrap(), "inside");
+    assert_eq!(s.log("preview", 1)[0]["key"], "mac");
+    s.cli(&["access", "revoke", s.folder(), "mac"]);
+    assert_eq!(view().unwrap().status(), 401);
+
+    // Deleting needs a key that may change files.
+    let sum = sha("inside");
+    let gone = || client().delete(format!("{}/file?path=a.txt&old={sum}", s.url));
+    assert_eq!(s.send(&sender, gone()).status(), 403);
+    assert_eq!(s.read("a.txt"), "inside");
+    assert_eq!(s.send(&writer, gone()).status(), 204);
+}
+
+#[test]
+fn a_send_only_key_hears_of_changes_without_names() {
+    let s = Share::start(&["--write"]);
+    let hear = |key: &str| {
+        let events = s.get(key, "/events");
+        assert_eq!(events.status(), 200);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(events).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        rx
+    };
+    let next = |rx: &Receiver<String>| loop {
+        let line = rx.recv_timeout(Duration::from_secs(20)).expect("an event");
+        if line.contains("upload") {
+            return line;
+        }
+    };
+    let sender = hear(&s.add_key("phone", &["--role", "drop"]));
+    let reader = hear(&s.add_key("mac", &[]));
+    assert_eq!(s.put(KEY, "path=private.txt", "x").status(), 201);
+    let (blind, seen) = (next(&sender), next(&reader));
+    assert!(!blind.contains("private"), "{blind}");
+    assert!(seen.contains("private.txt"), "{seen}");
 }

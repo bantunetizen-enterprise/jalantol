@@ -246,6 +246,11 @@ impl Access {
             .filter(|g| !g.expired() && g.address.is_none_or(|a| IpAddr::V4(a) == ip))
     }
 
+    /// True while the device key `name` works; the share's own key has no name.
+    pub fn holds(&self, name: &str) -> bool {
+        name.is_empty() || (self.book().grants.iter()).any(|g| g.name == name && !g.expired())
+    }
+
     pub fn trusts(&self, ip: IpAddr) -> bool {
         self.book().trusted.iter().any(|t| t.address == ip)
     }

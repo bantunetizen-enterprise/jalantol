@@ -372,7 +372,7 @@ impl Hub {
     fn local_file(&self, id: i64, j: &Job) -> Result<PathBuf> {
         self.retention_check(id, j)?;
         let latest: i64 = self.db().query_row(
-            "SELECT max(id) FROM jobs WHERE json_extract(data,'$.path')=? AND state!='cancelled'",
+            "SELECT max(id) FROM jobs WHERE j_path=? AND state!='cancelled'",
             [&j.path],
             |r| r.get(0),
         )?;
@@ -382,7 +382,7 @@ impl Hub {
         );
         let mut f = scan::open_checked(&self.root, &j.path)?;
         let mut hash = Sha256::new();
-        let len = std::io::copy(&mut f, &mut hash)?;
+        let len = transfer::hash_reader(&mut f, &mut hash)?;
         ensure!(
             len == j.size
                 && hex::encode(hash.finalize()) == j.hash

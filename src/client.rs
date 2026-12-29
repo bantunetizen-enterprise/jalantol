@@ -27,20 +27,21 @@ use std::{
 };
 
 /// Parallel transfers per sync.
-const WORKERS: usize = 4;
+pub const WORKERS: usize = 4;
 /// Small downloads spend their time waiting for the disk to flush, and flushes
 /// that overlap are committed together, so more of them run at once.
 const SMALL_WORKERS: usize = 32;
-const SMALL: u64 = 256 * 1024;
+/// New files up to this size travel many to a request when the host takes that.
+pub const SMALL: u64 = files::SMALL;
 /// Files at least this large are uploaded and downloaded resumably.
 const RESUME_MIN: u64 = 4 << 20;
 /// A transfer fails when no bytes arrive for this long.
 const IDLE: Duration = Duration::from_secs(120);
 const CACHE_FILE: &str = ".jalantol-hashes.json";
 const LOCK_FILE: &str = ".jalantol-sync.lock";
-/// Progress is printed only for transfers at least this large, this often.
-const PROGRESS_MIN: u64 = 64 << 20;
-const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+/// Progress is printed for transfers at least this large, this often.
+const PROGRESS_MIN: u64 = 4 << 20;
+const PROGRESS_EVERY: Duration = Duration::from_secs(2);
 
 /// File bytes sent or received over the network by this process, for progress
 /// and the transfer summary. Delta transfers count only what travelled.
@@ -51,13 +52,126 @@ pub fn moved() -> u64 {
     MOVED.load(Ordering::Relaxed)
 }
 
-/// Counts what a request body yields towards `MOVED`.
-struct Counted<R>(R);
+/// Counts what a request body yields towards `MOVED`, with optional rate limiting.
+struct Counted<R> {
+    inner: R,
+    limiter: Option<std::sync::Arc<crate::server::RateLimiter>>,
+}
+impl<R> Counted<R> {
+    fn new(inner: R, limiter: Option<std::sync::Arc<crate::server::RateLimiter>>) -> Self {
+        Self { inner, limiter }
+    }
+}
 impl<R: Read> Read for Counted<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.read(buf)?;
-        MOVED.fetch_add(n as u64, Ordering::Relaxed);
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(lim) = &self.limiter {
+                lim.throttle_blocking(n as u64);
+            }
+            MOVED.fetch_add(n as u64, Ordering::Relaxed);
+        }
         Ok(n)
+    }
+}
+
+struct SendProgress<R> {
+    inner: R,
+    total: u64,
+    sent: u64,
+    offset: u64,
+    started: Instant,
+    last_print: Option<Instant>,
+    prev_len: usize,
+    show: bool,
+    limiter: Option<std::sync::Arc<crate::server::RateLimiter>>,
+}
+impl<R> SendProgress<R> {
+    fn new(
+        inner: R,
+        total: u64,
+        offset: u64,
+        show: bool,
+        limiter: Option<std::sync::Arc<crate::server::RateLimiter>>,
+    ) -> Self {
+        Self {
+            inner,
+            total,
+            sent: 0,
+            offset,
+            started: Instant::now(),
+            last_print: None,
+            prev_len: 0,
+            show,
+            limiter,
+        }
+    }
+    fn clear(&mut self) {
+        if self.prev_len > 0 {
+            eprint!("\r{}\r", " ".repeat(self.prev_len));
+            let _ = io::stderr().flush();
+            self.prev_len = 0;
+        }
+    }
+}
+impl<R: Read> Read for SendProgress<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            self.clear();
+            return Ok(0);
+        }
+        if let Some(lim) = &self.limiter {
+            lim.throttle_blocking(n as u64);
+        }
+        self.sent += n as u64;
+        MOVED.fetch_add(n as u64, Ordering::Relaxed);
+        if self.show
+            && self
+                .last_print
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
+        {
+            let done = self.offset + self.sent;
+            let elapsed = self.started.elapsed().as_secs_f64();
+            let rate = if elapsed >= 0.25 {
+                self.sent as f64 / elapsed
+            } else {
+                0.0
+            };
+            let pct = (done.min(self.total) * 100)
+                .checked_div(self.total)
+                .unwrap_or(100);
+            let speed = if rate > 0.0 {
+                format!(" · {}/s", size(rate as u64))
+            } else {
+                String::new()
+            };
+            let eta = if rate > 1.0 && self.total > done {
+                format!(
+                    " · {} left",
+                    eta_text(((self.total - done) as f64 / rate).ceil() as u64)
+                )
+            } else {
+                String::new()
+            };
+            let line = format!(
+                "  {pct:>3}%  {} / {}{speed}{eta}",
+                size(done),
+                size(self.total)
+            );
+            let len = line.chars().count();
+            let pad = " ".repeat(self.prev_len.saturating_sub(len));
+            eprint!("\r{line}{pad}");
+            let _ = io::stderr().flush();
+            self.last_print = Some(Instant::now());
+            self.prev_len = len;
+        }
+        Ok(n)
+    }
+}
+impl<R> Drop for SendProgress<R> {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -101,16 +215,54 @@ impl fmt::Display for TooManyChanges {
 }
 impl std::error::Error for TooManyChanges {}
 
-/// Stops a run before it overwrites more than `limit` percent of the files
-/// on one side: a source that changed that much at once may be damaged, and
-/// a sync would spread the damage.
-fn check_change(limit: Option<u8>, side: &str, overwrites: usize, total: usize) -> Result<()> {
+/// A two-way sync that left conflicts for someone to resolve: its own exit
+/// code, so a scheduled run says so instead of looking like any failure.
+#[derive(Debug)]
+pub struct Conflicts(String);
+impl fmt::Display for Conflicts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Conflicts {}
+
+/// How a two-way sync treats deletions and conflicts.
+#[derive(Default)]
+pub struct TwoWay {
+    /// A file deleted on one side since the last sync, and unchanged on the
+    /// other, is moved into the other side's trash folder.
+    pub delete: bool,
+    /// Conflicts at or below these paths ("" for all) take this computer's version.
+    pub keep_local: Vec<String>,
+    /// Conflicts at or below these paths ("" for all) take the share's version.
+    pub keep_remote: Vec<String>,
+}
+
+/// True when `path` is `prefix` or inside it; "" covers everything.
+fn under(prefix: &str, path: &str) -> bool {
+    prefix.is_empty()
+        || path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// `1 conflict`, `2 conflicts`.
+pub fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Stops a run before it changes more than `limit` percent of the files on
+/// one side: a source that changed that much at once may be damaged, and a
+/// sync would spread the damage.
+fn check_change(limit: Option<u8>, side: &str, changes: usize, total: usize) -> Result<()> {
     let Some(limit) = limit else { return Ok(()) };
     let total = total.max(1);
-    if overwrites * 100 > usize::from(limit) * total {
+    // One edited file alone is not a sign of damage.
+    if changes >= 2 && changes * 100 > usize::from(limit) * total {
         return Err(TooManyChanges(format!(
-            "stopped before writing anything: this run would overwrite {overwrites} of the {total} files {side} ({}%), more than --max-change {limit}%. A folder that changed this much at once may be damaged, as by ransomware. Open a few of the changed files; if the change is expected, run once without --max-change",
-            overwrites * 100 / total
+            "stopped before writing anything: this run would overwrite or delete {changes} of the {total} files {side} ({}%), more than --max-change {limit}%. A folder that changed this much at once may be damaged, as by ransomware. See which files with --dry-run and open a few of them; if the change is expected, run once without --max-change",
+            changes * 100 / total
         ))
         .into());
     }
@@ -165,6 +317,10 @@ struct Features {
     batch: bool,
     keep: bool,
     offer: bool,
+    /// The host takes many small uploads at once.
+    small: bool,
+    /// The host moves files into its trash for `sync --two-way --delete`.
+    trash: bool,
 }
 
 impl Features {
@@ -179,6 +335,8 @@ impl Features {
             batch: has("batch"),
             keep: has("keep"),
             offer: has("offer"),
+            small: has("small"),
+            trash: has("trash"),
         }
     }
 }
@@ -209,6 +367,7 @@ pub fn must_ask(e: &anyhow::Error) -> bool {
 /// so the file is read once. If the file changed meanwhile, the checksum is
 /// zeros, which the host refuses.
 struct Hashed {
+    sent: std::sync::Arc<AtomicU64>,
     file: io::Take<File>,
     digest: Option<Sha256>,
     stamp: Stamp,
@@ -221,6 +380,7 @@ impl Read for Hashed {
             let n = self.file.read(buf)?;
             if n > 0 || buf.is_empty() {
                 digest.update(&buf[..n]);
+                self.sent.fetch_add(n as u64, Ordering::Relaxed);
                 return Ok(n);
             }
             let same =
@@ -247,6 +407,8 @@ pub struct Peer {
     url: String,
     token: Secret,
     features: Mutex<Option<Features>>,
+    json_out: AtomicBool,
+    limiter: Option<std::sync::Arc<crate::server::RateLimiter>>,
 }
 
 /// An HTTP error status from the peer.
@@ -341,35 +503,111 @@ fn verify_old(cache: &HashCache, rel: &str, dest: &Path, old: &str) -> Result<St
     }
 }
 
-/// Publish a verified download, replacing `old` only if it is still there.
+/// Publish a verified download, replacing `old` only if it is still there, and
+/// seed `HashCache` so the next sync does not re-hash every downloaded file.
 fn finish(
     tmp: tempfile::NamedTempFile,
     dest: &Path,
     old: Option<&str>,
     rel: &str,
     cache: &HashCache,
+    hash: Option<&str>,
 ) -> Result<()> {
     match old {
-        Some(old) => files::commit_over(tmp, dest, &verify_old(cache, rel, dest, old)?),
-        None => files::commit_new(tmp, dest),
+        Some(old) => files::commit_over(tmp, dest, &verify_old(cache, rel, dest, old)?)?,
+        None => files::commit_new(tmp, dest)?,
+    }
+    if let (Some(hash), Ok(stamp)) = (hash, Stamp::of_path(dest)) {
+        cache.put(rel, stamp, hash.to_owned());
+    }
+    Ok(())
+}
+
+fn eta_text(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
-/// Stream a response body into `out`, hashing it.
-fn receive(response: &mut Response, out: &mut impl Write, digest: &mut Sha256) -> Result<u64> {
-    let mut buf = vec![0; 256 * 1024];
-    let mut count = 0;
+fn receive_with_progress(
+    response: &mut Response,
+    out: &mut impl Write,
+    digest: &mut Sha256,
+    total: Option<u64>,
+    offset: u64,
+    show: bool,
+    limiter: Option<&crate::server::RateLimiter>,
+) -> Result<u64> {
+    let buf_len = total
+        .and_then(|t| usize::try_from(t).ok())
+        .map_or(256 * 1024, |n| n.clamp(4096, 256 * 1024));
+    let mut buf = vec![0; buf_len];
+    let mut count = 0u64;
+    let started = Instant::now();
+    let mut last_print: Option<Instant> = None;
+    let mut prev_len = 0usize;
     loop {
         let n = match response.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(anyhow!(e).context("transfer interrupted")),
+            Err(e) => {
+                if prev_len > 0 {
+                    eprintln!();
+                }
+                return Err(anyhow!(e).context("transfer interrupted"));
+            }
         };
+        if let Some(lim) = limiter {
+            lim.throttle_blocking(n as u64);
+        }
         digest.update(&buf[..n]);
         out.write_all(&buf[..n])?;
         count += n as u64;
         MOVED.fetch_add(n as u64, Ordering::Relaxed);
+        if show && last_print.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
+            let done = offset + count;
+            let elapsed = started.elapsed().as_secs_f64();
+            let rate = if elapsed >= 0.25 {
+                count as f64 / elapsed
+            } else {
+                0.0
+            };
+            let line = match total.filter(|&t| t > 0) {
+                Some(t) => {
+                    let pct = (done.min(t) * 100) / t;
+                    let eta = if rate > 1.0 && t > done {
+                        format!(
+                            " · {} left",
+                            eta_text(((t - done) as f64 / rate).ceil() as u64)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let speed = if rate > 0.0 {
+                        format!(" · {}/s", size(rate as u64))
+                    } else {
+                        String::new()
+                    };
+                    format!("  {pct:>3}%  {} / {}{speed}{eta}", size(done), size(t))
+                }
+                None => format!("  {}", size(done)),
+            };
+            let len = line.chars().count();
+            let pad = " ".repeat(prev_len.saturating_sub(len));
+            eprint!("\r{line}{pad}");
+            let _ = io::stderr().flush();
+            last_print = Some(Instant::now());
+            prev_len = len;
+        }
+    }
+    if prev_len > 0 {
+        eprint!("\r{}\r", " ".repeat(prev_len));
+        let _ = io::stderr().flush();
     }
     Ok(count)
 }
@@ -388,7 +626,7 @@ struct Offset {
 /// Request body of a delta upload: the recipe, then the new bytes it refers to.
 struct DeltaBody {
     prefix: io::Cursor<Vec<u8>>,
-    file: File,
+    file: io::BufReader<File>,
     ranges: VecDeque<(u64, u64)>,
     left: u64,
 }
@@ -416,9 +654,37 @@ impl Read for DeltaBody {
     }
 }
 
+/// The hash cache of a local folder, kept with its state outside it. A real
+/// run moves the one versions up to 0.8.4 kept in the folder; a dry run, which
+/// writes nothing, reads it where it is.
+fn folder_cache(root: &Path, dry_run: bool) -> Result<HashCache> {
+    let legacy = root.join(CACHE_FILE);
+    let path = if dry_run {
+        let path = crate::state::folder(root).join("hashes.json");
+        if path.exists() || !legacy.exists() {
+            path
+        } else {
+            legacy
+        }
+    } else {
+        let path = crate::state::create(root)?.join("hashes.json");
+        crate::state::adopt(&legacy, &path);
+        path
+    };
+    Ok(HashCache::open(path))
+}
+
 /// An exclusive lock on a sync folder, held for the life of the process so two
-/// `sync --every` loops cannot interleave writes or state updates.
-pub struct SyncLock(#[allow(dead_code)] File);
+/// `sync --every` loops cannot interleave writes or state updates. It lives
+/// with the folder's state, outside the folder. Versions up to 0.8.4 lock
+/// `.jalantol-sync.lock` inside the folder instead, so that one is held too
+/// while this runs, and removed when it ends: an older version started on
+/// the same folder meanwhile stops with "already running".
+pub struct SyncLock {
+    _file: File,
+    _live: files::Live,
+    legacy: Option<(File, PathBuf)>,
+}
 
 impl SyncLock {
     pub fn acquire(folder: &Path, push: bool) -> Result<Self> {
@@ -426,19 +692,44 @@ impl SyncLock {
             ensure!(!push, "local source does not exist");
             fs::create_dir_all(folder)?;
         }
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(folder.join(LOCK_FILE))?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| {
+        let root = folder.canonicalize()?;
+        let open = |path: &Path| {
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+        };
+        let running = || {
             anyhow!(
                 "another Jalantol sync is already running for {}",
                 folder.display()
             )
-        })?;
-        Ok(Self(file))
+        };
+        let file = open(&crate::state::create(&root)?.join("sync.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| running())?;
+        let path = root.join(LOCK_FILE);
+        let legacy = open(&path)?;
+        fs2::FileExt::try_lock_exclusive(&legacy).map_err(|_| running())?;
+        let live = files::Live::new(LOCK_FILE);
+        crate::runlog::register_cleanup(path.clone());
+        Ok(Self {
+            _file: file,
+            _live: live,
+            legacy: Some((legacy, path)),
+        })
+    }
+}
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        crate::runlog::clear_cleanup();
+        // Removed while still locked, so no older version can take it between.
+        if let Some((file, path)) = self.legacy.take() {
+            let _ = fs::remove_file(&path);
+            drop(file);
+        }
     }
 }
 
@@ -450,26 +741,34 @@ struct Job {
     size: u64,
 }
 
+/// Normalize beginner-typed remote paths (trim leading/trailing `/` and convert `\` -> `/`).
+fn normalize_remote(raw: &str) -> String {
+    raw.replace('\\', "/").trim_matches('/').to_owned()
+}
+
 /// Original spellings of path prefixes that differ only by case or Unicode
 /// normalization from another prefix in `paths`.
 fn colliding<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
-    let mut groups: HashMap<String, HashSet<&str>> = HashMap::new();
+    let mut first: HashMap<String, &str> = HashMap::new();
+    let mut out: HashSet<String> = HashSet::new();
     for path in paths {
         let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
         for end in ends {
             let prefix = &path[..end];
-            groups
-                .entry(files::fold(prefix))
-                .or_default()
-                .insert(prefix);
+            let folded = files::fold(prefix);
+            match first.get(&folded) {
+                Some(&seen) if seen != prefix => {
+                    out.insert(seen.to_owned());
+                    out.insert(prefix.to_owned());
+                }
+                Some(_) => {}
+                None => {
+                    first.insert(folded, prefix);
+                }
+            }
         }
     }
-    groups
-        .into_values()
-        .filter(|g| g.len() > 1)
-        .flatten()
-        .map(str::to_owned)
-        .collect()
+    out
 }
 
 fn collides(path: &str, colliding: &HashSet<String>) -> bool {
@@ -493,7 +792,6 @@ impl Peer {
         Self::at(crate::devices::resolve(host)?, key)
     }
 
-    /// Lists the share's top folder: proves the host answers and takes the key.
     /// Asks the host whether it takes the key. Not by listing the folder: an
     /// inbox key or a link may not do that.
     pub fn check(&self) -> Result<()> {
@@ -511,6 +809,12 @@ impl Peer {
             return Err(failed(answer));
         }
         Ok(())
+    }
+
+    /// Applies a transfer bandwidth limit in bytes/sec across all workers.
+    pub fn set_limit(&mut self, bytes_per_sec: Option<u64>) {
+        self.limiter =
+            bytes_per_sec.map(|bps| std::sync::Arc::new(crate::server::RateLimiter::new(bps)));
     }
 
     fn at(addr: std::net::SocketAddrV4, key: Secret) -> Result<Self> {
@@ -535,6 +839,8 @@ impl Peer {
             url: format!("http://{addr}"),
             token: key,
             features: Mutex::new(None),
+            json_out: AtomicBool::new(false),
+            limiter: None,
         })
     }
 
@@ -596,6 +902,18 @@ impl Peer {
         self.list_with(path, ("recursive", recursive))
     }
 
+    fn list_fresh(&self, path: &str, recursive: bool) -> Result<Listing> {
+        let req = self
+            .client
+            .get(format!("{}/list", self.url))
+            .bearer_auth(&*self.token)
+            .query(&[("path", path)])
+            .query(&[("recursive", recursive), ("fresh", true)]);
+        let response = checked(req)?;
+        self.learn(&response);
+        Ok(response.json()?)
+    }
+
     /// One level with Merkle folder hashes (hosts with the `tree` feature).
     fn list_tree(&self, path: &str) -> Result<Listing> {
         self.list_with(path, ("tree", true))
@@ -611,8 +929,14 @@ impl Peer {
     }
 
     /// Fetch only the subtrees whose Merkle hash differs from the local tree;
-    /// identical subtrees are filled in from the local listing.
-    fn descend(&self, first: Listing, local: &Listing) -> Result<Listing> {
+    /// identical subtrees are filled in from the local listing, and ignored
+    /// remote folders/files are skipped before descending.
+    fn descend(
+        &self,
+        first: Listing,
+        local: &Listing,
+        ignore: Option<&files::IgnoreRules>,
+    ) -> Result<(Listing, usize)> {
         let files: BTreeMap<&str, &files::Entry> = local
             .entries
             .iter()
@@ -640,12 +964,14 @@ impl Peer {
         };
         let mut out = Listing {
             share_id: first.share_id.clone(),
+            share_uid: first.share_uid.clone(),
             folder: first.folder.clone(),
             write: first.write,
             ..Listing::default()
         };
         let mut pending = vec![(String::new(), first)];
         let mut requests = 1;
+        let mut excluded = 0usize;
         while let Some((dir, listing)) = pending.pop() {
             out.skipped += listing.skipped;
             out.unreadable.extend(listing.unreadable);
@@ -660,6 +986,10 @@ impl Peer {
                     "unexpected entry {:?} in tree listing",
                     entry.path
                 );
+                if ignore.is_some_and(|rules| rules.is_ignored(&entry.path, entry.dir)) {
+                    excluded += 1;
+                    continue;
+                }
                 if !entry.dir {
                     out.entries.push(entry);
                 } else if entry.hash.is_some() && entry.hash.as_ref() == mine.get(&entry.path) {
@@ -674,17 +1004,127 @@ impl Peer {
         if std::env::var_os("JALANTOL_DEBUG").is_some() {
             eprintln!("Merkle comparison: {requests} listing requests");
         }
-        Ok(out)
+        Ok((out, excluded))
     }
 
-    pub fn ls(&self, path: &str) -> Result<()> {
-        let list = self.list(path, false)?;
+    pub fn ls(
+        &self,
+        path: &str,
+        human: bool,
+        recursive: bool,
+        sort: &str,
+        search: Option<&str>,
+        json: bool,
+    ) -> Result<()> {
+        let path = normalize_remote(path);
+        let mut list = if let Some(q) = search.map(str::trim).filter(|q| !q.is_empty()) {
+            let req = self
+                .client
+                .get(format!("{}/list", self.url))
+                .bearer_auth(&*self.token)
+                .query(&[
+                    ("path", path.as_str()),
+                    ("q", q),
+                    ("deep", "true"),
+                    ("limit", "500"),
+                ]);
+            let response = checked(req)?;
+            self.learn(&response);
+            response.json::<Listing>()?
+        } else if recursive {
+            let req = self
+                .client
+                .get(format!("{}/list", self.url))
+                .bearer_auth(&*self.token)
+                .query(&[("path", path.as_str())])
+                .query(&[("recursive", true), ("hashes", false)]);
+            let response = checked(req)?;
+            self.learn(&response);
+            response.json::<Listing>()?
+        } else {
+            self.list(&path, false)?
+        };
+        match sort {
+            "size" => list.entries.sort_by(|a, b| {
+                b.dir
+                    .cmp(&a.dir)
+                    .then_with(|| b.size.cmp(&a.size))
+                    .then_with(|| a.path.cmp(&b.path))
+            }),
+            "modified" => list.entries.sort_by(|a, b| {
+                b.dir
+                    .cmp(&a.dir)
+                    .then_with(|| b.modified.unwrap_or(0).cmp(&a.modified.unwrap_or(0)))
+                    .then_with(|| a.path.cmp(&b.path))
+            }),
+            _ => {}
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "folder": list.folder,
+                    "path": path,
+                    "recursive": recursive,
+                    "sort": sort,
+                    "drop_only": list.drop_only,
+                    "write": list.write,
+                    "skipped": list.skipped,
+                    "unreadable": list.unreadable,
+                    "entries": list.entries,
+                })
+            );
+            return Ok(());
+        }
+        if list.drop_only {
+            println!(
+                "Drop-only inbox: browsing is disabled. Upload a file with: jalantol send <host> <file>"
+            );
+            return Ok(());
+        }
+        let show_mtime = sort == "modified";
+        let (mut files_n, mut dirs_n, mut total_bytes) = (0usize, 0usize, 0u64);
         for e in list.entries {
-            if e.dir {
-                println!("{:>12}  {}/", "<DIR>", e.path)
+            let mtime_col = if show_mtime {
+                let ts = e
+                    .modified
+                    .and_then(|s| chrono::DateTime::from_timestamp(s as i64, 0))
+                    .map(|dt| {
+                        dt.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "                ".into());
+                format!("{ts}  ")
             } else {
-                println!("{:>12}  {}", e.size, e.path)
+                String::new()
+            };
+            if e.dir {
+                dirs_n += 1;
+                println!("{:>12}  {mtime_col}{}/", "<DIR>", e.path)
+            } else {
+                files_n += 1;
+                total_bytes = total_bytes.saturating_add(e.size);
+                if human {
+                    println!("{:>12}  {mtime_col}{}", size(e.size), e.path)
+                } else {
+                    println!("{:>12}  {mtime_col}{}", e.size, e.path)
+                }
             }
+        }
+        if human && (files_n > 0 || dirs_n > 0) {
+            let mut summary = Vec::new();
+            if files_n > 0 {
+                summary.push(format!(
+                    "{} ({})",
+                    count(files_n, "file", "files"),
+                    size(total_bytes)
+                ));
+            }
+            if dirs_n > 0 {
+                summary.push(count(dirs_n, "folder", "folders"));
+            }
+            println!("Total: {}", summary.join(", "));
         }
         if list.skipped > 0 {
             eprintln!("Skipped {} hidden or unsupported entries", list.skipped)
@@ -695,17 +1135,170 @@ impl Peer {
         Ok(())
     }
 
-    pub fn get(&self, path: &str, output: Option<PathBuf>) -> Result<()> {
+    pub fn ping(&self, json: bool) -> Result<()> {
+        let mut rtts = Vec::with_capacity(3);
+        let mut supports_ping = true;
+        for i in 0..3 {
+            let started = Instant::now();
+            let path = if supports_ping { "ping" } else { "features" };
+            let res = self
+                .client
+                .get(format!("{}/{path}", self.url))
+                .bearer_auth(&*self.token)
+                .send()
+                .map_err(unreachable)?;
+            if i == 0 && res.status() == StatusCode::NOT_FOUND {
+                supports_ping = false;
+                let retry_start = Instant::now();
+                checked(
+                    self.client
+                        .get(format!("{}/features", self.url))
+                        .bearer_auth(&*self.token),
+                )?;
+                rtts.push(retry_start.elapsed().as_secs_f64() * 1000.0);
+                continue;
+            }
+            if !res.status().is_success() {
+                return Err(failed(res));
+            }
+            let _ = io::copy(&mut res.take(64), &mut io::sink());
+            rtts.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        rtts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let rtt_ms = rtts[rtts.len() / 2];
+
+        let mut throughput_mb_s: Option<f64> = None;
+        let mut probe_bytes: u64 = 0;
+        if supports_ping {
+            const PROBE: usize = 4 * 1024 * 1024;
+            let started = Instant::now();
+            let mut res = checked(
+                self.client
+                    .get(format!("{}/ping", self.url))
+                    .bearer_auth(&*self.token)
+                    .query(&[("bytes", PROBE)]),
+            )?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = res.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                probe_bytes += n as u64;
+            }
+            let secs = started.elapsed().as_secs_f64().max(0.0005);
+            throughput_mb_s = Some((probe_bytes as f64 / 1e6) / secs);
+        }
+        let relay_suspected = throughput_mb_s.is_some_and(|mb| mb < 3.0);
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "host": self.url.strip_prefix("http://").unwrap_or(&self.url),
+                    "rtt_ms": (rtt_ms * 10.0).round() / 10.0,
+                    "throughput_mb_s": throughput_mb_s.map(|v| (v * 10.0).round() / 10.0),
+                    "bytes": probe_bytes,
+                    "relay_suspected": relay_suspected,
+                })
+            );
+            return Ok(());
+        }
+        let target = self.url.strip_prefix("http://").unwrap_or(&self.url);
+        println!("Link to {target}");
+        println!("  Latency:    {rtt_ms:.1} ms (median of {})", rtts.len());
+        match throughput_mb_s {
+            Some(mb) => {
+                println!("  Throughput: {mb:.1} MB/s ({} test)", size(probe_bytes));
+                if relay_suspected {
+                    println!(
+                        "  Status:     Slow (< 3 MB/s) — may be relayed via Tailscale DERP; check `tailscale status`"
+                    );
+                } else {
+                    println!("  Status:     Fast direct link");
+                }
+            }
+            None => {
+                println!(
+                    "  Throughput: unavailable (older host — upgrade Jalantol on the host for speed tests)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, path: &str, output: Option<PathBuf>, replace: bool) -> Result<()> {
+        use std::io::IsTerminal;
+        let path = normalize_remote(path);
+        let path = path.as_str();
         files::validate(path)?;
-        let dest = output.unwrap_or_else(|| PathBuf::from(path.rsplit('/').next().unwrap()));
-        ensure!(!dest.try_exists()?, "destination already exists");
+        if output.as_deref() == Some(Path::new("-")) {
+            let mut response = retrying(|| Ok(self.get_file(path)))?;
+            let size = response.content_length().context("missing file size")?;
+            let claimed = header_str(&response, "x-jalantol-sha256").map(str::to_owned);
+            let mut digest = Sha256::new();
+            let show = io::stderr().is_terminal() && !io::stdout().is_terminal();
+            let count = {
+                let stdout = io::stdout();
+                let mut out = BufWriter::new(stdout.lock());
+                let count = receive_with_progress(
+                    &mut response,
+                    &mut out,
+                    &mut digest,
+                    Some(size),
+                    0,
+                    show,
+                    self.limiter.as_deref(),
+                )?;
+                out.flush()?;
+                count
+            };
+            ensure!(count == size, "incomplete transfer");
+            let computed = hex::encode(digest.finalize());
+            if let Some(hash) = claimed.as_deref() {
+                ensure!(computed == hash, "source changed during transfer");
+            }
+            return Ok(());
+        }
+        let leaf = path.rsplit('/').next().unwrap();
+        let dest = match output {
+            Some(out) if out.is_dir() || out.to_string_lossy().ends_with(['/', '\\']) => {
+                out.join(leaf)
+            }
+            Some(out) => out,
+            None => PathBuf::from(leaf),
+        };
+        let exists = dest.try_exists()?;
+        if !replace {
+            ensure!(
+                !exists,
+                "destination already exists: {} (add --replace to update it, or choose another output path)",
+                dest.display()
+            );
+        } else if exists {
+            ensure!(
+                dest.is_file(),
+                "cannot replace non-file destination: {}",
+                dest.display()
+            );
+        }
+        let show_progress = io::stderr().is_terminal();
         let (hash, size) = if self.features().range {
-            let head = checked(
+            let checking = format!("Checking {path}…");
+            if show_progress {
+                eprint!("\r{checking}");
+                let _ = io::stderr().flush();
+            }
+            let head_res = checked(
                 self.client
                     .head(format!("{}/file", self.url))
                     .bearer_auth(&*self.token)
                     .query(&[("path", path)]),
-            )?;
+            );
+            if show_progress {
+                eprint!("\r{}\r", " ".repeat(checking.chars().count()));
+                let _ = io::stderr().flush();
+            }
+            let head = head_res?;
             (
                 header_str(&head, "x-jalantol-sha256").map(str::to_owned),
                 // content_length() reports the (empty) body of a HEAD response.
@@ -716,8 +1309,42 @@ impl Peer {
         };
         let cache = HashCache::memory();
         let rel = dest.to_string_lossy().into_owned();
-        self.download(path, &dest, hash.as_deref(), size, None, &rel, &cache)?;
-        println!("Saved {}", dest.display());
+        let old = if replace && exists {
+            let (local_hash, local_stamp) = files::hash_stable(&dest)?;
+            cache.put(&rel, local_stamp, local_hash.clone());
+            if hash.as_deref() == Some(local_hash.as_str()) {
+                println!("Unchanged {}", dest.display());
+                return Ok(());
+            }
+            Some(local_hash)
+        } else {
+            None
+        };
+        let started = Instant::now();
+        self.download_with_progress(
+            path,
+            &dest,
+            hash.as_deref(),
+            size,
+            old.as_deref(),
+            &rel,
+            &cache,
+            show_progress,
+        )?;
+        let elapsed = started.elapsed().as_secs_f64();
+        let bytes = size.or_else(|| dest.metadata().ok().map(|m| m.len()));
+        if let Some(b) = bytes.filter(|&b| b > 0 && elapsed >= 0.05) {
+            let rate = (b as f64 / elapsed.max(0.001)) as u64;
+            println!(
+                "Saved {} ({} in {:.1} s, {}/s)",
+                dest.display(),
+                crate::client::size(b),
+                elapsed,
+                crate::client::size(rate),
+            );
+        } else {
+            println!("Saved {}", dest.display());
+        }
         Ok(())
     }
 
@@ -732,13 +1359,28 @@ impl Peer {
         rel: &str,
         cache: &HashCache,
     ) -> Result<()> {
+        self.download_with_progress(path, dest, expected, size, old, rel, cache, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_with_progress(
+        &self,
+        path: &str,
+        dest: &Path,
+        expected: Option<&str>,
+        size: Option<u64>,
+        old: Option<&str>,
+        rel: &str,
+        cache: &HashCache,
+        progress: bool,
+    ) -> Result<()> {
         ensure!(
             old.is_some() || !dest.try_exists()?,
             "destination already exists"
         );
         let features = self.features();
         let Some(hash) = expected else {
-            return self.download_plain(path, dest, None, old, rel, cache);
+            return self.download_plain(path, dest, None, old, rel, cache, progress);
         };
         if let Some(old) = old
             && features.delta
@@ -746,19 +1388,20 @@ impl Peer {
             && dest.metadata().is_ok_and(|m| m.len() >= files::DELTA_MIN)
             && size.is_none_or(|s| s >= files::DELTA_MIN)
         {
-            match self.download_delta(path, dest, hash, old) {
+            match self.download_delta(path, dest, hash, old, rel, cache) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.downcast_ref::<CommitError>().is_some() => return Err(e),
                 Err(e) => eprintln!("Delta download of {path} failed ({e:#}); fetching it whole"),
             }
         }
         if features.range && size.is_none_or(|s| s >= RESUME_MIN) {
-            self.download_resumable(path, dest, hash, old, rel, cache)
+            self.download_resumable(path, dest, hash, old, rel, cache, progress)
         } else {
-            self.download_plain(path, dest, Some(hash), old, rel, cache)
+            self.download_plain(path, dest, Some(hash), old, rel, cache, progress)
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn download_plain(
         &self,
         path: &str,
@@ -767,6 +1410,7 @@ impl Peer {
         old: Option<&str>,
         rel: &str,
         cache: &HashCache,
+        progress: bool,
     ) -> Result<()> {
         let mut response = retrying(|| Ok(self.get_file(path)))?;
         let size = response.content_length().context("missing file size")?;
@@ -774,26 +1418,36 @@ impl Peer {
         if let Some(hash) = expected {
             check_claim(&response, hash)?;
         }
-        let mut tmp = files::stage(dest)?;
+        let mut tmp = files::stage_content(dest)?;
         let mut digest = Sha256::new();
         let count = {
-            let mut out = BufWriter::with_capacity(1 << 20, tmp.as_file_mut());
-            let count = receive(&mut response, &mut out, &mut digest)?;
+            let cap = usize::try_from(size)
+                .unwrap_or(1 << 20)
+                .clamp(4096, 1 << 20);
+            let mut out = BufWriter::with_capacity(cap, tmp.as_file_mut());
+            let count = receive_with_progress(
+                &mut response,
+                &mut out,
+                &mut digest,
+                Some(size),
+                0,
+                progress,
+                self.limiter.as_deref(),
+            )?;
             out.flush()?;
             count
         };
         ensure!(count == size, "incomplete transfer");
+        let computed = hex::encode(digest.finalize());
         if let Some(hash) = expected.or(claimed.as_deref()) {
-            ensure!(
-                hex::encode(digest.finalize()) == hash,
-                "source changed during transfer"
-            );
+            ensure!(computed == hash, "source changed during transfer");
         }
-        finish(tmp, dest, old, rel, cache)
+        finish(tmp, dest, old, rel, cache, Some(&computed))
     }
 
     /// Download into `.jalantol-<hash16>.part` beside the target, continuing a
     /// previous attempt with a `Range` request guarded by the content ETag.
+    #[allow(clippy::too_many_arguments)]
     fn download_resumable(
         &self,
         path: &str,
@@ -802,6 +1456,7 @@ impl Peer {
         old: Option<&str>,
         rel: &str,
         cache: &HashCache,
+        progress: bool,
     ) -> Result<()> {
         ensure!(hash.len() == 64, "invalid hash");
         if let Some(parent) = dest.parent() {
@@ -837,13 +1492,35 @@ impl Peer {
         let mut digest = Sha256::new();
         if have > 0 {
             file.seek(SeekFrom::Start(0))?;
-            have = io::copy(&mut (&file).take(have), &mut digest)?;
+            let mut buf = vec![0u8; 1 << 20];
+            let mut left = have;
+            let mut hashed = 0u64;
+            while left > 0 {
+                let want = (left as usize).min(buf.len());
+                let n = file.read(&mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buf[..n]);
+                hashed += n as u64;
+                left -= n as u64;
+            }
+            have = hashed;
         }
         let mut req = self.get_file(path).header(header::IF_RANGE, etag(hash));
         if have > 0 {
             req = req.header(header::RANGE, format!("bytes={have}-"));
         }
-        let mut response = req.send().map_err(unreachable)?;
+        let mut response = match req.send() {
+            Ok(r) => r,
+            Err(e) => {
+                if have == 0 {
+                    drop(file);
+                    let _ = fs::remove_file(&part);
+                }
+                return Err(unreachable(e));
+            }
+        };
         let total = match response.status() {
             StatusCode::RANGE_NOT_SATISFIABLE if have > 0 => {
                 // Already complete, or longer than the file: verify below.
@@ -854,7 +1531,7 @@ impl Peer {
                     // there is no range request, so this cannot repeat).
                     drop(file);
                     fs::remove_file(&part)?;
-                    return self.download_resumable(path, dest, hash, old, rel, cache);
+                    return self.download_resumable(path, dest, hash, old, rel, cache, progress);
                 }
                 have
             }
@@ -869,7 +1546,9 @@ impl Peer {
                     "invalid range response"
                 );
                 let total = total.parse()?;
-                item!("RESUME  {path}  ({have} of {total} bytes kept)");
+                if !self.json_out.load(Ordering::Relaxed) {
+                    item!("RESUME  {path}  ({have} of {total} bytes kept)");
+                }
                 total
             }
             StatusCode::OK => {
@@ -878,7 +1557,21 @@ impl Peer {
                 file.set_len(0)?;
                 response.content_length().context("missing file size")?
             }
-            _ => return Err(failed(response)),
+            status => {
+                if have == 0
+                    || matches!(
+                        status,
+                        StatusCode::UNAUTHORIZED
+                            | StatusCode::FORBIDDEN
+                            | StatusCode::NOT_FOUND
+                            | StatusCode::GONE
+                    )
+                {
+                    drop(file);
+                    let _ = fs::remove_file(&part);
+                }
+                return Err(failed(response));
+            }
         };
         if let Err(e) = check_claim(&response, hash) {
             drop(file);
@@ -888,10 +1581,28 @@ impl Peer {
         file.seek(SeekFrom::Start(have))?;
         let received = {
             let mut out = BufWriter::with_capacity(1 << 20, &mut file);
-            let received = receive(&mut response, &mut out, &mut digest);
+            let received = receive_with_progress(
+                &mut response,
+                &mut out,
+                &mut digest,
+                Some(total),
+                have,
+                progress,
+                self.limiter.as_deref(),
+            );
             // Keep whatever arrived for the next attempt.
             out.flush()?;
-            received?
+            received
+        };
+        let received = match received {
+            Ok(n) => n,
+            Err(e) => {
+                if have == 0 && file.metadata().is_ok_and(|m| m.len() == 0) {
+                    drop(file);
+                    let _ = fs::remove_file(&part);
+                }
+                return Err(e);
+            }
         };
         ensure!(
             have + received == total,
@@ -903,53 +1614,78 @@ impl Peer {
             bail!("source changed during transfer");
         }
         drop(file);
-        finish(files::adopt(part)?, dest, old, rel, cache)
+        finish(files::adopt(part)?, dest, old, rel, cache, Some(hash))
     }
 
     /// Rebuild a changed file from chunks of the local copy, fetching only the
     /// missing ranges.
-    fn download_delta(&self, path: &str, dest: &Path, hash: &str, old: &str) -> Result<()> {
+    fn download_delta(
+        &self,
+        path: &str,
+        dest: &Path,
+        hash: &str,
+        old: &str,
+        rel: &str,
+        cache: &HashCache,
+    ) -> Result<()> {
         let remote = self.chunks(path)?;
         ensure!(remote.hash == hash, "source changed during transfer");
+        // Validate untrusted chunk metadata before any allocation or range math.
+        let mut expected_off = 0u64;
+        for c in &remote.chunks {
+            ensure!(
+                c.len > 0 && c.len <= files::CDC_MAX as u64 && c.offset == expected_off,
+                "invalid remote chunk metadata"
+            );
+            expected_off = expected_off
+                .checked_add(c.len)
+                .ok_or_else(|| anyhow!("invalid remote chunk length"))?;
+        }
+        ensure!(expected_off == remote.size, "invalid remote chunk table");
         let (local, stamp) = files::chunks(dest)?;
         ensure!(local.hash == old, CommitError::Changed);
         let have: HashMap<&str, &files::Chunk> =
             local.chunks.iter().map(|c| (c.hash.as_str(), c)).collect();
         let reusable = |c: &files::Chunk| have.get(c.hash.as_str()).filter(|l| l.len == c.len);
-        let mut tmp = files::stage(dest)?;
+        let mut tmp = files::stage_content(dest)?;
         let mut whole = Sha256::new();
         let mut reused = 0;
         {
             let mut out = BufWriter::with_capacity(1 << 20, tmp.as_file_mut());
             let mut source = File::open(dest)?;
+            // Reuse one buffer across chunks instead of allocating up to 4 MiB per chunk.
+            let mut chunk_buf: Vec<u8> = Vec::new();
             let mut i = 0;
             while i < remote.chunks.len() {
                 let chunk = &remote.chunks[i];
                 if let Some(mine) = reusable(chunk) {
-                    let data = files::read_at(&mut source, mine.offset, mine.len)?;
-                    ensure!(sha256(&data) == chunk.hash, CommitError::Changed);
-                    whole.update(&data);
-                    out.write_all(&data)?;
+                    files::read_at_into(&mut source, mine.offset, mine.len, &mut chunk_buf)?;
+                    whole.update(&chunk_buf);
+                    out.write_all(&chunk_buf)?;
                     reused += chunk.len;
                     i += 1;
                     continue;
                 }
                 let mut j = i;
-                let mut bytes = 0;
-                while j < remote.chunks.len()
-                    && reusable(&remote.chunks[j]).is_none()
-                    && bytes < 64 << 20
-                {
-                    bytes += remote.chunks[j].len;
+                let mut bytes = 0u64;
+                while j < remote.chunks.len() && reusable(&remote.chunks[j]).is_none() {
+                    let next_bytes = bytes
+                        .checked_add(remote.chunks[j].len)
+                        .ok_or_else(|| anyhow!("invalid remote chunk range"))?;
+                    if bytes > 0 && next_bytes > (64 << 20) {
+                        break;
+                    }
+                    bytes = next_bytes;
                     j += 1;
                 }
                 let start = chunk.offset;
+                let end = start
+                    .checked_add(bytes)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(|| anyhow!("invalid remote chunk range"))?;
                 let mut response = checked(
                     self.get_file(path)
-                        .header(
-                            header::RANGE,
-                            format!("bytes={start}-{}", start + bytes - 1),
-                        )
+                        .header(header::RANGE, format!("bytes={start}-{end}"))
                         .header(header::IF_MATCH, etag(hash)),
                 )?;
                 ensure!(
@@ -957,15 +1693,19 @@ impl Peer {
                     "host ignored the range request"
                 );
                 for missing in &remote.chunks[i..j] {
-                    let mut data = vec![0; usize::try_from(missing.len)?];
-                    response.read_exact(&mut data)?;
+                    let len = usize::try_from(missing.len)?;
+                    chunk_buf.resize(len, 0);
+                    response.read_exact(&mut chunk_buf[..len])?;
+                    if let Some(lim) = &self.limiter {
+                        lim.throttle_blocking(missing.len);
+                    }
                     MOVED.fetch_add(missing.len, Ordering::Relaxed);
                     ensure!(
-                        sha256(&data) == missing.hash,
+                        sha256(&chunk_buf[..len]) == missing.hash,
                         "source changed during transfer"
                     );
-                    whole.update(&data);
-                    out.write_all(&data)?;
+                    whole.update(&chunk_buf[..len]);
+                    out.write_all(&chunk_buf[..len])?;
                 }
                 i = j;
             }
@@ -977,7 +1717,12 @@ impl Peer {
         );
         ensure!(Stamp::of_path(dest)? == stamp, CommitError::Changed);
         files::commit_over(tmp, dest, &stamp)?;
-        item!("DELTA  {path}  ({reused} of {} bytes reused)", remote.size);
+        if let Ok(new_stamp) = Stamp::of_path(dest) {
+            cache.put(rel, new_stamp, hash.to_owned());
+        }
+        if !self.json_out.load(Ordering::Relaxed) {
+            item!("DELTA  {path}  ({reused} of {} bytes reused)", remote.size);
+        }
         Ok(())
     }
 
@@ -1054,7 +1799,10 @@ impl Peer {
                 .post(format!("{}/batch", self.url))
                 .bearer_auth(&*self.token)
                 .query(&how.query())
-                .body(Body::sized(Counted(io::Cursor::new(body.clone())), len)))
+                .body(Body::sized(
+                    Counted::new(io::Cursor::new(body.clone()), self.limiter.clone()),
+                    len,
+                )))
         })?
         .json()?;
         ensure!(outcomes.len() == count, "the host answered for other files");
@@ -1081,9 +1829,362 @@ impl Peer {
         Ok(())
     }
 
+    fn remote_sha256(&self, path: &str) -> Result<Option<String>> {
+        let resp = self
+            .client
+            .head(format!("{}/file", self.url))
+            .bearer_auth(&*self.token)
+            .query(&[("path", path)])
+            .send()
+            .map_err(unreachable)?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(failed(resp));
+        }
+        if let Some(hash) = header_str(&resp, "x-jalantol-sha256") {
+            return Ok(Some(hash.to_owned()));
+        }
+        let features = self.learn(&resp);
+        // Files larger than HASH_ON_DEMAND (64 MiB) that are not yet cached omit
+        // `x-jalantol-sha256` on HEAD; ask `/chunks` to hash just this file when
+        // supported, or fall back to listing its parent folder on legacy hosts.
+        if features.delta {
+            return match self.chunks(path) {
+                Ok(chunks) => Ok(Some(chunks.hash)),
+                Err(e) if status(&e) == Some(StatusCode::NOT_FOUND) => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
+        let parent = path.rsplit_once('/').map_or("", |(d, _)| d);
+        let listing = self.list(parent, false)?;
+        Ok(listing
+            .entries
+            .into_iter()
+            .find(|e| !e.dir && e.path == path)
+            .and_then(|e| e.hash))
+    }
+
+    pub fn send(&self, file: &Path, remote: Option<String>, replace: bool) -> Result<()> {
+        use std::io::IsTerminal;
+        if file == Path::new("-") {
+            let path = remote.as_deref().context(
+                "provide a remote filename when reading from stdin, e.g. ... | jalantol send HOST - report.txt",
+            )?;
+            files::validate(path)?;
+            let mut tmp = tempfile::NamedTempFile::new()?;
+            let mut digest = Sha256::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            {
+                let mut stdin = io::stdin().lock();
+                loop {
+                    let n = stdin.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    digest.update(&buf[..n]);
+                    tmp.write_all(&buf[..n])?;
+                }
+                tmp.flush()?;
+            }
+            let hash = hex::encode(digest.finalize());
+            let old = if replace {
+                self.remote_sha256(path)?
+            } else {
+                None
+            };
+            if old.as_deref() == Some(hash.as_str()) {
+                println!("Unchanged {path}");
+                return Ok(());
+            }
+            let show = io::stderr().is_terminal();
+            self.upload_with_progress(tmp.path(), path, &hash, old.as_deref(), show)?;
+            println!("Sent {path}");
+            return Ok(());
+        }
+        ensure!(
+            !file.is_dir(),
+            "select a file (to send an entire folder, use: jalantol sync HOST FOLDER --push)"
+        );
+        ensure!(file.is_file(), "select a file");
+        let name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid filename")?;
+        let remote_norm = remote.as_deref().map(normalize_remote);
+        let path = remote_norm.as_deref().unwrap_or(name);
+        files::validate(path)?;
+        let show = io::stderr().is_terminal();
+        let checking = format!("Hashing {path}…");
+        if show {
+            eprint!("\r{checking}");
+            let _ = io::stderr().flush();
+        }
+        let digest = files::hash(file);
+        if show {
+            eprint!("\r{}\r", " ".repeat(checking.chars().count()));
+            let _ = io::stderr().flush();
+        }
+        let hash = digest?;
+        let old = if replace {
+            self.remote_sha256(path)?
+        } else {
+            None
+        };
+        if old.as_deref() == Some(hash.as_str()) {
+            println!("Unchanged {path}");
+            return Ok(());
+        }
+        let started = Instant::now();
+        let file_len = file.metadata().ok().map(|m| m.len());
+        if let Err(e) = self.upload_with_progress(file, path, &hash, old.as_deref(), show) {
+            if !replace && e.to_string().contains("already exists") {
+                return Err(anyhow!(
+                    "{e} (add --replace to update it, or specify a different remote name)"
+                ));
+            }
+            return Err(e);
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        if let Some(b) = file_len.filter(|&b| b > 0 && elapsed >= 0.05) {
+            let rate = (b as f64 / elapsed.max(0.001)) as u64;
+            println!(
+                "Sent {path} ({} in {:.1} s, {}/s)",
+                size(b),
+                elapsed,
+                size(rate),
+            );
+        } else {
+            println!("Sent {path}");
+        }
+        Ok(())
+    }
+
+    pub fn guest_create(
+        &self,
+        path: &str,
+        ttl: Duration,
+        max_downloads: Option<u32>,
+        qr: bool,
+        json_out: bool,
+    ) -> Result<()> {
+        files::validate(path)?;
+        let mut body = serde_json::json!({
+            "path": path,
+            "ttl_secs": ttl.as_secs(),
+        });
+        if let Some(max) = max_downloads {
+            body["max_downloads"] = serde_json::json!(max);
+        }
+        let info: serde_json::Value = checked(
+            self.client
+                .post(format!("{}/guest-link", self.url))
+                .bearer_auth(&*self.token)
+                .json(&body),
+        )?
+        .json()?;
+        let rel_url = info["url"]
+            .as_str()
+            .context("missing url in guest-link response")?;
+        let full_url = format!("{}{rel_url}", self.url);
+        if json_out {
+            let mut out = info;
+            out["full_url"] = serde_json::json!(full_url);
+            println!("{}", serde_json::to_string(&out)?);
+            return Ok(());
+        }
+        println!("{full_url}");
+        let ttl_secs = info["ttl_secs"].as_u64().unwrap_or(ttl.as_secs());
+        let cap = match info["max_downloads"].as_u64() {
+            Some(1) => " · 1 download max".to_owned(),
+            Some(n) => format!(" · {n} downloads max"),
+            None => String::new(),
+        };
+        println!(
+            "File: {path} · expires in {}{cap} (folder key stays private)",
+            eta_text(ttl_secs)
+        );
+        if qr {
+            match crate::qr::terminal(&full_url) {
+                Some(code) => {
+                    println!("Scan to open on your phone:");
+                    print!("{code}");
+                }
+                None => {
+                    eprintln!("QR code skipped: address is too long for a compact terminal QR.")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn guest_list(&self, json_out: bool) -> Result<()> {
+        let info: serde_json::Value = checked(
+            self.client
+                .get(format!("{}/guest-links", self.url))
+                .bearer_auth(&*self.token),
+        )?
+        .json()?;
+        if json_out {
+            println!("{}", serde_json::to_string(&info)?);
+            return Ok(());
+        }
+        let links = info["links"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if links.is_empty() {
+            println!("No active guest links on {}.", self.url);
+            return Ok(());
+        }
+        for l in links {
+            let ticket = l["ticket"].as_str().unwrap_or_default();
+            let path = l["path"].as_str().unwrap_or_default();
+            let exp = l["expires_in_secs"].as_u64().unwrap_or(0);
+            let dl = l["downloads"].as_u64().unwrap_or(0);
+            let max = l["max_downloads"]
+                .as_u64()
+                .map(|m| format!("/{m}"))
+                .unwrap_or_default();
+            println!(
+                "{ticket}  {path}  (expires in {}, downloads {dl}{max})",
+                eta_text(exp)
+            );
+        }
+        Ok(())
+    }
+
+    pub fn guest_revoke(&self, ticket: &str) -> Result<()> {
+        let clean = ticket
+            .trim()
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        ensure!(
+            clean.len() == 48 && clean.bytes().all(|b| b.is_ascii_hexdigit()),
+            "provide a 48-character guest link ticket (or full /g/<ticket> URL)"
+        );
+        let resp = self
+            .client
+            .delete(format!("{}/guest-link/{clean}", self.url))
+            .bearer_auth(&*self.token)
+            .send()
+            .map_err(unreachable)?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            bail!("guest link not found or already expired");
+        }
+        if !resp.status().is_success() {
+            return Err(failed(resp));
+        }
+        println!("Revoked guest link {clean}.");
+        Ok(())
+    }
+
+    /// Read-only cryptographic verification of a local folder against a remote share.
+    /// Bypasses local hash cache to freshly re-hash files from disk.
+    pub fn verify(
+        &self,
+        folder: &Path,
+        exclude: &[String],
+        exclude_junk: bool,
+        json_out: bool,
+    ) -> Result<()> {
+        let root = folder.canonicalize().context("select an existing folder")?;
+        ensure!(root.is_dir(), "select a folder");
+        let rules = files::IgnoreRules::load(&root, exclude, exclude_junk);
+        let ignore = (!rules.is_empty()).then_some(&rules);
+        let remote_listing = self.list_fresh("", true)?;
+        ensure!(
+            !remote_listing.drop_only,
+            "cannot verify against a drop-only inbox"
+        );
+        let local_listing = files::list_cached_filtered(&root, "", true, false, None, ignore)?;
+        let remote_map: HashMap<String, String> = remote_listing
+            .entries
+            .into_iter()
+            .filter(|e| !e.dir && !ignore.is_some_and(|r| r.is_ignored(&e.path, false)))
+            .filter_map(|e| Some((e.path, e.hash?)))
+            .collect();
+        let local_map: HashMap<String, String> = local_listing
+            .entries
+            .into_iter()
+            .filter(|e| !e.dir)
+            .filter_map(|e| Some((e.path, e.hash?)))
+            .collect();
+        let mut matched = 0usize;
+        let mut mismatched = Vec::new();
+        let mut missing_local = Vec::new();
+        let mut extra_local = Vec::new();
+        for (path, rhash) in &remote_map {
+            match local_map.get(path) {
+                Some(lhash) if lhash == rhash => matched += 1,
+                Some(_) => mismatched.push(path.clone()),
+                None => missing_local.push(path.clone()),
+            }
+        }
+        for path in local_map.keys() {
+            if !remote_map.contains_key(path) {
+                extra_local.push(path.clone());
+            }
+        }
+        mismatched.sort();
+        missing_local.sort();
+        extra_local.sort();
+        let ok = mismatched.is_empty() && missing_local.is_empty() && extra_local.is_empty();
+        if json_out {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": ok,
+                    "folder": crate::server::shown(&root),
+                    "matched": matched,
+                    "mismatched": mismatched,
+                    "missing_local": missing_local,
+                    "extra_local": extra_local,
+                    "unreadable_local": local_listing.unreadable,
+                    "unreadable_remote": remote_listing.unreadable,
+                })
+            );
+        } else {
+            for p in &mismatched {
+                println!("MISMATCH  {p}");
+            }
+            for p in &missing_local {
+                println!("MISSING   {p}");
+            }
+            for p in &extra_local {
+                println!("EXTRA     {p}");
+            }
+            println!(
+                "Verified {}: {matched} identical, {} mismatched, {} missing locally, {} extra locally",
+                crate::server::shown(&root),
+                mismatched.len(),
+                missing_local.len(),
+                extra_local.len()
+            );
+        }
+        if !ok {
+            return Err(crate::runlog::NeedsAttention(format!(
+                "verification found {} difference(s)",
+                mismatched.len() + missing_local.len() + extra_local.len()
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     /// Uploads a new file, reading it once: its checksum follows its bytes.
     /// `token` names this upload, so another run continues it.
-    pub fn put_streamed(&self, file: &Path, path: &str, token: &str, how: &How) -> Result<()> {
+    /// `at` follows how many of its bytes the host has or is being sent.
+    pub fn put_streamed(
+        &self,
+        file: &Path,
+        path: &str,
+        token: &str,
+        how: &How,
+        at: &std::sync::Arc<AtomicU64>,
+    ) -> Result<()> {
         self.can_keep(how)?;
         let features = self.features();
         if !features.stream {
@@ -1115,7 +2216,9 @@ impl Peer {
             // The checksum covers the whole file, also what is there already.
             let digest = files::digest_of(&mut (&mut input).take(offset))?;
             let len = size - offset + TRAILER;
+            at.store(offset, Ordering::Relaxed);
             let body = Hashed {
+                sent: at.clone(),
                 file: input.take(size - offset),
                 digest: Some(digest),
                 stamp,
@@ -1133,7 +2236,7 @@ impl Peer {
             }
             match checked(
                 req.header("content-length", len)
-                    .body(Body::sized(Counted(body), len)),
+                    .body(Body::sized(Counted::new(body, self.limiter.clone()), len)),
             ) {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt < 3 && transient(&e) => {
@@ -1147,6 +2250,17 @@ impl Peer {
     }
 
     fn upload(&self, file: &Path, path: &str, hash: &str, old: Option<&str>) -> Result<()> {
+        self.upload_with_progress(file, path, hash, old, false)
+    }
+
+    fn upload_with_progress(
+        &self,
+        file: &Path,
+        path: &str,
+        hash: &str,
+        old: Option<&str>,
+        progress: bool,
+    ) -> Result<()> {
         let size = file.metadata()?.len();
         let features = self.features();
         if let Some(old) = old
@@ -1168,7 +2282,7 @@ impl Peer {
             }
         }
         if features.resume && size >= RESUME_MIN {
-            return self.upload_resumable(file, path, hash, old, size);
+            return self.upload_resumable(file, path, hash, old, size, progress);
         }
         retrying(|| {
             let mut req = self
@@ -1181,9 +2295,12 @@ impl Peer {
             }
             let input = File::open(file)?;
             let len = input.metadata()?.len();
-            Ok(req
-                .header("content-length", len)
-                .body(Body::sized(Counted(input), len)))
+            let cap = (len.min(256 * 1024) as usize).max(4096);
+            let buffered = io::BufReader::with_capacity(cap, input);
+            Ok(req.header("content-length", len).body(Body::sized(
+                SendProgress::new(buffered, len, 0, progress, self.limiter.clone()),
+                len,
+            )))
         })?;
         Ok(())
     }
@@ -1195,6 +2312,7 @@ impl Peer {
         hash: &str,
         old: Option<&str>,
         size: u64,
+        progress: bool,
     ) -> Result<()> {
         let mut attempt = 0;
         loop {
@@ -1207,12 +2325,14 @@ impl Peer {
             .json::<Offset>()?
             .offset;
             let offset = if offset > size { 0 } else { offset };
-            if offset > 0 && attempt == 0 {
+            if offset > 0 && attempt == 0 && !self.json_out.load(Ordering::Relaxed) {
                 item!("RESUME  {path}  ({offset} of {size} bytes kept)");
             }
             let mut input = File::open(file)?;
             input.seek(SeekFrom::Start(offset))?;
             let len = size - offset;
+            let cap = (len.min(256 * 1024) as usize).max(4096);
+            let buffered = io::BufReader::with_capacity(cap, input.take(len));
             let mut req = self
                 .uploader
                 .put(format!("{}/file", self.url))
@@ -1222,9 +2342,10 @@ impl Peer {
             if let Some(old) = old {
                 req = req.query(&[("old", old)])
             }
-            let req = req
-                .header("content-length", len)
-                .body(Body::sized(Counted(input.take(len)), len));
+            let req = req.header("content-length", len).body(Body::sized(
+                SendProgress::new(buffered, size, offset, progress, self.limiter.clone()),
+                len,
+            ));
             match checked(req) {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt < 3 && transient(&e) => {
@@ -1280,7 +2401,7 @@ impl Peer {
         let length = prefix.len() as u64 + ranges.iter().map(|(_, len)| len).sum::<u64>();
         let body = DeltaBody {
             prefix: io::Cursor::new(prefix),
-            file: File::open(file)?,
+            file: io::BufReader::with_capacity(256 * 1024, File::open(file)?),
             ranges,
             left: 0,
         };
@@ -1291,9 +2412,14 @@ impl Peer {
                 .query(&[("path", path), ("hash", hash), ("old", old)])
                 .query(&[("size", local.size)])
                 .header("content-length", length)
-                .body(Body::sized(Counted(body), length)),
+                .body(Body::sized(
+                    Counted::new(body, self.limiter.clone()),
+                    length,
+                )),
         )?;
-        item!("DELTA  {path}  ({reused} of {} bytes reused)", local.size);
+        if !self.json_out.load(Ordering::Relaxed) {
+            item!("DELTA  {path}  ({reused} of {} bytes reused)", local.size);
+        }
         Ok(())
     }
 
@@ -1323,58 +2449,70 @@ impl Peer {
         root: &Path,
         jobs: &[Job],
         cache: &HashCache,
+        json_out: bool,
         done: impl Fn(&Job) + Sync,
     ) -> Vec<String> {
         let failures = Mutex::new(vec![]);
         let (began, before) = (Instant::now(), MOVED.load(Ordering::Relaxed));
         let total: u64 = jobs.iter().map(|j| j.size).sum();
         let finished = AtomicUsize::new(0);
-        let over = AtomicBool::new(false);
-        // Uploads stay at WORKERS: the host accepts only that many.
-        let (small, rest): (Vec<&Job>, Vec<&Job>) =
-            jobs.iter().partition(|j| !j.push && j.size < SMALL);
+        let over = (Mutex::new(false), std::sync::Condvar::new());
+        let batch = jobs.iter().any(|j| j.push) && self.features().batch;
+        let (new, jobs_left): (Vec<&Job>, Vec<&Job>) = jobs
+            .iter()
+            .partition(|j| batch && j.push && j.old.is_none() && j.size < SMALL);
+        // An older host accepts only WORKERS uploads at once.
+        let many_uploads = jobs.iter().any(|j| j.push) && self.features().small;
+        let (small, rest): (Vec<&Job>, Vec<&Job>) = jobs_left
+            .into_iter()
+            .partition(|j| (!j.push || many_uploads) && j.size < files::SMALL);
         std::thread::scope(|outer| {
-            // Ends the progress thread however the workers finish: a panic
-            // in one must not leave this scope waiting for it forever.
-            struct Over<'a>(&'a AtomicBool);
+            // Ends the progress thread immediately when workers finish (0 ms exit tail).
+            struct Over<'a>(&'a (Mutex<bool>, std::sync::Condvar));
             impl Drop for Over<'_> {
                 fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
+                    *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    self.0.1.notify_all();
                 }
             }
             let _over = Over(&over);
-            // A large sync says how it is going, so a long transfer does not
-            // look like a hang.
-            if total >= PROGRESS_MIN && !crate::runlog::quiet() {
+            // A multi-file or large sync reports live throughput & ETA so a
+            // long transfer never looks hung and Desktop can plot speed.
+            if (total >= PROGRESS_MIN || jobs.len() >= 5) && !crate::runlog::quiet() {
                 outer.spawn(|| {
-                    let mut last = Instant::now();
-                    while !over.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(200));
-                        if last.elapsed() < PROGRESS_EVERY || over.load(Ordering::Acquire) {
-                            continue;
+                    let (lock, cv) = &over;
+                    let mut done_flag = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*done_flag {
+                        let (g, _) = cv
+                            .wait_timeout(done_flag, PROGRESS_EVERY)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        done_flag = g;
+                        if *done_flag {
+                            break;
                         }
-                        last = Instant::now();
                         let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before);
-                        let rate = moved as f64 / began.elapsed().as_secs_f64();
+                        let secs = began.elapsed().as_secs_f64().max(0.001);
+                        let rate = moved as f64 / secs;
+                        let eta = if rate > 1.0 && total > moved {
+                            format!(
+                                ", ~{} left",
+                                eta_text(((total - moved) as f64 / rate).ceil() as u64)
+                            )
+                        } else {
+                            String::new()
+                        };
                         eprintln!(
-                            "  ... {} of {} files done, {} transferred ({}/s)",
+                            "  ... {} of {} files done, {} / {} transferred ({}/s{eta})",
                             finished.load(Ordering::Relaxed),
                             jobs.len(),
                             size(moved),
+                            size(total),
                             size(rate as u64)
                         );
                     }
                 });
             }
-            let rest = if self.features().batch {
-                let (new, rest): (Vec<&Job>, Vec<&Job>) = rest
-                    .into_iter()
-                    .partition(|j| j.push && j.old.is_none() && j.size < SMALL);
-                self.push_small(root, &new, &done, &finished, &failures);
-                rest
-            } else {
-                rest
-            };
+            self.push_small(root, &new, &done, &finished, &failures);
             for (jobs, workers) in [(&small, SMALL_WORKERS), (&rest, WORKERS)] {
                 let next = AtomicUsize::new(0);
                 std::thread::scope(|scope| {
@@ -1402,7 +2540,7 @@ impl Peer {
             }
         });
         let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before);
-        if moved > 0 {
+        if moved > 0 && !json_out {
             let seconds = began.elapsed().as_secs_f64();
             println!(
                 "Transferred {} in {seconds:.1} s ({}/s)",
@@ -1476,6 +2614,72 @@ impl Peer {
         }
     }
 
+    /// Where the versions a two-way pair last agreed on are kept, and what
+    /// they are. The pair is the share's identity on its computer, so the
+    /// same share reached by name or by address keeps one history. History
+    /// of hosts and clients up to 0.8.4 (keyed by the address, and kept in
+    /// the folder) is picked up; a dry run only reads it.
+    fn history(
+        &self,
+        root: &Path,
+        remote: &Listing,
+        dry: bool,
+    ) -> Result<(PathBuf, BTreeMap<String, String>)> {
+        let id = remote
+            .share_id
+            .as_deref()
+            .context("upgrade the host to support two-way sync")?;
+        let legacy = hex::encode(Sha256::digest(format!("{}:{id}", self.url)));
+        let pair = match &remote.share_uid {
+            Some(uid) => hex::encode(Sha256::digest(format!("share:{uid}"))),
+            None => legacy.clone(),
+        };
+        let dir = crate::state::folder(root);
+        let path = dir.join(format!("two-way-{}.json", &pair[..32]));
+        let older = [
+            dir.join(format!("two-way-{}.json", &legacy[..32])),
+            root.join(format!(".jalantol-{legacy}.json")),
+        ];
+        let mut read_from = path.clone();
+        if !path.exists() {
+            for old in older.iter().filter(|o| **o != path) {
+                if !old.exists() {
+                    continue;
+                }
+                if dry {
+                    read_from = old.clone();
+                } else {
+                    crate::state::create(root)?;
+                    crate::state::adopt(old, &path);
+                }
+                break;
+            }
+        }
+        let previous = match read_from.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "invalid sync history");
+                serde_json::from_reader(std::io::BufReader::new(File::open(&read_from)?))
+                    .context("invalid sync history. Back up both folders before resetting it")?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok((path, previous))
+    }
+
+    /// Moves `path` into the share's trash, if it still has `hash` there.
+    fn trash(&self, path: &str, hash: &str) -> Result<()> {
+        retrying(|| {
+            Ok(self
+                .uploader
+                .delete(format!("{}/file", self.url))
+                .bearer_auth(&*self.token)
+                .query(&[("path", path), ("old", hash)]))
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reconcile(
         &self,
         root: &Path,
@@ -1484,72 +2688,183 @@ impl Peer {
         dry: bool,
         cache: &HashCache,
         max_change: Option<u8>,
+        options: &TwoWay,
+        json_out: bool,
     ) -> Result<()> {
         type Hashes = BTreeMap<String, String>;
-        fn hashes(list: Listing) -> Result<(Hashes, HashMap<String, u64>)> {
-            let mut sizes = HashMap::new();
+        type MetaMap = HashMap<String, (u64, Option<u64>)>;
+        fn hashes(list: Listing) -> Result<(Hashes, MetaMap)> {
+            let mut meta = HashMap::new();
             let hashes = list
                 .entries
                 .into_iter()
                 .map(|entry| {
                     files::validate(&entry.path)?;
-                    sizes.insert(entry.path.clone(), entry.size);
+                    meta.insert(entry.path.clone(), (entry.size, entry.modified));
                     Ok((entry.path, entry.hash.context("missing file hash")?))
                 })
                 .collect::<Result<_>>()?;
-            Ok((hashes, sizes))
+            Ok((hashes, meta))
         }
-        let id = remote
-            .share_id
-            .as_deref()
-            .context("upgrade the host to support two-way sync")?;
-        let pair = hex::encode(Sha256::digest(format!("{}:{id}", self.url)));
-        let state = root.join(format!(".jalantol-{pair}.json"));
-        let previous: Hashes = match state.symlink_metadata() {
-            Ok(meta) => {
-                ensure!(meta.is_file(), "invalid sync history");
-                serde_json::from_reader(std::io::BufReader::new(File::open(&state)?))
-                    .context("invalid sync history. Back up both folders before resetting it")?
+        fn fmt_meta(m: Option<(u64, Option<u64>)>) -> String {
+            let Some((bytes, ts)) = m else {
+                return "unknown".into();
+            };
+            let when = ts
+                .and_then(|s| chrono::DateTime::from_timestamp(s as i64, 0))
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                });
+            match when {
+                Some(t) => format!("{}, {t}", size(bytes)),
+                None => size(bytes),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Hashes::new(),
-            Err(e) => return Err(e.into()),
-        };
-        let (local, local_sizes) = hashes(local)?;
-        let (remote, remote_sizes) = hashes(remote)?;
+        }
+        /// A file one side deleted since the last sync.
+        struct Deletion {
+            path: String,
+            /// The copy to remove is this computer's (deleted on the share).
+            here: bool,
+            hash: String,
+            baseline: String,
+        }
+        if options.delete && !self.features().trash {
+            let why = "the host is older than this version: upgrade Jalantol there to sync deletions with --delete";
+            // A dry run still shows the plan, and says the real run would stop.
+            ensure!(dry, "{why}");
+            eprintln!("Note: {why}. The deletions below would not run.");
+        }
+        let (state, previous) = self.history(root, &remote, dry)?;
+        let (local, local_meta) = hashes(local)?;
+        let (remote, remote_meta) = hashes(remote)?;
         let paths: BTreeSet<_> = local.keys().chain(remote.keys()).collect();
         let clashes = colliding(paths.iter().map(|p| p.as_str()));
         let mut next = Hashes::new();
         let mut jobs = vec![];
+        let mut deletions = vec![];
+        // Printed once --max-change allows the run, so a stopped run does not
+        // list transfers as if they had happened.
+        let mut plan = vec![];
+        let mut json_items: Vec<serde_json::Value> = vec![];
+        let mut conflict_paths: Vec<String> = vec![];
+        let mut used = HashSet::new();
         let (mut sent, mut received, mut conflicts) = (0, 0, 0);
+        let restored = "deletions are not synced without --delete";
         for path in paths {
             let baseline = previous.get(path);
             let here = local.get(path);
             let there = remote.get(path);
             if !(here.is_some() && there.is_some()) && collides(path, &clashes) {
-                println!("CONFLICT  {path}  (name differs only by case or Unicode form)");
+                if !json_out {
+                    println!("CONFLICT  {path}  (name differs only by case or Unicode form)");
+                }
                 conflicts += 1;
+                conflict_paths.push(path.clone());
                 if let Some(b) = baseline {
                     next.insert(path.clone(), b.clone());
                 }
                 continue;
             }
+            // Whether --keep-local (`here`) or --keep-remote covers this path.
+            let mut keep = |here: bool| {
+                let list = if here {
+                    &options.keep_local
+                } else {
+                    &options.keep_remote
+                };
+                let i = list.iter().position(|p| under(p, path))?;
+                used.insert((here, i));
+                Some(())
+            };
             // Reconcile only when at most one side has changed since agreement.
-            // Missing files are restored, never interpreted as deletion requests.
-            let (push, hash, old) = match (here, there) {
+            // A missing file is restored unless --delete, and a deletion never
+            // wins over an edit on the other side.
+            let (push, hash, old, note) = match (here, there) {
                 (Some(a), Some(b)) if a == b => {
                     next.insert(path.clone(), a.clone());
                     continue;
                 }
-                (Some(a), None) => (true, a, None),
-                (None, Some(b)) => (false, b, None),
-                (Some(a), Some(b)) if baseline == Some(b) => (true, a, Some(b)),
-                (Some(a), Some(b)) if baseline == Some(a) => (false, b, Some(a)),
-                _ => {
-                    println!("CONFLICT  {path}  (both versions kept)");
-                    conflicts += 1;
-                    // Keep a conflict unresolved until both contents agree.
-                    continue;
+                (Some(a), None) | (None, Some(a)) => {
+                    let push = here.is_some();
+                    let deleted = match push {
+                        true => "deleted on the share",
+                        false => "deleted here",
+                    };
+                    match baseline {
+                        Some(b) if b == a && options.delete => {
+                            let del_note = format!(
+                                "{deleted}; moved to the trash {}",
+                                if push { "here" } else { "on the share" }
+                            );
+                            plan.push(format!("DELETE  {path}  ({del_note})"));
+                            if json_out {
+                                json_items.push(serde_json::json!({
+                                    "action": "DELETE",
+                                    "path": path,
+                                    "size": 0,
+                                    "note": del_note,
+                                }));
+                            }
+                            deletions.push(Deletion {
+                                path: path.clone(),
+                                here: push,
+                                hash: a.clone(),
+                                baseline: b.clone(),
+                            });
+                            continue;
+                        }
+                        Some(b) if b == a => (push, a, None, format!("  ({deleted}; {restored})")),
+                        Some(_) => (
+                            push,
+                            a,
+                            None,
+                            format!("  ({deleted}, edited on the other side: kept)"),
+                        ),
+                        None => (push, a, None, String::new()),
+                    }
                 }
+                (Some(a), Some(b)) if baseline == Some(b) => (true, a, Some(b), String::new()),
+                (Some(a), Some(b)) if baseline == Some(a) => (false, b, Some(a), String::new()),
+                (Some(a), Some(b)) => {
+                    if keep(true).is_some() {
+                        (
+                            true,
+                            a,
+                            Some(b),
+                            "  (conflict: keeping this computer's version)".into(),
+                        )
+                    } else if keep(false).is_some() {
+                        (
+                            false,
+                            b,
+                            Some(a),
+                            "  (conflict: keeping the share's version)".into(),
+                        )
+                    } else {
+                        if !json_out {
+                            let lmeta = local_meta.get(path).copied();
+                            let rmeta = remote_meta.get(path).copied();
+                            let newer =
+                                match (lmeta.and_then(|(_, t)| t), rmeta.and_then(|(_, t)| t)) {
+                                    (Some(lt), Some(rt)) if lt > rt => " · local newer",
+                                    (Some(lt), Some(rt)) if rt > lt => " · remote newer",
+                                    _ => "",
+                                };
+                            println!(
+                                "CONFLICT  {path}  (local: {} · remote: {}{newer}; both versions kept)",
+                                fmt_meta(lmeta),
+                                fmt_meta(rmeta),
+                            );
+                        }
+                        conflicts += 1;
+                        conflict_paths.push(path.clone());
+                        // Keep a conflict unresolved until both contents agree.
+                        continue;
+                    }
+                }
+                (None, None) => continue,
             };
             let direction = if push {
                 sent += 1;
@@ -1558,79 +2873,226 @@ impl Peer {
                 received += 1;
                 "GET"
             };
-            item!("{direction}  {path}");
+            plan.push(format!("{direction}  {path}{note}"));
             // Until the transfer succeeds, the old agreement still holds.
             if let Some(b) = baseline {
                 next.insert(path.clone(), b.clone());
             }
-            let sizes = if push { &local_sizes } else { &remote_sizes };
+            let meta = if push { &local_meta } else { &remote_meta };
+            let fsize = meta.get(path).map_or(0, |(sz, _)| *sz);
+            if json_out {
+                json_items.push(serde_json::json!({
+                    "action": direction,
+                    "path": path,
+                    "size": fsize,
+                    "note": note.trim(),
+                }));
+            }
             jobs.push(Job {
                 path: path.clone(),
                 push,
                 hash: hash.clone(),
                 old: old.cloned(),
-                size: sizes.get(path).copied().unwrap_or_default(),
+                size: fsize,
             });
         }
-        let overwrites = |push: bool| {
+        for (list, here) in [(&options.keep_local, true), (&options.keep_remote, false)] {
+            for (i, path) in list.iter().enumerate() {
+                if !used.contains(&(here, i)) {
+                    eprintln!(
+                        "No conflict at {}: {} only settles conflicts",
+                        if path.is_empty() { "." } else { path },
+                        if here {
+                            "--keep-local"
+                        } else {
+                            "--keep-remote"
+                        }
+                    );
+                }
+            }
+        }
+        let changes = |push: bool| {
             jobs.iter()
                 .filter(|j| j.push == push && j.old.is_some())
                 .count()
+                + deletions.iter().filter(|d| d.here != push).count()
         };
-        check_change(max_change, "in this folder", overwrites(false), local.len())?;
-        check_change(max_change, "on the share", overwrites(true), remote.len())?;
+        let allowed = check_change(max_change, "in this folder", changes(false), local.len())
+            .and_then(|()| check_change(max_change, "on the share", changes(true), remote.len()));
+        if allowed.is_err() && !dry {
+            return allowed;
+        }
+        if !json_out {
+            for line in &plan {
+                item!("{line}");
+            }
+        }
+        let began = Instant::now();
+        let before_moved = MOVED.load(Ordering::Relaxed);
         let mut failures = vec![];
         if !dry {
+            crate::state::create(root)?;
             let save = |map: &Hashes| -> Result<()> {
                 files::durable_write(&state, &serde_json::to_vec(map)?)
             };
-            let progress = Mutex::new((next, Instant::now()));
-            failures = self.run(root, &jobs, cache, |job| {
-                let mut guard = progress.lock().unwrap_or_else(PoisonError::into_inner);
-                let (map, saved) = &mut *guard;
-                map.insert(job.path.clone(), job.hash.clone());
-                // Persist progress now and then, so an interrupted run keeps it.
-                if saved.elapsed() > Duration::from_secs(2) && save(map).is_ok() {
-                    *saved = Instant::now();
+            for d in &deletions {
+                let result = if d.here {
+                    files::resolve(root, &d.path)
+                        .and_then(|file| verify_old(cache, &d.path, &file, &d.hash))
+                        .and_then(|stamp| files::trash_ambient(root, &d.path, &stamp))
+                        .map(drop)
+                } else {
+                    self.trash(&d.path, &d.hash)
+                };
+                if let Err(e) = result {
+                    eprintln!("FAILED  {}  ({e:#})", d.path);
+                    failures.push(d.path.clone());
+                    next.insert(d.path.clone(), d.baseline.clone());
                 }
-            });
+            }
+            let progress = Mutex::new((next, Instant::now()));
+            let saving = AtomicBool::new(false);
+            failures.extend(self.run(root, &jobs, cache, json_out, |job| {
+                let snapshot = {
+                    let mut guard = progress.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (map, saved) = &mut *guard;
+                    map.insert(job.path.clone(), job.hash.clone());
+                    // Snapshot under lock, then flush to disk outside the mutex so
+                    // none of the 32 workers stall behind `fsync`.
+                    if saved.elapsed() > Duration::from_secs(2)
+                        && !saving.swap(true, Ordering::AcqRel)
+                    {
+                        *saved = Instant::now();
+                        Some(map.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snapshot {
+                    let _ = save(&snap);
+                    saving.store(false, Ordering::Release);
+                }
+            }));
             let (next, _) = progress
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner);
-            if next != previous {
+            if next != previous || !state.exists() {
                 save(&next)?;
             }
+            if options.delete {
+                // Files this computer's trash has held for a month go for good.
+                let _ = files::empty_trash_ambient(root, files::TRASH_DAYS);
+            }
         }
-        let failed = if failures.is_empty() {
-            String::new()
+        let send_bytes: u64 = jobs
+            .iter()
+            .filter(|j| j.push)
+            .map(|j| j.size)
+            .fold(0u64, u64::saturating_add);
+        let receive_bytes: u64 = jobs
+            .iter()
+            .filter(|j| !j.push)
+            .map(|j| j.size)
+            .fold(0u64, u64::saturating_add);
+        if json_out {
+            let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before_moved);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "mode": "two-way",
+                    "dry_run": dry,
+                    "sent": sent,
+                    "received": received,
+                    "send_bytes": send_bytes,
+                    "receive_bytes": receive_bytes,
+                    "deleted": deletions.len(),
+                    "conflicts": conflict_paths,
+                    "failures": failures,
+                    "items": json_items,
+                    "moved_bytes": moved,
+                    "seconds": (began.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                })
+            );
         } else {
-            format!(", {} failed", failures.len())
-        };
-        println!(
-            "{}: {sent} send, {received} receive, {conflicts} conflicts{failed}",
-            if dry { "Plan" } else { "Sync" }
-        );
+            let mut summary = if dry {
+                format!("Plan: {sent} to send, {received} to receive")
+            } else {
+                format!("Sync: {sent} sent, {received} received")
+            };
+            if !deletions.is_empty() {
+                let n = deletions.len();
+                summary += &if dry {
+                    format!(", {n} to delete")
+                } else {
+                    format!(", {n} deleted")
+                };
+            }
+            summary += &format!(", {}", count(conflicts, "conflict", "conflicts"));
+            if !failures.is_empty() {
+                summary += &format!(", {} failed", failures.len());
+            }
+            if dry && send_bytes.saturating_add(receive_bytes) > 0 {
+                summary += &format!(
+                    " ({} total)",
+                    size(send_bytes.saturating_add(receive_bytes))
+                );
+            }
+            println!("{summary}");
+            if dry && conflicts > 0 {
+                let example = conflict_paths
+                    .first()
+                    .map(|p| format!("--keep-local \"{p}\" or --keep-remote \"{p}\""))
+                    .unwrap_or_else(|| "--keep-local PATH or --keep-remote PATH".into());
+                println!("Resolve conflicts when ready by re-running with {example}");
+            }
+        }
+        allowed?;
         ensure!(
             failures.is_empty(),
-            "{} transfers failed and will be retried on the next sync",
-            failures.len()
+            "{} will be retried on the next sync",
+            count(failures.len(), "failed transfer", "failed transfers")
         );
-        ensure!(
-            dry || conflicts == 0,
-            "resolve conflicts by making both versions identical, then sync again"
-        );
+        if !dry && conflicts > 0 {
+            let example = conflict_paths
+                .first()
+                .map(|p| {
+                    if conflicts == 1 {
+                        format!("--keep-local \"{p}\" or --keep-remote \"{p}\"")
+                    } else {
+                        format!("--keep-local \"{p}\" / --keep-remote \"{p}\" (or \".\" for all)")
+                    }
+                })
+                .unwrap_or_else(|| "--keep-local PATH or --keep-remote PATH".into());
+            return Err(Conflicts(format!(
+                "{} to resolve: make both versions the same, keep both under different names, or choose one with {example}, then sync again",
+                count(conflicts, "conflict", "conflicts")
+            ))
+            .into());
+        }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &self,
         folder: &Path,
         push: bool,
         replace: bool,
         dry_run: bool,
-        two_way: bool,
+        two_way: Option<&TwoWay>,
         max_change: Option<u8>,
+        excludes: &[String],
+        exclude_junk: bool,
+        json_out: bool,
     ) -> Result<()> {
+        struct JsonGuard<'a>(&'a AtomicBool);
+        impl Drop for JsonGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+        self.json_out.store(json_out, Ordering::Relaxed);
+        let _json_guard = JsonGuard(&self.json_out);
         let tree = self.features().tree;
         let first = if tree {
             self.list_tree("")?
@@ -1638,7 +3100,7 @@ impl Peer {
             self.list("", true)?
         };
         ensure!(
-            !(push || two_way) || first.write || dry_run,
+            !(push || two_way.is_some()) || first.write || dry_run,
             "read-only share. Restart with --write to upload"
         );
         let exists = folder.try_exists()?;
@@ -1646,10 +3108,27 @@ impl Peer {
         if !exists && !dry_run {
             fs::create_dir_all(folder)?;
         }
+        let ignore = if exists || !dry_run {
+            let root_for_ignore = folder.canonicalize().unwrap_or_else(|_| folder.to_owned());
+            files::IgnoreRules::load(&root_for_ignore, excludes, exclude_junk)
+        } else {
+            files::IgnoreRules::load(folder, excludes, exclude_junk)
+        };
+        let ignore_ref = (!ignore.is_empty()).then_some(&ignore);
         let (root, local, cache) = if exists || !dry_run {
             let root = folder.canonicalize()?;
-            let cache = HashCache::open(root.join(CACHE_FILE));
-            let local = files::list_cached(&root, "", true, true, Some(&cache))?;
+            if !dry_run {
+                let _ = files::sweep_temps_filtered(
+                    &files::Source::Ambient,
+                    &root,
+                    Duration::from_secs(24 * 3600),
+                    Duration::from_secs(10),
+                    ignore_ref,
+                );
+            }
+            let cache = folder_cache(&root, dry_run)?;
+            let local =
+                files::list_cached_filtered(&root, "", true, true, Some(&cache), ignore_ref)?;
             (root, local, cache)
         } else {
             let local = Listing {
@@ -1658,11 +3137,21 @@ impl Peer {
             };
             (folder.to_owned(), local, HashCache::memory())
         };
-        let remote = match first.tree {
-            Some(_) if local.entries.is_empty() => self.list("", true)?,
-            Some(_) => self.descend(first, &local)?,
-            None => first,
+        let (mut remote, mut excluded_remote) = match first.tree {
+            Some(_) if local.entries.is_empty() && ignore_ref.is_none() => {
+                (self.list("", true)?, 0)
+            }
+            Some(_) => self.descend(first, &local, ignore_ref)?,
+            None => (first, 0),
         };
+        if let Some(rules) = ignore_ref {
+            let before = remote.entries.len();
+            remote.entries.retain(|e| !rules.is_ignored(&e.path, e.dir));
+            excluded_remote += before - remote.entries.len();
+            if excluded_remote > 0 {
+                eprintln!("Excluded {excluded_remote} remote entries via ignore rules");
+            }
+        }
         if !dry_run {
             let _ = cache.save();
         }
@@ -1677,11 +3166,13 @@ impl Peer {
                 eprintln!("UNREADABLE  {side}  {path}  (in use, vanished or changing; skipped)");
             }
         }
-        let result = if two_way {
-            self.reconcile(&root, local, remote, dry_run, &cache, max_change)
+        let result = if let Some(options) = two_way {
+            self.reconcile(
+                &root, local, remote, dry_run, &cache, max_change, options, json_out,
+            )
         } else {
             self.one_way(
-                &root, local, remote, push, replace, dry_run, &cache, max_change,
+                &root, local, remote, push, replace, dry_run, &cache, max_change, json_out,
             )
         };
         if !dry_run {
@@ -1701,6 +3192,7 @@ impl Peer {
         dry_run: bool,
         cache: &HashCache,
         max_change: Option<u8>,
+        json_out: bool,
     ) -> Result<()> {
         let (src, dst) = if push {
             (local, remote)
@@ -1720,8 +3212,11 @@ impl Peer {
                 .map(|e| e.path.as_str())
                 .chain(hashes.keys().map(String::as_str)),
         );
-        let (mut same, mut conflicts) = (0, 0);
+        let (mut same, mut skipped) = (0, 0);
         let mut jobs = vec![];
+        // Printed once --max-change allows the run.
+        let mut plan = vec![];
+        let mut json_items: Vec<serde_json::Value> = vec![];
         for entry in src.entries {
             let path = entry.path;
             let hash = entry.hash.context("missing source hash")?;
@@ -1731,17 +3226,28 @@ impl Peer {
                 continue;
             }
             if old.is_none() && collides(&path, &clashes) {
-                println!("SKIP collision  {path}  (name differs only by case or Unicode form)");
-                conflicts += 1;
+                if !json_out {
+                    println!("SKIP collision  {path}  (name differs only by case or Unicode form)");
+                }
+                skipped += 1;
                 continue;
             }
             if old.is_some() && !replace {
-                println!("SKIP changed  {path}");
-                conflicts += 1;
+                if !json_out {
+                    println!("SKIP changed  {path}");
+                }
+                skipped += 1;
                 continue;
             }
             let action = if old.is_some() { "UPDATE" } else { "ADD" };
-            item!("{action}  {path}  ({} bytes)", entry.size);
+            plan.push(format!("{action}  {path}  ({})", size(entry.size)));
+            if json_out {
+                json_items.push(serde_json::json!({
+                    "action": action,
+                    "path": path,
+                    "size": entry.size,
+                }));
+            }
             jobs.push(Job {
                 old: old.cloned(),
                 path,
@@ -1750,7 +3256,7 @@ impl Peer {
                 size: entry.size,
             });
         }
-        check_change(
+        let allowed = check_change(
             max_change,
             if push {
                 "on the share"
@@ -1759,27 +3265,63 @@ impl Peer {
             },
             jobs.iter().filter(|j| j.old.is_some()).count(),
             hashes.len(),
-        )?;
+        );
+        if allowed.is_err() && !dry_run {
+            return allowed;
+        }
+        if !json_out {
+            for line in &plan {
+                item!("{line}");
+            }
+        }
+        let began = Instant::now();
+        let before_moved = MOVED.load(Ordering::Relaxed);
         let failures = if dry_run {
             vec![]
         } else {
-            self.run(root, &jobs, cache, |_| {})
+            self.run(root, &jobs, cache, json_out, |_| {})
         };
-        let mode = if dry_run { "planned" } else { "copied" };
-        let changed = jobs.len() - failures.len();
-        let failed = if failures.is_empty() {
-            String::new()
+        let total_bytes: u64 = jobs.iter().map(|j| j.size).fold(0u64, u64::saturating_add);
+        if json_out {
+            let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before_moved);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "mode": if push { "push" } else { "pull" },
+                    "dry_run": dry_run,
+                    "copied": if dry_run { jobs.len() } else { jobs.len() - failures.len() },
+                    "total_bytes": total_bytes,
+                    "identical": same,
+                    "skipped": skipped,
+                    "failures": failures,
+                    "items": json_items,
+                    "moved_bytes": moved,
+                    "seconds": (began.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                })
+            );
         } else {
-            format!(", {} failed", failures.len())
-        };
-        println!("{changed} {mode}, {same} identical, {conflicts} changed files skipped{failed}");
-        if conflicts > 0 {
-            eprintln!("Use --replace to update changed files from the source.")
+            let mut summary = if dry_run {
+                format!("Plan: {} to copy", jobs.len())
+            } else {
+                format!("Sync: {} copied", jobs.len() - failures.len())
+            };
+            summary += &format!(", {same} identical, {skipped} skipped");
+            if !failures.is_empty() {
+                summary += &format!(", {} failed", failures.len());
+            }
+            if dry_run && total_bytes > 0 {
+                summary += &format!(" ({} total)", size(total_bytes));
+            }
+            println!("{summary}");
+            if skipped > 0 && !replace {
+                eprintln!("Use --replace to update changed files from the source.")
+            }
         }
+        allowed?;
         ensure!(
             failures.is_empty(),
-            "{} transfers failed and will be retried on the next sync",
-            failures.len()
+            "{} will be retried on the next sync",
+            count(failures.len(), "failed transfer", "failed transfers")
         );
         Ok(())
     }
@@ -1788,6 +3330,15 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_paths_cover_folders_and_counts_read_well() {
+        assert!(under("", "a/b"));
+        assert!(under("docs", "docs/a") && under("docs", "docs"));
+        assert!(!under("docs", "docsx/a") && !under("docs/a", "docs"));
+        assert_eq!(count(1, "conflict", "conflicts"), "1 conflict");
+        assert_eq!(count(0, "conflict", "conflicts"), "0 conflicts");
+    }
 
     #[test]
     fn sizes_read_like_people_write_them() {
@@ -1808,11 +3359,13 @@ mod tests {
                 .local_addr()
                 .unwrap()
                 .port();
-            let e = Client::new()
+            let Err(e) = Client::new()
                 .get(format!("http://127.0.0.1:{port}/list"))
                 .send()
                 .map_err(unreachable)
-                .unwrap_err();
+            else {
+                continue;
+            };
             last = format!("{e:#}");
             if last.starts_with(&format!("nothing is listening at 127.0.0.1:{port}")) {
                 assert!(!last.contains("/list"), "{last}");

@@ -71,7 +71,7 @@ input[type="checkbox"] {
 select {
   cursor: pointer;
 }
-:is(button, input, select, summary, a):focus-visible {
+:is(button, input, select, textarea, summary, a, [tabindex]):focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 2px;
 }
@@ -151,8 +151,88 @@ dialog::backdrop {
   text-align: center;
 }
 
+.theme-btn {
+  padding: 5px 11px;
+  font-size: 12px;
+  border-radius: 99px;
+}
+.st-search {
+  width: min(320px, 100%);
+  margin: 6px 0 8px;
+}
+.st-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--hint);
+}
+.st-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.st-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.cmp-imgs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 10px;
+}
+.cmp-imgs figure {
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: var(--paper);
+  text-align: center;
+}
+.cmp-imgs img {
+  max-width: 100%;
+  max-height: 260px;
+  object-fit: contain;
+  display: block;
+  margin: 6px auto 0;
+}
+.preview-buckets {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+}
+.preview-buckets details {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  padding: 6px 10px;
+  background: var(--paper);
+}
+.preview-buckets summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+}
+.preview-buckets ul {
+  margin: 6px 0 2px;
+  padding-left: 18px;
+  font-size: 12px;
+  max-height: 160px;
+  overflow: auto;
+}
+.disk-badge {
+  display: block;
+  margin-top: 4px;
+  color: var(--hint);
+  font-size: 12px;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *, *::before, *::after {
+    animation: none !important;
     transition: none !important;
   }
 }

@@ -1330,6 +1330,9 @@ fn restore_drive_follows_reuse_dates_and_renames() -> Result<()> {
         );
     }
     assert!(rescue::parse_before("2026-12-20").is_ok());
+    assert!(rescue::parse_before("2026-12-20 08:00").is_ok());
+    assert!(rescue::parse_before("2026-12-20 08:00:15").is_ok());
+    assert!(rescue::parse_before("2026-12-20T08:00").is_ok());
     assert!(rescue::parse_before("2026-12-20T08:00:00+07:00").is_ok());
     assert!(rescue::parse_before("yesterday").is_err());
     Ok(())
@@ -1430,6 +1433,21 @@ fn keys_are_sealed_with_the_vault() -> Result<()> {
     assert!(auth::forget_key(base, env)?);
     assert!(!auth::forget_key(base, env)?);
     assert!(auth::stored_key(base, env, &[8; 32])?.is_none());
+    // Shared and per-peer pairing keys are sealed in the vault too.
+    auth::store_key(base, &[8; 32], "JALANTOL_PAIR_KEY", &[3; 32])?;
+    auth::store_key(base, &[8; 32], "JALANTOL_PAIR_KEY_spark", &[4; 32])?;
+    assert_eq!(
+        *auth::stored_key(base, "JALANTOL_PAIR_KEY", &[8; 32])?.unwrap(),
+        [3; 32]
+    );
+    assert_eq!(
+        *auth::stored_key(base, "JALANTOL_PAIR_KEY_spark", &[8; 32])?.unwrap(),
+        [4; 32]
+    );
+    assert_eq!(auth::list_stored_peer_keys(base), vec!["spark".to_owned()]);
+    assert!(auth::store_key(base, &[8; 32], "JALANTOL_PAIR_KEY_-bad", &[4; 32]).is_err());
+    assert!(auth::forget_key(base, "JALANTOL_PAIR_KEY_spark")?);
+    assert!(auth::list_stored_peer_keys(base).is_empty());
     Ok(())
 }
 
@@ -1937,7 +1955,7 @@ fn mutual_tls_authenticates_pinned_devices_and_enforces_grants() -> Result<()> {
     let a = h.dir.join("identity");
     let b = s.dir.join("identity");
     for path in [&a, &b] {
-        peer_tls::generate(path, "127.0.0.1".parse()?)?;
+        peer_tls::generate(path, "127.0.0.1".parse()?, None)?;
     }
     fs::copy(a.join("public.pem"), b.join("peers/coordinator.pem"))?;
     fs::copy(b.join("public.pem"), a.join("peers/studio.pem"))?;
@@ -2926,6 +2944,129 @@ fn status_and_holds_work_from_the_command_line() -> Result<()> {
     while h.work()? {}
     let (text, todo) = status::status(&h.dir, &vault, "studio")?;
     assert_eq!(todo, 0, "{text}");
+    let (json_text, todo) = status::status_with(&h.dir, &vault, "studio", None, None, true)?;
+    assert_eq!(todo, 0, "{json_text}");
+    let parsed: Value = serde_json::from_str(&json_text)?;
+    assert_eq!(parsed["device"], "studio");
+    assert_eq!(parsed["needs_attention"], false);
+    assert_eq!(parsed["stale"], false);
+    // Backdate snapshots and confirm --max-age flags a stale backup without overflowing on huge durations.
+    h.db().execute("UPDATE snapshots SET at=at-7200", [])?;
+    let (stale_json, stale_todo) = status::status_with(
+        &h.dir,
+        &vault,
+        "studio",
+        Some(std::time::Duration::from_secs(3600)),
+        None,
+        true,
+    )?;
+    assert_eq!(stale_todo, 1, "{stale_json}");
+    let stale_val: Value = serde_json::from_str(&stale_json)?;
+    assert_eq!(stale_val["stale"], true);
+    assert_eq!(stale_val["needs_attention"], true);
+    let (_, huge_todo) = status::status_with(
+        &h.dir,
+        &vault,
+        "studio",
+        Some(std::time::Duration::from_secs(u64::MAX)),
+        None,
+        false,
+    )?;
+    assert_eq!(huge_todo, 0);
+    let holds_json = status::holds_command_with(&h.dir, &vault, "studio", None, "", true)?;
+    assert_eq!(holds_json, "[]");
+    Ok(())
+}
+
+#[test]
+fn peer_tls_restricts_key_and_flags_expiring_certs() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    let vault = *h.vault;
+    let tls_dir = h.dir.join("identity");
+    let peer_dir = h.dir.join("peer-id");
+    // Short-lived 15-day cert triggers the < 30 day warning.
+    peer_tls::generate(&tls_dir, "127.0.0.1".parse()?, Some(15))?;
+    peer_tls::generate(&peer_dir, "127.0.0.1".parse()?, None)?;
+    fs::copy(peer_dir.join("public.pem"), tls_dir.join("peers/spark.pem"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(tls_dir.join("key.pem"))?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "key.pem must be owner-only (0600)");
+    }
+    let certs = peer_tls::inspect_dir(&tls_dir)?;
+    assert_eq!(certs.len(), 2);
+    assert_eq!(certs[0].name, "local");
+    assert!(certs[0].expiring_soon);
+    assert!(!certs[0].expired);
+    assert_eq!(certs[1].name, "spark");
+    assert!(!certs[1].expiring_soon);
+
+    let (json_text, todo) =
+        status::status_with(&h.dir, &vault, "studio", None, Some(&tls_dir), true)?;
+    assert!(todo >= 1, "{json_text}");
+    let v: Value = serde_json::from_str(&json_text)?;
+    assert_eq!(v["needs_attention"], true);
+    assert_eq!(v["tls_certs"].as_array().unwrap().len(), 2);
+    assert_eq!(v["tls_certs"][0]["expiring_soon"], true);
+    let todo_msg = v["todo"][0].as_str().unwrap_or_default();
+    assert!(
+        todo_msg.contains("peers/studio.next.pem") && !todo_msg.contains("peers/local.next.pem"),
+        "{todo_msg}"
+    );
+    // Identity evaluates expiry dynamically against the current clock, not only at load time.
+    let loaded = peer_tls::Identity::load(&tls_dir, &["spark".into()])?;
+    let now_ts = now();
+    let far_future = now_ts + 40 * 86400;
+    let at_now = loaded.cert_summaries_at(now_ts);
+    let at_future = loaded.cert_summaries_at(far_future);
+    assert!(at_now[0].expiring_soon && !at_now[0].expired);
+    assert!(at_future[0].expired && !at_future[0].expiring_soon);
+    Ok(())
+}
+
+#[test]
+fn retention_cli_previews_and_applies_pruning() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    let vault = *h.vault;
+    let p = Prefs {
+        keep_daily: 1,
+        keep_weekly: 1,
+        keep_monthly: 1,
+        keep_versions: 1,
+        ..Default::default()
+    };
+    h.set("prefs", &serde_json::to_string(&p)?)?;
+    // Create three snapshots on distinct months so retention keeps 1 and prunes 2.
+    for (i, ts) in [1_700_000_000i64, 1_705_000_000, 1_710_000_000]
+        .into_iter()
+        .enumerate()
+    {
+        fs::write(h.root.join("doc.txt"), format!("version-{i}"))?;
+        h.scan("", "Archive", "once", true, "")?;
+        while h.work()? {}
+        let snap: i64 = h
+            .db()
+            .query_row("SELECT max(id) FROM snapshots", [], |r| r.get(0))?;
+        h.db()
+            .execute("UPDATE snapshots SET at=? WHERE id=?", params![ts, snap])?;
+    }
+    let preview = reliability::retention_cli(&h.dir, &vault, "studio", false, false, None, true)?;
+    let pv: Value = serde_json::from_str(&preview)?;
+    assert_eq!(pv["applied"], false);
+    assert_eq!(pv["snapshots"].as_array().unwrap().len(), 2);
+    assert_eq!(pv["versions"].as_array().unwrap().len(), 2);
+
+    let applied = reliability::retention_cli(&h.dir, &vault, "studio", true, false, None, true)?;
+    let av: Value = serde_json::from_str(&applied)?;
+    assert_eq!(av["applied"], true);
+    assert_eq!(av["snapshots"].as_array().unwrap().len(), 2);
+    assert_eq!(av["versions"].as_array().unwrap().len(), 2);
+
+    let after = reliability::retention_cli(&h.dir, &vault, "studio", false, false, None, true)?;
+    let after_v: Value = serde_json::from_str(&after)?;
+    assert_eq!(after_v["snapshots"].as_array().unwrap().len(), 0);
+    assert_eq!(after_v["versions"].as_array().unwrap().len(), 0);
     Ok(())
 }
 
@@ -3069,5 +3210,149 @@ fn hidden_and_plain_names_restore_together() -> Result<()> {
         ));
     }
     let _ = tmp;
+    Ok(())
+}
+
+#[test]
+fn upload_anyway_is_allowed_to_paired_devices_that_may_upload() {
+    assert!(security::allowed("browse,upload", "allow"));
+    assert!(!security::allowed("browse", "allow"));
+    assert!(!security::allowed("status", "allow"));
+}
+
+#[test]
+fn losing_the_drive_copies_does_not_look_like_ransomware() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    documents(&h.root)?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    h.db()
+        .execute("INSERT INTO invalid SELECT id,'trashed' FROM jobs", [])?;
+    h.scan("", "archive", "once", true, "")?;
+    assert!(h.holds()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_unused_upload_anyway_does_not_cover_a_later_change() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    let files = documents(&h.root)?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    h.allow_changes("", "archive")?;
+    h.scan("", "archive", "once", true, "")?;
+    scramble(&h.root, &files)?;
+    assert!(h.scan("", "archive", "once", true, "").is_err());
+    Ok(())
+}
+
+#[test]
+fn excluded_files_do_not_hide_renamed_ones() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    let files = documents(&h.root)?;
+    for n in 0..10 {
+        fs::write(h.root.join(format!("Kerja/scratch-{n}.tmp")), b"x")?;
+    }
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    for (rel, _) in &files {
+        fs::rename(h.root.join(rel), h.root.join(format!("{rel}.locked")))?;
+        fs::write(h.root.join(format!("{rel}.locked")), format!("x{rel}"))?;
+    }
+    let held = h
+        .scan("", "archive", "once", true, "")
+        .unwrap_err()
+        .to_string();
+    assert!(held.contains("changed or were renamed"), "{held}");
+    Ok(())
+}
+
+#[test]
+fn ransomware_that_renames_a_few_files_at_a_time_is_held() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    let files = tables(&h.root, 40)?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    let mut held = None;
+    for (pass, batch) in files.chunks(8).enumerate() {
+        for (rel, bytes) in batch {
+            fs::remove_file(h.root.join(rel))?;
+            fs::write(
+                h.root.join(format!("{rel}.locked")),
+                [bytes.as_slice(), rel.as_bytes()].concat(),
+            )?;
+        }
+        if let Err(e) = h.scan("", "archive", "once", true, "") {
+            held = Some((pass, e.to_string()));
+            break;
+        }
+        while h.work()? {}
+    }
+    let (pass, why) = held.context("never held")?;
+    assert!(pass <= 2 && why.contains("within a day"), "{pass}: {why}");
+    Ok(())
+}
+
+#[test]
+fn files_that_never_matched_their_type_can_be_edited() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    documents(&h.root)?;
+    let exports = ["Kerja/a.xls", "Kerja/b.xls", "Kerja/c.xls"];
+    for (n, rel) in exports.iter().enumerate() {
+        fs::write(h.root.join(rel), format!("<html><table>{n}</table></html>"))?;
+    }
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    for (n, rel) in exports.iter().enumerate() {
+        fs::write(
+            h.root.join(rel),
+            format!("<html><table>{n} edited</table></html>"),
+        )?;
+    }
+    h.scan("", "archive", "once", true, "")?;
+    assert!(h.holds()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn slow_rename_encrypt_is_held_while_benign_archives_are_not() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    let files = tables(&h.root, 40)?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    // Compressing or encrypting 3 files with legitimate outer extensions is not held.
+    for (i, ext) in ["gz", "gpg", "age"].iter().enumerate() {
+        let rel = &files[i].0;
+        fs::remove_file(h.root.join(rel))?;
+        let mut bytes = noise(4096, (i + 1) as u8);
+        if *ext == "gz" {
+            bytes[0] = 0x1F;
+            bytes[1] = 0x8B;
+        }
+        fs::write(h.root.join(format!("{rel}.{ext}")), bytes)?;
+    }
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    assert!(h.holds()?.is_empty());
+    // Slowly renaming 3 files to .locked with encrypted bytes (1 per scan) is held on the 3rd.
+    let mut held = None;
+    for (i, (rel, _)) in files.iter().enumerate().take(6).skip(3) {
+        fs::remove_file(h.root.join(rel))?;
+        fs::write(
+            h.root.join(format!("{rel}.locked")),
+            noise(4096, (i + 10) as u8),
+        )?;
+        if let Err(e) = h.scan("", "archive", "once", true, "") {
+            held = Some((i, e.to_string()));
+            break;
+        }
+        while h.work()? {}
+    }
+    let (at, why) = held.context("slow rename-encrypt was never held")?;
+    assert_eq!(at, 5, "expected hold on 3rd file: {why}");
+    assert!(
+        why.contains("looks encrypted") || why.contains("stopped looking like their type"),
+        "{why}"
+    );
     Ok(())
 }

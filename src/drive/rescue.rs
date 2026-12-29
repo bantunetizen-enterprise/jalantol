@@ -69,13 +69,29 @@ pub struct Pick<'a> {
     pub key: Option<&'a [u8; 32]>,
 }
 
-/// `--before`: a day (local midnight) or an RFC 3339 time.
+/// `--before`: a day (local midnight), a local time (`2026-12-20 08:00`), or an RFC 3339 time.
 pub fn parse_before(text: &str) -> Result<DateTime<Utc>> {
+    let text = text.trim();
     if let Ok(t) = DateTime::parse_from_rfc3339(text) {
         return Ok(t.with_timezone(&Utc));
     }
-    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
-        .context("give a date like 2026-12-20, or a time like 2026-12-20T08:00:00+07:00")?;
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(text, fmt) {
+            return Ok(dt
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                .context("that local time does not exist")?
+                .with_timezone(&Utc));
+        }
+    }
+    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").context(
+        "give a date like 2026-12-20, a local time like \"2026-12-20 08:00\", or an RFC 3339 time like 2026-12-20T08:00:00+07:00",
+    )?;
     let midnight = day.and_hms_opt(0, 0, 0).context("bad date")?;
     Ok(midnight
         .and_local_timezone(chrono::Local)
@@ -109,7 +125,7 @@ fn number(v: &Value) -> Option<u64> {
     v.as_str().and_then(|n| n.parse().ok())
 }
 
-fn scan(google: &google::Google, pick: &Pick) -> Result<Inventory> {
+fn scan(google: &google::Google, pick: &Pick, keep_all: bool) -> Result<Inventory> {
     let mut top = format!("Jalantol/{}", pick.device);
     if let Some(d) = pick.dest {
         ensure!(
@@ -264,7 +280,9 @@ fn scan(google: &google::Google, pick: &Pick) -> Result<Inventory> {
                         None => false,
                     };
             }
-            inv.all.push((found.created, found.run, found.rel.clone()));
+            if keep_all {
+                inv.all.push((found.created, found.run, found.rel.clone()));
+            }
             if pick.before.is_some_and(|b| found.created >= b) {
                 inv.later += 1;
                 continue;
@@ -300,7 +318,7 @@ fn date(t: &DateTime<Utc>) -> String {
 
 /// `--list`: what a restore would bring back, without downloading anything.
 pub fn list(google: &google::Google, pick: &Pick) -> Result<String> {
-    let inv = scan(google, pick)?;
+    let inv = scan(google, pick, false)?;
     ensure!(
         !inv.newest.is_empty(),
         "no Jalantol backups found under {}",
@@ -389,6 +407,7 @@ pub fn timeline(google: &google::Google, pick: &Pick) -> Result<String> {
             before: None,
             key: pick.key,
         },
+        true,
     )?;
     ensure!(
         !inv.all.is_empty(),
@@ -495,9 +514,9 @@ impl Write for Hashing {
 
 fn file_hash(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path)?;
-    let mut h = Hashing(Sha256::new());
-    std::io::copy(&mut f, &mut h)?;
-    Ok(hex::encode(h.0.finalize()))
+    let mut h = Sha256::new();
+    transfer::hash_reader(&mut f, &mut h)?;
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Files under `root`, as `/`-separated paths, at most `limit`.
@@ -545,7 +564,7 @@ pub fn compare(
 ) -> Result<String> {
     ensure!(folder.is_dir(), "{} is not a folder", folder.display());
     let root = folder.canonicalize()?;
-    let inv = scan(google, pick)?;
+    let inv = scan(google, pick, false)?;
     ensure!(
         !inv.newest.is_empty(),
         "no Jalantol backups found under {}",
@@ -693,7 +712,7 @@ pub fn restore_drive(
         );
         ensure!(output.is_dir(), "{} is not a folder", output.display());
     }
-    let inv = scan(google, pick)?;
+    let inv = scan(google, pick, false)?;
     ensure!(
         !inv.newest.is_empty(),
         "no Jalantol backups found under {}",
@@ -924,13 +943,20 @@ pub fn fetch_kit(google: &google::Google, device: &str, output: &Path) -> Result
     let mut tmp = files::stage(output)?;
     let mut hash = Sha256::new();
     let mut start = 0;
+    // Stream in 1 MiB reusable chunks instead of allocating 128 MiB per range.
+    let mut buf = vec![0u8; 1 << 20];
     while start < size {
         let end = (start + 16 * CHUNK).min(size);
         let mut stream = google.download_range(id, start, end, size)?;
-        let mut buf = vec![0; (end - start) as usize];
-        stream.read_exact(&mut buf)?;
-        hash.update(&buf);
-        tmp.write_all(&buf)?;
+        let mut left = end - start;
+        while left > 0 {
+            let want = (left as usize).min(buf.len());
+            let n = stream.read(&mut buf[..want])?;
+            ensure!(n > 0, "unexpected end of kit download");
+            hash.update(&buf[..n]);
+            tmp.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
         start = end;
     }
     ensure!(
@@ -954,7 +980,7 @@ impl Hub {
         // Hashed first, then sent in frames: a large catalog never sits in memory.
         let mut source = fs::File::open(file)?;
         let mut hash = Sha256::new();
-        let total = std::io::copy(&mut source, &mut hash)?;
+        let total = transfer::hash_reader(&mut source, &mut hash)?;
         let name = file
             .file_name()
             .context("kit name")?

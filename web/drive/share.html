@@ -3,7 +3,7 @@
 <title>Jalantol · Share a folder</title><link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="components.css"><link rel="stylesheet" href="setup.css"><link rel="stylesheet" href="share.css"></head>
 <body>
 <header><span class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#096848"/><path d="M9 31L16 9M31 31L24 9" stroke="white" stroke-width="3"/><path d="M20 10V31" stroke="#ffcb6c" stroke-width="2.5" stroke-dasharray="5 4"/></svg>Jalantol</span>
-<nav aria-label="Desktop sections"><a href="setup.html">Drive backup</a><a href="share.html" aria-current="page">Share a folder</a><button id="sendFiles">Send files</button></nav>
+<nav aria-label="Desktop sections"><a href="setup.html">Drive backup</a><a href="share.html" aria-current="page">Share a folder</a><a href="sync.html">Sync a folder</a><button id="sendFiles" type="button">Send files</button></nav>
 <span id="status" role="status">Checking this computer…</span></header>
 <main>
 <aside><span class="eyebrow">FOLDER SHARING</span><h1>Open it<br>anywhere.</h1>
@@ -12,22 +12,38 @@
 <details><summary>How it works</summary><p>Jalantol runs <code>jalantol serve</code> for you. Tailscale encrypts the connection between your devices; the share is never opened to the internet. Stopping the share, or quitting Jalantol from the tray, lets open transfers finish first.</p></details></aside>
 <section>
 <div id="setup">
+<div id="sharePresets" class="preset-bar" hidden></div>
 <h2><b>1</b> Choose a folder</h2>
 <label for="folder">Folder to share</label><div class="path"><input id="folder" readonly placeholder="Choose the folder to share"><button id="choose">Browse</button></div>
 <h2><b>2</b> Choose access</h2>
+<div id="shareRecipes" class="recipe-bar" role="group" aria-label="Quick share recipes">
+  <small>Quick recipes:</small>
+  <button type="button" data-recipe="send">Quick send (2h read-only)</button>
+  <button type="button" data-recipe="inbox">Collect files (drop inbox)</button>
+  <button type="button" data-recipe="sync">Sync with another PC</button>
+</div>
 <label class="check"><input type="checkbox" id="tailscale">Reachable from my Tailscale devices</label>
 <small>Off: only this computer can open the share, which is handy for a first try.</small>
 <small id="firewall" hidden>Windows may ask whether Jalantol can use the network. Choose <strong>Allow</strong> for private networks, or your other devices cannot connect.</small>
-<div role="radiogroup" aria-label="What others can do">
-<label class="check"><input type="radio" name="access" id="read" checked>Read only</label>
-<label class="check"><input type="radio" name="access" id="write">Read, upload and replace</label>
-<small>Anyone with the key can add files, and replace files through sync, anywhere in this folder.</small>
-<label class="check"><input type="radio" name="access" id="inbox">Inbox: receive files only</label>
-<small>Others can send files here but cannot see, open or replace anything in the folder.</small></div>
+<label class="check"><input type="checkbox" id="write">Allow uploads and replacements</label>
+<small id="writeHint">Anyone with the key can add files, and replace files through sync, anywhere in this folder. To only receive files, use Drop-only inbox below.</small>
+<label class="check"><input type="checkbox" id="dropOnly">Drop-only inbox (receive uploads only; hide existing files)</label>
 <div id="askRow" hidden><label class="check"><input type="checkbox" id="ask">Ask me before a new device sends files</label>
 <small>You can accept once or always for that device.</small></div>
+<div class="inline-field" style="display:flex;align-items:center;gap:8px;margin-top:8px">
+<label for="autoStop" style="margin:0">Auto-stop share</label>
+<select id="autoStop"><option value="" selected>Manual (until stopped)</option><option value="30m">After 30 minutes</option><option value="2h">After 2 hours</option><option value="6h">After 6 hours</option><option value="once">After 1 completed download</option></select>
+</div>
+<div class="inline-field" style="display:flex;align-items:center;gap:8px;margin-top:8px">
+<label for="shareLimit" style="margin:0">Speed limit</label>
+<select id="shareLimit"><option value="0" selected>Unlimited</option><option value="5">5 MB/s (friendly)</option><option value="15">15 MB/s</option><option value="50">50 MB/s</option></select>
+</div>
 <label class="check"><input type="checkbox" id="keep">Keep the same access key next time</label>
 <small>For devices that sync on a schedule: they keep working after this share restarts. The key is kept in this computer's credential store. Turn it off to retire the key; the next one is new.</small>
+<label class="check"><input type="checkbox" id="resume">Share this folder again when Jalantol starts</label>
+<small id="resumeHint">With <strong>Launch Jalantol when I sign in</strong>, the share comes back after a restart, with the same key. Its key stays hidden until you unlock Jalantol with this computer's sign-in.</small>
+<label class="check" id="startupRow"><input type="checkbox" id="shareStartup">Launch Jalantol when I sign in</label>
+<div id="serviceNotice" class="warn-note" hidden><small id="serviceNoticeText"></small><button id="stopCliService" hidden>Uninstall CLI service</button></div>
 <button class="primary" id="start" disabled>Start sharing →</button>
 <small id="missing" aria-live="polite"></small>
 </div>
@@ -36,9 +52,13 @@
 <div id="alerts" class="notice" hidden role="status"></div>
 <h2>Sharing <span id="name" translate="no"></span></h2>
 <p id="mode"></p>
-<label for="url">Address</label><div class="path"><input id="url" readonly><button id="copyUrl">Copy</button><button id="open">Open</button></div>
-<label for="key">Access key</label><div class="path"><input id="key" type="password" readonly autocomplete="off"><button id="reveal" aria-pressed="false">Show</button><button id="copyKey">Copy</button><button id="showQr" aria-expanded="false">QR code</button></div>
-<div id="qrBox" hidden><svg id="qr" role="img" aria-label="QR code that opens this share with its key"></svg><small>Scan with a phone on your tailnet. The code holds the access key, so show it only to people you trust.</small></div>
+<small id="shareStats" class="stats-pill" hidden></small>
+<svg id="shareSpark" class="sparkline" viewBox="0 0 220 28" hidden aria-hidden="true"></svg>
+<label for="url">Address</label><div class="path"><input id="url" readonly><button id="copyUrl">Copy</button><button id="copyInvite" title="Copy a friendly invite message (without the key)">Invite</button><button id="copySync" title="Copy CLI sync command">Sync cmd</button><button id="open">Open</button><button id="toggleQr" aria-expanded="false">QR</button></div>
+<div id="qrBox" hidden><div id="qr"></div><small id="qrHint">Scan to open the address on your phone. Send the access key separately.</small></div>
+<details class="help-check"><summary>Can't connect from your phone or other computer?</summary><ol><li>Check that <strong>Tailscale</strong> is turned on and signed into the same account on both devices.</li><li>Make sure <strong>Reachable from my Tailscale devices</strong> was checked before starting (an address starting with <code>127.0.0.1</code> only opens on this computer).</li><li>On Windows or Linux, allow port <code>7433</code> on private / Tailscale networks in your firewall.</li></ol></details>
+<label for="key">Access key</label><div class="path"><input id="key" type="password" readonly autocomplete="off"><button id="reveal" aria-pressed="false">Show</button><button id="copyKey">Copy</button><button id="toggleKeyQr" type="button" aria-expanded="false" title="Show a temporary QR code that opens this share with its key">Key QR</button></div>
+<div id="keyQrBox" hidden><div id="keyQr"></div><small>Scan with a phone on your tailnet to open this share. The code holds the access key: show it only to people you trust. It hides after 30 seconds.</small></div>
 <small id="keyHint">Send the address and key separately. A new key is made each time the share starts, so stopping it locks everyone out.</small>
 <div id="receivedBox" hidden><h3>Received</h3><ul id="received"></ul><button id="openFolder">Open folder</button></div>
 <details id="linkBox"><summary>Link to one file</summary>
@@ -47,7 +67,7 @@
 <label class="check"><input type="checkbox" id="linkOnce">Only one download</label>
 <button id="makeLink">Make link</button>
 <div id="linkMade" hidden><div class="path"><input id="link" readonly aria-label="Link"><button id="copyLink">Copy</button></div>
-<svg id="linkQr" role="img" aria-label="QR code of the link"></svg></div></details>
+<div id="linkQr"></div></div></details>
 <details id="accessBox"><summary>Devices and activity</summary>
 <p>Give each device its own key. Turning one off leaves the others working.</p>
 <ul id="keys"></ul>
@@ -60,7 +80,7 @@
 <h3>Recent activity</h3><ul id="log" translate="no"></ul></details>
 <small id="firewallRunning" hidden>Another device cannot connect? Check that Windows Firewall allows <code>jalantol.exe</code> on private networks.</small>
 <small>This computer stays awake while the folder is shared, also on battery. Closing a laptop's lid can still put it to sleep, so keep it open and plugged in for long transfers. The tray menu shows the share and can stop it when this window is closed.</small>
-<button class="primary danger" id="stop">Stop sharing</button>
+<div class="stay"><button class="primary danger" id="stop">Stop sharing</button></div>
 </div>
 <div id="locked" hidden>
 <h2>Jalantol is locked</h2>
@@ -68,5 +88,5 @@
 <button class="primary" id="unlock">Unlock</button>
 <button class="primary danger" id="lockedStop" hidden>Stop sharing</button>
 </div>
-<p id="message" role="alert"></p></section></main>
-<script src="lang.js"></script><script src="share.js"></script></body></html>
+<p id="message" role="status" aria-live="polite"></p></section></main>
+<script src="theme.js"></script><script src="lang-drive.js"></script><script src="lang.js"></script><script src="qr.js"></script><script src="sound.js"></script><script src="share.js"></script></body></html>

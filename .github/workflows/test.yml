@@ -9,6 +9,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 jobs:
   test:
     strategy:
@@ -29,7 +32,7 @@ jobs:
     # A full run takes up to 25 minutes; a hung test should not hold a runner for 6 hours.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup update stable
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev librsvg2-dev
@@ -55,6 +58,7 @@ jobs:
         run: |
           python3 scripts/check-lang.py
           node scripts/share-ui.cjs target/release/jalantol
+          node scripts/share-access-ui.cjs target/release/jalantol
           # Random and damaged requests; the test itself runs for 3 seconds.
           JALANTOL_FUZZ_SECONDS=120 cargo +stable test --locked --features tray --test fuzz -- --nocapture
       # service install, a restart, SIGTERM, key save and a --schedule timer,
@@ -64,6 +68,11 @@ jobs:
       # key save into the Keychain and a --schedule launchd agent.
       - if: runner.os == 'macOS'
         run: scripts/macos-e2e.sh target/release/jalantol
+      # service install as a Task Scheduler task with a fixed key, a second
+      # install that keeps it, and an uninstall that stops the share.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/windows-e2e.ps1 target/release/jalantol.exe
       - name: Build Jalantol desktop and place it beside the agent
         shell: bash
         run: |
@@ -74,9 +83,16 @@ jobs:
           ext=""
           if [[ "$RUNNER_OS" == "Windows" ]]; then ext=".exe"; fi
           cp "desktop/target/release/jalantol-desktop$ext" target/release/
+      # The release's Mac folder: Jalantol.app with the agent inside, and a link to it.
+      - if: runner.os == 'macOS'
+        run: |
+          scripts/package-macos.sh target/release/jalantol target/release/jalantol-desktop 0.0.0 "macOS test" "$RUNNER_TEMP/mac"
+          test -L "$RUNNER_TEMP/mac/jalantol"
+          "$RUNNER_TEMP/mac/jalantol" --version
+          test -x "$RUNNER_TEMP/mac/Jalantol.app/Contents/MacOS/jalantol-desktop"
       - if: runner.os == 'Linux'
         run: cp desktop/org.jalantol.policy target/release/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: jalantol-${{ matrix.os == 'ubuntu-24.04' && 'ubuntu-latest' || matrix.os }}
           path: |

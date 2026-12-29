@@ -23,9 +23,14 @@ fn redact(result: &mut Value) {
     for key in ["events", "snapshots"] {
         result["info"][key] = json!([]);
     }
+    result["info"]["held"] = json!([]);
     result["info"]["source"] = json!("");
+    result["info"]["health"] = json!("");
     result["info"]["readonly"] = json!(true);
     result["last"] = json!("");
+    result["proven"] = Value::Null;
+    result["kit"] = Value::Null;
+    result["next"] = Value::Null;
 }
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().context("missing request field")
@@ -106,6 +111,57 @@ impl Hub {
             redact(&mut result);
         }
         Ok(result)
+    }
+    /// Lightweight tray monitor summary: reads only counters and active alerts
+    /// from the WAL reader pool without deserializing job/history/event rows.
+    pub(super) fn tray_summary(&self) -> Result<Value> {
+        let db = self.reader()?;
+        let (count, remaining): (i64, u64) =
+            db.query_row("SELECT n, remaining FROM backlog WHERE id=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let uploading: i64 = db.query_row(
+            "SELECT count(*) FROM jobs WHERE state='uploading'",
+            [],
+            |r| r.get(0),
+        )?;
+        let (invalid, trashed, deleted): (u64, u64, u64) = db.query_row(
+            "SELECT count(*), coalesce(sum(reason=?1),0), coalesce(sum(reason=?2),0) FROM invalid",
+            [catalog::TRASHED, catalog::DELETED],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let schedules = db
+            .prepare("SELECT source,dest,error FROM schedules WHERE error!=''")?
+            .query_map([], |r| {
+                Ok(json!({
+                    "source": r.get::<_, String>(0)?,
+                    "dest": r.get::<_, String>(1)?,
+                    "error": r.get::<_, String>(2)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(db);
+        let prefs = self.prefs().ok();
+        let paused = prefs.as_ref().is_some_and(|p| p.paused);
+        let drain = prefs.as_ref().is_some_and(|p| p.drain);
+        let power = self.config("power")?.unwrap_or_default();
+        let health = self.config("health")?.unwrap_or_default();
+        Ok(json!({
+            "count": count,
+            "uploading": uploading,
+            "paused": paused || drain,
+            "drain": drain,
+            "power": power,
+            "info": {
+                "remaining": remaining,
+                "held": self.holds()?,
+                "health": health,
+                "trashed": trashed,
+                "deleted": deleted,
+                "invalid": invalid,
+            },
+            "schedules": schedules,
+        }))
     }
     pub(super) fn snapshot(&self, query: &Value) -> Result<Value> {
         let last = self
@@ -214,6 +270,7 @@ impl Hub {
                 | "receive"
                 | "inventory"
                 | "matches"
+                | "tray_summary"
         ) {
             ensure!(
                 op.len() <= 32 && op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
@@ -227,6 +284,7 @@ impl Hub {
         let id = v["id"].as_i64().unwrap_or(-1);
         match op {
             "status" => return self.snapshot(v),
+            "tray_summary" => return self.tray_summary(),
             "inventory" => return self.inventory(v["after"].as_i64().unwrap_or(0)),
             "matches" => return self.local_matches(v),
             "browse" => {
@@ -240,7 +298,8 @@ impl Hub {
                 let token = v["token"].as_str().unwrap_or("");
                 ensure!(op != "queue" || !token.is_empty(), "preview required");
                 // "Upload anyway" on a preview the guard would hold.
-                if op == "queue" && v["allow"] == true {
+                let allow = op == "queue" && v["allow"] == true;
+                if allow {
                     self.allow_changes(field(v, "source")?, field(v, "dest")?)?;
                 }
                 // The guard setting chosen in the upload dialog, kept per folder.
@@ -253,13 +312,17 @@ impl Hub {
                         guard::Mode::parse(mode)?,
                     )?;
                 }
-                return self.scan(
+                let result = self.scan(
                     field(v, "source")?,
                     field(v, "dest")?,
                     field(v, "rule")?,
                     op == "queue",
                     token,
                 );
+                if allow && result.is_err() {
+                    self.take_allowance(field(v, "source")?, field(v, "dest")?)?;
+                }
+                return result;
             }
             "priority" | "pause" | "resume" | "cancel" => self.control(id, op)?,
             "restore" | "verify" => self.restore(id, op == "verify")?,
@@ -268,13 +331,14 @@ impl Hub {
             "allow" => {
                 let (source, dest) = (field(v, "source")?, field(v, "dest")?);
                 self.allow_changes(source, dest)?;
-                self.db().execute(
+                let scheduled = self.db().execute(
                     "UPDATE schedules SET next=min(next,?) WHERE source=? AND dest=?",
                     params![now(), source, dest],
                 )?;
                 if let Some(t) = self.runtime.bridge.scheduler.get() {
                     t.unpark();
                 }
+                return Ok(json!({"scheduled": scheduled}));
             }
             _ => return self.extras(v),
         }
@@ -359,6 +423,36 @@ impl Hub {
                 Ok(json!({}))
             }
             "speed_test" => Ok(json!({"probe":"x".repeat(1024*1024)})),
+            "tray_pause" => {
+                let mut p = self.prefs()?;
+                if let Some(b) = v["paused"].as_bool() {
+                    p.paused = b;
+                }
+                if let Some(b) = v["drain"].as_bool() {
+                    p.drain = b;
+                }
+                if let Some(until) = v["pause_until"].as_i64() {
+                    p.pause_until = until.max(0);
+                }
+                self.set("prefs", &serde_json::to_string(&p)?)?;
+                if !p.paused && !p.drain {
+                    self.db().execute(
+                        "UPDATE jobs SET next=0 WHERE state='queued' AND error LIKE 'hold:%'",
+                        [],
+                    )?;
+                    self.wake_workers();
+                }
+                self.changed();
+                Ok(json!({"paused":p.paused,"drain":p.drain,"pause_until":p.pause_until}))
+            }
+            "trigger_all" => {
+                let n = self.db().execute("UPDATE schedules SET next=?", [now()])?;
+                if n > 0 {
+                    self.wake_workers();
+                    self.changed();
+                }
+                Ok(json!({"triggered": n}))
+            }
             "settings" => {
                 // Partial form: {changes, rev}. Merged into the current policy, and
                 // refused if someone else saved settings since the form was loaded.
@@ -392,15 +486,6 @@ impl Hub {
                         && (1..=1000).contains(&p.keep_models),
                     "invalid scan or network limits"
                 );
-                let previous = self.prefs()?;
-                if (p.heal && !previous.heal)
-                    || (p.dedup && !previous.dedup)
-                    // Turning it on authorizes every future kit export.
-                    || (p.autokit && !previous.autokit)
-                    || p.idle_minutes > previous.idle_minutes
-                {
-                    self.step_up("settings")?;
-                }
                 self.budgets(&p)?;
                 self.log("settings", "Coordinator policy updated");
                 self.set("prefs", &serde_json::to_string(&p)?)?;
@@ -411,7 +496,7 @@ impl Hub {
                 Ok(json!({"prefs_rev":self.prefs_rev()?}))
             }
             "overview" => {
-                let growth:f64=self.db().query_row("WITH samples AS (SELECT day,used FROM quota WHERE day>=date('now','-30 days')) SELECT COALESCE(((SELECT used FROM samples ORDER BY day DESC LIMIT 1)-(SELECT used FROM samples ORDER BY day LIMIT 1))/NULLIF(julianday(max(day))-julianday(min(day)),0),0.0) FROM samples",[],|r|r.get(0))?;
+                let growth:f64=self.reader()?.query_row("WITH samples AS (SELECT day,used FROM quota WHERE day>=date('now','-30 days')) SELECT COALESCE(((SELECT used FROM samples ORDER BY day DESC LIMIT 1)-(SELECT used FROM samples ORDER BY day LIMIT 1))/NULLIF(julianday(max(day))-julianday(min(day)),0),0.0) FROM samples",[],|r|r.get(0))?;
                 let mut names = vec![self.device.clone()];
                 names.extend(self.peers.keys().cloned());
                 let prefs = self.prefs()?;
@@ -422,8 +507,9 @@ impl Hub {
                     .collect::<Result<BTreeMap<_, _>>>()?;
                 let sent = self.usage()?;
                 let accounting = self.accounting()?;
+                let peer_status = self.runtime.peer_status.lock().unwrap().clone();
                 Ok(
-                    json!({"grants":grants,"tls":self.runtime.tls.as_ref().map(|t|&t.fingerprint),"accounting":accounting,"devices":names,"prefs":prefs,"spent":sent,"drive":*self.account.lock().unwrap(),"growth":growth,"prefs_rev":self.prefs_rev()?}),
+                    json!({"grants":grants,"tls":self.runtime.tls.as_ref().map(|t|&t.fingerprint),"tls_certs":self.runtime.tls.as_ref().map(|t|t.cert_summaries()),"peer_status":peer_status,"accounting":accounting,"devices":names,"prefs":prefs,"spent":sent,"drive":*self.account.lock().unwrap(),"growth":growth,"prefs_rev":self.prefs_rev()?}),
                 )
             }
             _ => {
@@ -684,6 +770,23 @@ async fn api(
         }
     }
     let hub = s.hub.clone();
+    // Ensure a cancelled/disconnected HTTP request clears its pending idempotency
+    // slot immediately instead of wedging the key for 10 minutes.
+    struct IdemGuard {
+        hub: Arc<Hub>,
+        key: Option<String>,
+    }
+    impl Drop for IdemGuard {
+        fn drop(&mut self) {
+            if let Some(k) = self.key.take() {
+                self.hub.runtime.replies.lock().unwrap().remove(&k);
+            }
+        }
+    }
+    let mut idem_guard = IdemGuard {
+        hub: hub.clone(),
+        key: idem,
+    };
     let result = tokio::task::spawn_blocking(move || {
         if peer {
             s.hub
@@ -696,20 +799,17 @@ async fn api(
     .await;
     let body = match result {
         Ok(Ok(v)) => {
-            if let Some(key) = &idem {
+            if let Some(key) = idem_guard.key.take() {
                 hub.runtime
                     .replies
                     .lock()
                     .unwrap()
-                    .insert(key.clone(), (Instant::now(), Some(v.clone())));
+                    .insert(key, (Instant::now(), Some(v.clone())));
             }
             v
         }
         failed => {
-            // Errors are not remembered: a retry runs the operation again.
-            if let Some(key) = &idem {
-                hub.runtime.replies.lock().unwrap().remove(key);
-            }
+            // Errors are not remembered: IdemGuard drops and removes the pending key.
             match failed {
                 Ok(Err(e)) => json!({"error":e.to_string()}),
                 _ => json!({"error":"Operation failed"}),
@@ -723,6 +823,7 @@ fn read_only(op: &str) -> bool {
     matches!(
         op,
         "status"
+            | "tray_summary"
             | "overview"
             | "inventory"
             | "matches"
@@ -904,8 +1005,11 @@ pub(super) async fn serve_routes(
                 .route("/api/v1/projects/{channel}/{op}", post(bridge));
         }
         router=router.route("/",get(async||([(header::CONTENT_SECURITY_POLICY,"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),(header::CACHE_CONTROL,"no-store")],Html(include_str!("../../web/drive/index.html")))))
+        .route("/sound.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/sound.js"))))
         .route("/drive.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/drive.js"))))
         .route("/workspace.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/workspace.js"))))
+        .route("/lang.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/lang.js"))))
+        .route("/lang-drive.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/lang-drive.js"))))
         .route("/storage.js",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/javascript",include_str!("../../web/drive/storage.js"))))
         .route("/tokens.css",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/css",include_str!("../../web/drive/tokens.css"))))
         .route("/components.css",get(async|h: HeaderMap|crate::server::web::asset(&h,"text/css",include_str!("../../web/drive/components.css"))))

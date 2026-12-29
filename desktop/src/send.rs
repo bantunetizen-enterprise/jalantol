@@ -25,6 +25,10 @@ const ACTIVE: usize = 3;
 /// Finished transfers kept in the list.
 const FINISHED: usize = 20;
 const RECENT: usize = 6;
+/// Time to take a transfer back before it starts.
+const UNDO: Duration = Duration::from_secs(5);
+/// How often Jalantol looks whether a device is back, while a job waits for it.
+const LOOK: Duration = Duration::from_secs(15);
 /// How often a job for an unreachable device is tried again, at most.
 const LONGEST_WAIT: Duration = Duration::from_secs(600);
 
@@ -40,8 +44,10 @@ pub struct Sends {
     /// Failed attempts per job, and when the next one is due.
     tries: HashMap<String, (u32, Instant)>,
     listed: Option<Instant>,
+    /// Jobs that can still be taken back, and until when.
+    grace: HashMap<String, Instant>,
     quitting: bool,
-    /// Finished since the last notification.
+    /// Finished or failed since the last notification.
     unsaid: Vec<String>,
 }
 
@@ -67,6 +73,9 @@ struct Waiting {
     /// The folder the files came from, for "Show in folder".
     #[serde(default)]
     from: Option<PathBuf>,
+    /// Whether the device answered when it was last looked for.
+    #[serde(default)]
+    reachable: Option<bool>,
 }
 
 struct Live {
@@ -214,14 +223,20 @@ fn remember(memory: &Memory) {
     }
 }
 
-fn list() -> Result<Vec<Waiting>> {
-    let out = run(&["outbox", "list", "--json"], None, Duration::from_secs(20))?;
+fn list(probe: bool) -> Result<Vec<Waiting>> {
+    let mut args = vec!["outbox", "list", "--json"];
+    if probe {
+        args.push("--probe");
+    }
+    let out = run(&args, None, Duration::from_secs(20))?;
     serde_json::from_str(&out).map_err(error)
 }
 /// Reads the outbox again and forgets notes about jobs that are gone.
 fn refresh(state: &Shared) {
-    let Ok(waiting) = list() else { return };
+    let probe = !state.lock().unwrap().tries.is_empty();
+    let Ok(waiting) = list(probe) else { return };
     let mut s = state.lock().unwrap();
+    s.back(&waiting);
     let known = |id: &String| waiting.iter().any(|w| w.id == *id);
     let before = s.memory.held.len();
     s.memory.held.retain(|id, _| known(id));
@@ -241,6 +256,15 @@ impl Sends {
         self.memory.held.insert(id.into(), why.into());
         remember(&self.memory);
     }
+    /// Tries again at once for each device that answers now and did not before.
+    fn back(&mut self, now: &[Waiting]) {
+        for w in now.iter().filter(|w| w.reachable == Some(true)) {
+            let before = self.waiting.iter().find(|b| b.id == w.id);
+            if before.is_none_or(|b| b.reachable != Some(true)) {
+                self.tries.remove(&w.id);
+            }
+        }
+    }
     /// The next job to start on its own, if any.
     fn due(&self, now: Instant) -> Option<String> {
         if self.quitting || self.live.len() >= ACTIVE {
@@ -251,10 +275,21 @@ impl Sends {
             .find(|w| {
                 !self.live.contains_key(&w.id)
                     && !self.memory.held.contains_key(&w.id)
+                    && !self.grace.contains_key(&w.id)
                     && !self.live.values().any(|l| l.host == w.host)
                     && self.tries.get(&w.id).is_none_or(|(_, at)| *at <= now)
             })
             .map(|w| w.id.clone())
+    }
+    /// Holds a job that failed, and says so: nobody may be looking.
+    fn stop(&mut self, id: &str, why: &str) {
+        self.hold(id, why);
+        self.unsaid.extend(self.failed(id, why));
+    }
+    fn failed(&self, id: &str, why: &str) -> Option<String> {
+        let job = self.waiting.iter().find(|w| w.id == id)?;
+        let what = describe(&job.names, job.files);
+        Some(format!("Not sent to {}: {what}. {why}", job.host))
     }
     fn retry_later(&mut self, id: &str) {
         let tries = self.tries.get(id).map_or(0, |(n, _)| *n);
@@ -365,17 +400,18 @@ fn finish(state: &Shared, id: &str, end: Option<Value>, refused: String) {
         }
         _ if paused => {}
         (Some("end"), Some(failed)) => {
+            let failed = failed as usize;
             let files = if failed == 1 {
                 "file was"
             } else {
                 "files were"
             };
-            s.hold(id, &format!("{failed} {files} not sent. {refused}"));
+            s.stop(id, &format!("{failed} {files} not sent. {refused}"));
         }
         _ if end["kind"] == "unreachable" => s.retry_later(id),
         (Some("error"), _) => {
             let why = text(&end["error"]);
-            s.hold(id, &reason(&why));
+            s.stop(id, &reason(&why));
         }
         // It was killed or crashed: try again later instead of at once.
         _ => s.retry_later(id),
@@ -403,12 +439,15 @@ pub fn tick(state: &Shared) -> Option<String> {
         let note = match unsaid.len() {
             0 => None,
             1..=3 => Some(unsaid.join("\n")),
-            n => Some(format!("{n} transfers finished")),
+            n => Some(format!("{n} transfers ended. Open Jalantol to see them.")),
         };
         // Jobs also come from `jalantol send --later` in a terminal.
-        let stale = s
-            .listed
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        let every = if s.tries.is_empty() {
+            Duration::from_secs(60)
+        } else {
+            LOOK
+        };
+        let stale = s.listed.is_none_or(|t| t.elapsed() >= every);
         (stale, note)
     };
     if stale {
@@ -549,7 +588,7 @@ pub struct Options {
     secrets: bool,
 }
 #[tauri::command]
-pub async fn send_start(state: tauri::State<'_, Shared>, options: Options) -> Result<()> {
+pub async fn send_start(state: tauri::State<'_, Shared>, options: Options) -> Result<String> {
     let state = state.inner().clone();
     off_thread(move || {
         let host = plain(&options.host)?;
@@ -565,6 +604,10 @@ pub async fn send_start(state: tauri::State<'_, Shared>, options: Options) -> Re
             Some(&joined(&options.paths)?),
             Duration::from_secs(120),
         )?;
+        let id = id.trim().to_owned();
+        // Before the list is read, so the job does not start on its own.
+        let until = Instant::now() + UNDO;
+        state.lock().unwrap().grace.insert(id.clone(), until);
         refresh(&state);
         {
             let mut s = state.lock().unwrap();
@@ -574,7 +617,15 @@ pub async fn send_start(state: tauri::State<'_, Shared>, options: Options) -> Re
             remember(&s.memory);
             s.picked.clear();
         }
-        start(&state, id.trim())
+        let (state, job) = (state.clone(), id.clone());
+        thread::spawn(move || {
+            thread::sleep(UNDO);
+            // Not when it was taken back, paused or started meanwhile.
+            if state.lock().unwrap().grace.remove(&job).is_some() {
+                let _ = start(&state, &job);
+            }
+        });
+        Ok(id)
     })
     .await
 }
@@ -606,6 +657,15 @@ fn jobs(s: &Sends) -> Value {
             let state = if why == PAUSED { "paused" } else { "stopped" };
             rest.push(row(w, json!({"state": state, "why": why, "sent": w.done})));
         } else {
+            if let Some(until) = s.grace.get(&w.id) {
+                let left = until.saturating_duration_since(Instant::now());
+                let left = left.as_secs_f64().ceil() as u64;
+                rows.push(row(
+                    w,
+                    json!({"state": "soon", "left": left, "sent": w.done}),
+                ));
+                continue;
+            }
             let away = s.tries.contains_key(&w.id);
             rest.push(row(
                 w,
@@ -627,6 +687,7 @@ const PAUSED: &str = "Paused";
 #[tauri::command]
 pub fn send_pause(state: tauri::State<Shared>, id: String) {
     let mut s = state.lock().unwrap();
+    s.grace.remove(&id);
     s.hold(&id, PAUSED);
     if let Some(live) = s.live.get_mut(&id) {
         // The reader thread notices the end and takes it out of the list.
@@ -640,6 +701,7 @@ pub async fn send_retry(state: tauri::State<'_, Shared>, id: String) -> Result<(
         {
             let mut s = state.lock().unwrap();
             s.memory.held.remove(&id);
+            s.grace.remove(&id);
             s.tries.remove(&id);
             remember(&s.memory);
         }
@@ -658,6 +720,7 @@ pub async fn send_remove(state: tauri::State<'_, Shared>, id: String) -> Result<
                 s.finished.remove(i);
                 return Ok(());
             }
+            s.grace.remove(&id);
             s.hold(&id, PAUSED);
             if let Some(live) = s.live.get_mut(&id) {
                 let _ = live.child.kill();
@@ -748,7 +811,59 @@ mod tests {
             bytes: 10,
             names: vec!["a.txt".into(), "b.txt".into()],
             from: None,
+            reachable: None,
         }
+    }
+
+    #[test]
+    fn a_job_can_be_taken_back_before_it_starts() {
+        let mut s = Sends {
+            waiting: vec![waiting("a", "laptop")],
+            ..Default::default()
+        };
+        s.grace.insert("a".into(), Instant::now() + UNDO);
+        assert_eq!(s.due(Instant::now()), None);
+        let rows = jobs(&s);
+        assert_eq!(
+            (&rows[0]["state"], &rows[0]["left"]),
+            (&json!("soon"), &json!(5))
+        );
+        s.grace.clear();
+        assert_eq!(s.due(Instant::now()).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_job_goes_out_when_its_device_is_back() {
+        let seen = |up| Waiting {
+            reachable: Some(up),
+            ..waiting("a", "laptop")
+        };
+        let mut s = Sends {
+            waiting: vec![waiting("a", "laptop")],
+            ..Default::default()
+        };
+        s.retry_later("a");
+        for up in [false, true] {
+            assert_eq!(s.due(Instant::now()), None);
+            s.back(&[seen(up)]);
+            s.waiting = vec![seen(up)];
+        }
+        assert_eq!(s.due(Instant::now()).as_deref(), Some("a"));
+        // It answers but the transfer fails again: wait, do not hammer it.
+        s.retry_later("a");
+        s.back(&[seen(true)]);
+        assert_eq!(s.due(Instant::now()), None);
+    }
+
+    #[test]
+    fn a_failed_transfer_is_said() {
+        let s = Sends {
+            waiting: vec![waiting("a", "laptop")],
+            ..Default::default()
+        };
+        let said = s.failed("a", "Disk full").unwrap();
+        assert_eq!(said, "Not sent to laptop: a.txt and 1 more. Disk full");
+        assert!(s.failed("gone", "").is_none());
     }
 
     #[test]

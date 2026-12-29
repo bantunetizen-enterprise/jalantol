@@ -13,6 +13,23 @@ use tempfile::{TempDir, tempdir};
 const BIN: &str = env!("CARGO_BIN_EXE_jalantol");
 const KEY: &str = "1234567890abcdef1234567890abcdef";
 
+/// Jalantol's data folder for every process these tests start, so sync
+/// state and host IDs never land in the real one.
+fn state() -> &'static Path {
+    static DIR: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| tempdir().unwrap()).path()
+}
+
+/// Where a sync keeps the state of the local folder `folder`.
+fn folder_state(folder: &Path) -> std::path::PathBuf {
+    let id = sha(folder
+        .canonicalize()
+        .unwrap()
+        .as_os_str()
+        .as_encoded_bytes());
+    state().join("sync").join(&id[..32])
+}
+
 struct Server(Child, String, #[allow(dead_code)] TempDir);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -21,6 +38,35 @@ impl Drop for Server {
     }
 }
 impl Server {
+    fn start_args(root: &Path, extra: &[&str]) -> Self {
+        let cache = tempdir().unwrap();
+        let mut command = Command::new(BIN);
+        command
+            .env("JALANTOL_TOKEN", KEY)
+            .env("JALANTOL_CACHE_DIR", cache.path())
+            .env("JALANTOL_STATE_DIR", state())
+            .arg("serve")
+            .arg(root)
+            .args(["--port", "0"])
+            .args(extra);
+        let mut server = Server(
+            command.stdout(Stdio::piped()).spawn().unwrap(),
+            String::new(),
+            cache,
+        );
+        let lines = BufReader::new(server.0.stdout.take().unwrap()).lines();
+        for line in lines {
+            let line = line.unwrap();
+            if let Some(url) = line.strip_prefix("Open: ") {
+                server.1 = url.trim_end_matches('/').to_owned();
+            }
+            if line.starts_with("Press Ctrl") {
+                break;
+            }
+        }
+        assert!(server.1.starts_with("http://127.0.0.1:"));
+        server
+    }
     fn start(root: &Path, write: bool) -> Self {
         Self::start_with(root, write, &[])
     }
@@ -60,6 +106,7 @@ impl Server {
         let mut command = Command::new(BIN);
         command
             .env("JALANTOL_TOKEN", KEY)
+            .env("JALANTOL_STATE_DIR", state())
             .current_dir(cwd)
             .args([action, &self.1[7..]])
             .args(args);
@@ -422,7 +469,9 @@ fn merkle_sync_skips_identical_subtrees() {
         debug.contains("Merkle comparison: 1 listing requests"),
         "{debug}"
     );
-    let cache = fs::read_to_string(cwd.join("copy/.jalantol-hashes.json")).unwrap();
+    // The cache lives with the folder's state, not in the folder.
+    assert!(!cwd.join("copy/.jalantol-hashes.json").exists());
+    let cache = fs::read_to_string(folder_state(&cwd.join("copy")).join("hashes.json")).unwrap();
     assert!(cache.contains("d1/e0/f4") && cache.contains(&sha(b"file 4")));
     fs::write(h.join("d2/e1/f5"), "changed").unwrap();
     let (out, debug) = requests(&["copy", "--replace"]);
@@ -441,7 +490,7 @@ fn merkle_sync_skips_identical_subtrees() {
     s.run(cwd, "sync", &["copy", "--two-way"], true);
     assert_eq!(fs::read_to_string(h.join("d0/new")).unwrap(), "mine");
     let out = s.run(cwd, "sync", &["copy", "--two-way"], true);
-    assert!(out.contains("0 send, 0 receive, 0 conflicts"), "{out}");
+    assert!(out.contains("0 sent, 0 received, 0 conflicts"), "{out}");
 }
 
 #[test]
@@ -740,7 +789,7 @@ fn startup_sweeps_abandoned_temp_files() {
 /// Open an upload that sends one byte and then waits, holding an upload slot.
 fn held_upload(addr: &str, path: &str) -> TcpStream {
     let mut socket = TcpStream::connect(addr).unwrap();
-    write!(socket, "PUT /file?path={path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {KEY}\r\nContent-Length: 100\r\n\r\nx").unwrap();
+    write!(socket, "PUT /file?path={path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {KEY}\r\nContent-Length: 1000000\r\n\r\nx").unwrap();
     socket
 }
 
@@ -757,7 +806,7 @@ fn busy_and_full_hosts_answer_before_reading_the_body() {
             .send()
             .unwrap()
     };
-    // Four uploads in flight take every slot: the fifth is told to retry.
+    // Four large uploads take every slot: the fifth is told to retry, however small.
     let mut held: Vec<_> = (0..4)
         .map(|i| held_upload(s.addr(), &format!("held{i}")))
         .collect();
@@ -816,6 +865,29 @@ fn busy_and_full_hosts_answer_before_reading_the_body() {
     let response = String::from_utf8_lossy(&response[..n]);
     assert!(response.starts_with("HTTP/1.1 507"), "{response}");
     assert!(!host.path().join("huge").exists());
+}
+
+/// Uploads in flight leave their unused slots to small files.
+#[test]
+fn small_uploads_run_beside_large_ones() {
+    let host = tempdir().unwrap();
+    let s = Server::start_with(host.path(), true, &[("JALANTOL_UPLOAD_IDLE_SECS", "30")]);
+    let _held: Vec<_> = (0..3)
+        .map(|i| held_upload(s.addr(), &format!("held{i}")))
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let url = format!("{}/file", s.1);
+    let put = |path: &str, len: usize| {
+        client()
+            .put(format!("{url}?path={path}"))
+            .bearer_auth(KEY)
+            .body(vec![b'x'; len])
+            .send()
+            .unwrap()
+            .status()
+    };
+    assert_eq!(put("small", 4), 201);
+    assert_eq!(put("large", 300 * 1024), 201);
 }
 
 /// Ctrl+C (SIGINT) stops the host cleanly: it exits with success and removes
@@ -1042,7 +1114,7 @@ fn max_change_stops_a_sync_that_would_spread_damage() {
     };
     let err = stopped(&["copy", "--replace", "--max-change", "30"]);
     assert!(
-        err.contains("overwrite 3 of the 4 files in this folder (75%)"),
+        err.contains("overwrite or delete 3 of the 4 files in this folder (75%)"),
         "{err}"
     );
     assert_eq!(
@@ -1072,4 +1144,1466 @@ fn max_change_stops_a_sync_that_would_spread_damage() {
         fs::read_to_string(dir.join("copy/doc-0.txt")).unwrap(),
         "scrambled 0"
     );
+}
+
+/// Files in `dir`'s trash, relative to the day's folder.
+fn trashed(dir: &Path) -> Vec<String> {
+    let mut found = vec![];
+    let Ok(days) = fs::read_dir(dir.join(".jalantol-trash")) else {
+        return found;
+    };
+    for day in days.flatten() {
+        let mut stack = vec![day.path()];
+        while let Some(at) = stack.pop() {
+            for entry in fs::read_dir(&at).unwrap().flatten() {
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    let rel = entry.path().strip_prefix(day.path()).unwrap().to_owned();
+                    found.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn two_way_delete_moves_deletions_to_the_trash() {
+    let client = tempdir().unwrap();
+    let cwd = client.path();
+    let host = tempdir().unwrap();
+    let remote = host.path();
+    for name in ["gone-here", "gone-there", "edited-there", "sub/kept"] {
+        fs::create_dir_all(remote.join(name).parent().unwrap()).unwrap();
+        fs::write(remote.join(name), name).unwrap();
+    }
+    let server = Server::start(remote, true);
+    server.run(cwd, "sync", &["pair", "--two-way"], true);
+    let folder = cwd.join("pair");
+    // Without --delete a deletion is restored, and the output says why.
+    fs::remove_file(folder.join("gone-here")).unwrap();
+    let out = server.run(cwd, "sync", &["pair", "--two-way"], true);
+    assert!(
+        out.contains("GET  gone-here  (deleted here; deletions are not synced without --delete)"),
+        "{out}"
+    );
+    fs::remove_file(folder.join("gone-here")).unwrap();
+    fs::remove_file(remote.join("gone-there")).unwrap();
+    // Deleted here but edited on the share: the edit wins.
+    fs::remove_file(folder.join("edited-there")).unwrap();
+    fs::write(remote.join("edited-there"), "newer").unwrap();
+    let args = ["pair", "--two-way", "--delete"];
+    let plan = server.run(cwd, "sync", &[&args[..], &["--dry-run"]].concat(), true);
+    assert!(
+        plan.contains("Plan: 0 to send, 1 to receive, 2 to delete, 0 conflicts"),
+        "{plan}"
+    );
+    assert!(remote.join("gone-here").exists() && folder.join("gone-there").exists());
+    let out = server.run(cwd, "sync", &args, true);
+    assert!(
+        out.contains("DELETE  gone-here  (deleted here; moved to the trash on the share)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("DELETE  gone-there  (deleted on the share; moved to the trash here)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("GET  edited-there  (deleted here, edited on the other side: kept)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Sync: 0 sent, 1 received, 2 deleted, 0 conflicts"),
+        "{out}"
+    );
+    assert!(!remote.join("gone-here").exists() && !folder.join("gone-there").exists());
+    assert_eq!(trashed(remote), ["gone-here"]);
+    assert_eq!(trashed(&folder), ["gone-there"]);
+    assert_eq!(
+        fs::read_to_string(folder.join("edited-there")).unwrap(),
+        "newer"
+    );
+    // The trash is never synced, and nothing comes back.
+    let out = server.run(cwd, "sync", &args, true);
+    assert!(
+        out.contains("Sync: 0 sent, 0 received, 0 conflicts"),
+        "{out}"
+    );
+    // A file deleted again under the same name gets a numbered place.
+    fs::write(folder.join("gone-here"), "again").unwrap();
+    server.run(cwd, "sync", &args, true);
+    fs::remove_file(folder.join("gone-here")).unwrap();
+    server.run(cwd, "sync", &args, true);
+    assert_eq!(trashed(remote), ["gone-here", "gone-here (2)"]);
+}
+
+#[test]
+fn conflicts_are_settled_with_keep_and_exit_with_their_own_code() {
+    let client = tempdir().unwrap();
+    let cwd = client.path();
+    let host = tempdir().unwrap();
+    let remote = host.path();
+    fs::create_dir_all(remote.join("docs")).unwrap();
+    for name in ["notes", "docs/a", "docs/b"] {
+        fs::write(remote.join(name), "first").unwrap();
+    }
+    let server = Server::start(remote, true);
+    server.run(cwd, "sync", &["pair", "--two-way"], true);
+    let folder = cwd.join("pair");
+    for name in ["notes", "docs/a", "docs/b"] {
+        fs::write(remote.join(name), "theirs").unwrap();
+        fs::write(folder.join(name), "mine").unwrap();
+    }
+    let out = server
+        .command(cwd, "sync", &["pair", "--two-way"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Sync: 0 sent, 0 received, 3 conflicts"),
+        "{text}"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("3 conflicts to resolve"));
+    // A folder, given with the synced folder in front, takes this computer's version.
+    let docs = folder.join("docs");
+    let out = server.run(
+        cwd,
+        "sync",
+        &["pair", "--two-way", "--keep-local", docs.to_str().unwrap()],
+        false,
+    );
+    assert!(
+        out.contains("SEND  docs/a  (conflict: keeping this computer's version)"),
+        "{out}"
+    );
+    assert!(out.contains("1 conflict\n"), "{out}");
+    assert_eq!(fs::read_to_string(remote.join("docs/b")).unwrap(), "mine");
+    // A path typed from where the command runs, as Tab completion gives it.
+    let out = server.run(
+        cwd,
+        "sync",
+        &["pair", "--two-way", "--keep-remote", "pair/notes"],
+        true,
+    );
+    assert!(
+        out.contains("GET  notes  (conflict: keeping the share's version)"),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(folder.join("notes")).unwrap(), "theirs");
+    let out = server.run(cwd, "sync", &["pair", "--two-way"], true);
+    assert!(
+        out.contains("Sync: 0 sent, 0 received, 0 conflicts"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_run_max_change_stops_lists_no_transfers() {
+    let client = tempdir().unwrap();
+    let cwd = client.path();
+    let host = tempdir().unwrap();
+    let remote = host.path();
+    for i in 0..5 {
+        fs::write(remote.join(format!("f{i}")), "first").unwrap();
+    }
+    let server = Server::start(remote, true);
+    server.run(cwd, "sync", &["pair", "--two-way"], true);
+    for i in 0..5 {
+        fs::write(remote.join(format!("f{i}")), "ENCRYPTED").unwrap();
+    }
+    let args = ["pair", "--two-way", "--max-change", "30"];
+    let out = server.command(cwd, "sync", &args).output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("GET"), "{stdout}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("would overwrite or delete 5 of the 5 files in this folder")
+    );
+    // A dry run shows the plan, then says it would stop.
+    let out = server
+        .command(cwd, "sync", &[&args[..], &["--dry-run"]].concat())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("GET  f0") && stdout.contains("Plan: 0 to send, 5 to receive"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read_to_string(cwd.join("pair/f0")).unwrap(), "first");
+}
+
+#[test]
+fn two_way_history_of_older_versions_is_picked_up() {
+    let client = tempdir().unwrap();
+    let cwd = client.path();
+    let host = tempdir().unwrap();
+    let remote = host.path();
+    let folder = cwd.join("pair");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a"), "agreed").unwrap();
+    fs::write(remote.join("a"), "edited there").unwrap();
+    let server = Server::start(remote, true);
+    // 0.8.4 kept the agreed versions in the folder, under the address.
+    let share_id = sha(remote
+        .canonicalize()
+        .unwrap()
+        .as_os_str()
+        .as_encoded_bytes());
+    let legacy = folder.join(format!(
+        ".jalantol-{}.json",
+        sha(format!("{}:{share_id}", server.1).as_bytes())
+    ));
+    fs::write(&legacy, format!("{{\"a\":\"{}\"}}", sha(b"agreed"))).unwrap();
+    fs::write(folder.join(".jalantol-sync.lock"), "").unwrap();
+    let out = server.run(cwd, "sync", &["pair", "--two-way"], true);
+    assert!(
+        out.contains("GET  a") && out.contains("0 conflicts"),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("a")).unwrap(),
+        "edited there"
+    );
+    // Nothing of Jalantol's is left in the folder.
+    let left: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, ["a"]);
+    let kept = fs::read_dir(folder_state(&folder))
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("two-way-"));
+    assert!(kept);
+}
+
+#[cfg(unix)]
+#[test]
+fn received_files_get_the_usual_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let client = tempdir().unwrap();
+    let cwd = client.path();
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("new"), "x").unwrap();
+    fs::write(host.path().join("private"), "first").unwrap();
+    let server = Server::start(host.path(), true);
+    server.run(cwd, "sync", &["copy"], true);
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // What this account's umask gives a new file.
+    fs::write(cwd.join("probe"), "").unwrap();
+    assert_eq!(mode(&cwd.join("copy/new")), mode(&cwd.join("probe")));
+    // A replaced file keeps the permissions it had.
+    let private = cwd.join("copy/private");
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(host.path().join("private"), "second").unwrap();
+    server.run(cwd, "sync", &["copy", "--replace"], true);
+    assert_eq!(fs::read_to_string(&private).unwrap(), "second");
+    assert_eq!(mode(&private), 0o600);
+}
+
+#[test]
+fn the_trash_lists_restores_and_empties() {
+    let client = tempdir().unwrap();
+    let cwd = client.path();
+    let host = tempdir().unwrap();
+    let remote = host.path();
+    fs::create_dir(remote.join("Desain")).unwrap();
+    fs::write(remote.join("Desain/logo.png"), "logo").unwrap();
+    let server = Server::start(remote, true);
+    let args = ["pair", "--two-way", "--delete"];
+    server.run(cwd, "sync", &args, true);
+    fs::remove_file(remote.join("Desain/logo.png")).unwrap();
+    server.run(cwd, "sync", &args, true);
+    let folder = cwd.join("pair");
+    assert!(!folder.join("Desain/logo.png").exists());
+    let trash = |action: &[&str]| {
+        let out = Command::new(BIN)
+            .env("JALANTOL_STATE_DIR", state())
+            .arg("trash")
+            .args(action)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let at = folder.to_str().unwrap();
+    let list = trash(&["list", at]);
+    assert!(
+        list.contains("  Desain/logo.png  (4 B)") && list.contains("1 file in"),
+        "{list}"
+    );
+    let back = trash(&["restore", at, "Desain/logo.png"]);
+    assert!(back.contains("Restored Desain/logo.png"), "{back}");
+    assert_eq!(
+        fs::read_to_string(folder.join("Desain/logo.png")).unwrap(),
+        "logo"
+    );
+    // The restored file goes back to the share on the next sync.
+    server.run(cwd, "sync", &args, true);
+    assert_eq!(
+        fs::read_to_string(remote.join("Desain/logo.png")).unwrap(),
+        "logo"
+    );
+    // A month-old day empties on its own; today's stays until emptied.
+    let old = folder.join(".jalantol-trash/2000-01-01");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("old.txt"), "x").unwrap();
+    fs::remove_file(folder.join("Desain/logo.png")).unwrap();
+    server.run(cwd, "sync", &args, true);
+    assert!(!old.exists());
+    assert_eq!(trashed(remote), ["Desain/logo.png"]);
+    trash(&["empty", remote.to_str().unwrap()]);
+    assert!(!remote.join(".jalantol-trash").exists());
+}
+
+#[test]
+fn get_into_existing_directory_and_ls_human() {
+    let host = tempdir().unwrap();
+    fs::create_dir_all(host.path().join("sub")).unwrap();
+    fs::write(host.path().join("sub/weights.bin"), vec![0x5a; 4096]).unwrap();
+    let dest = tempdir().unwrap();
+    let server = Server::start(host.path(), false);
+
+    // `ls --human` formats sizes cleanly while keeping default raw byte output intact.
+    let human_out = server.run(dest.path(), "ls", &["sub", "--human"], true);
+    assert!(
+        human_out.contains("4.1 kB") && human_out.contains("sub/weights.bin"),
+        "{human_out}"
+    );
+
+    // Passing an existing destination directory saves as `<dir>/<leaf>` automatically.
+    let stdout = server.run(
+        dest.path(),
+        "get",
+        &["sub/weights.bin", dest.path().to_str().unwrap()],
+        true,
+    );
+    assert!(stdout.contains("weights.bin"), "{stdout}");
+    assert_eq!(
+        fs::read(dest.path().join("weights.bin")).unwrap(),
+        vec![0x5a; 4096]
+    );
+
+    // Running it again still refuses to overwrite the existing file.
+    server.run(
+        dest.path(),
+        "get",
+        &["sub/weights.bin", dest.path().to_str().unwrap()],
+        false,
+    );
+
+    // Passing a non-existent destination with a trailing slash creates the directory and saves inside it,
+    // but a failed download (e.g. missing remote file) never leaves an empty directory behind.
+    let missing_dir = format!("{}/", dest.path().join("never-created").to_string_lossy());
+    server.run(
+        dest.path(),
+        "get",
+        &["sub/missing.bin", &missing_dir],
+        false,
+    );
+    assert!(!dest.path().join("never-created").exists());
+
+    let new_dir = format!("{}/", dest.path().join("fresh-dir").to_string_lossy());
+    server.run(dest.path(), "get", &["sub/weights.bin", &new_dir], true);
+    assert_eq!(
+        fs::read(dest.path().join("fresh-dir/weights.bin")).unwrap(),
+        vec![0x5a; 4096]
+    );
+}
+
+#[test]
+fn drop_only_allows_uploads_and_blocks_downloads() {
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("secret.txt"), "existing").unwrap();
+    let cache = tempdir().unwrap();
+    let mut child = Command::new(BIN)
+        .env("JALANTOL_TOKEN", KEY)
+        .env("JALANTOL_CACHE_DIR", cache.path())
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["serve", "--port", "0", "--drop-only"])
+        .arg(host.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if let Some(u) = line.strip_prefix("Open: ") {
+            url = u.trim_end_matches('/').to_owned();
+        }
+        if line.starts_with("Press Ctrl") {
+            break;
+        }
+    }
+    let c = client();
+    // Listing returns an empty drop-only inbox; existing files are never disclosed.
+    let list: serde_json::Value = c
+        .get(format!("{url}/list?path="))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(list["drop_only"], true);
+    assert_eq!(list["write"], true);
+    assert_eq!(list["entries"].as_array().unwrap().len(), 0);
+    // Downloads are refused with 403 Forbidden.
+    let dl = c
+        .get(format!("{url}/file?path=secret.txt"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap();
+    assert_eq!(dl.status(), 403);
+    // Uploads succeed and write into the inbox folder.
+    let put = c
+        .put(format!("{url}/file?path=dropped.txt"))
+        .bearer_auth(KEY)
+        .body("hello inbox")
+        .send()
+        .unwrap();
+    assert_eq!(put.status(), 201);
+    assert_eq!(
+        fs::read_to_string(host.path().join("dropped.txt")).unwrap(),
+        "hello inbox"
+    );
+    // Stats endpoint reflects the completed upload.
+    let st: serde_json::Value = c
+        .get(format!("{url}/stats"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st["uploads"], 1);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn serve_once_stops_after_first_download() {
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("one.txt"), "once-only").unwrap();
+    let cache = tempdir().unwrap();
+    let mut child = Command::new(BIN)
+        .env("JALANTOL_TOKEN", KEY)
+        .env("JALANTOL_CACHE_DIR", cache.path())
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["serve", "--port", "0", "--once"])
+        .arg(host.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if let Some(u) = line.strip_prefix("Open: ") {
+            url = u.trim_end_matches('/').to_owned();
+        }
+        if line.starts_with("Press Ctrl") {
+            break;
+        }
+    }
+    // A partial byte-range request (e.g. first chunk of a resumed download)
+    // must NOT prematurely stop a --once share.
+    let c = client();
+    let part = c
+        .get(format!("{url}/file?path=one.txt"))
+        .bearer_auth(KEY)
+        .header("Range", "bytes=0-3")
+        .send()
+        .unwrap();
+    assert_eq!(part.status(), 206);
+    assert_eq!(part.text().unwrap(), "once");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "serve --once stopped on a partial range"
+    );
+    let st: serde_json::Value = c
+        .get(format!("{url}/stats"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st["downloads"], 0);
+    assert_eq!(st["bytes_sent"], 4);
+
+    // An inline media-ticket preview (e.g. Grid thumbnail or audio/PDF preview)
+    // must NOT count as a download or trigger --once shutdown.
+    let issued: serde_json::Value = c
+        .post(format!("{url}/media-ticket"))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "one.txt"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let ticket = issued["ticket"].as_str().unwrap();
+    let preview_body = c
+        .get(format!("{url}/stream/{ticket}"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(preview_body, "once-only");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "serve --once stopped on an inline /stream preview"
+    );
+    let st2: serde_json::Value = c
+        .get(format!("{url}/stats"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st2["downloads"], 0);
+    assert_eq!(st2["bytes_sent"], 4 + 9);
+
+    // Completing the full download triggers --once cleanly.
+    let body = c
+        .get(format!("{url}/file?path=one.txt"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(body, "once-only");
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "serve --once did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn multi_folder_deep_search_zip_and_preview_csp() {
+    let host = tempdir().unwrap();
+    fs::create_dir_all(host.path().join("a/deep")).unwrap();
+    fs::create_dir_all(host.path().join("b")).unwrap();
+    fs::write(host.path().join("a/deep/one.txt"), "first").unwrap();
+    fs::write(host.path().join("b/two.txt"), "second").unwrap();
+    let share = Server::start(host.path(), false);
+    let c = client();
+
+    // CSP must allow blob: URLs for inline image, PDF, audio and video previews.
+    let home = c.get(&share.1).send().unwrap();
+    let csp = home
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("img-src 'self' blob:"), "{csp}");
+    assert!(csp.contains("frame-src 'self' blob:"), "{csp}");
+    assert!(csp.contains("media-src 'self' blob:"), "{csp}");
+
+    // Archiving selections from different subfolders (deeper item first) must succeed cleanly.
+    let bytes = c
+        .post(format!("{}/archive", share.1))
+        .form(&[("key", KEY), ("paths", r#"["a/deep/one.txt","b/two.txt"]"#)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a/deep/one.txt", "b/two.txt"]);
+    let st: serde_json::Value = c
+        .get(format!("{}/stats", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st["downloads"], 1);
+    assert!(st["bytes_sent"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn ping_endpoint_and_cli_speed_test() {
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("a.txt"), "hi").unwrap();
+    let share = Server::start(host.path(), false);
+    let c = client();
+
+    // Unauthenticated /ping must be rejected.
+    let unauth = c.get(format!("{}/ping", share.1)).send().unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Authenticated /ping?bytes=65536 returns exact zero bytes.
+    let body = c
+        .get(format!("{}/ping?bytes=65536", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .unwrap();
+    assert_eq!(body.len(), 65536);
+    assert!(body.iter().all(|&b| b == 0));
+
+    // CLI `jalantol ping HOST --json` reports latency and throughput.
+    let out = share.run(host.path(), "ping", &["--json"], true);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(v["rtt_ms"].as_f64().unwrap() >= 0.0);
+    assert!(v["throughput_mb_s"].as_f64().unwrap() > 0.0);
+    assert_eq!(v["bytes"].as_u64(), Some(4 * 1024 * 1024));
+}
+
+#[test]
+fn stdin_send_and_stdout_get_pipes() {
+    use std::io::Write;
+    let host = tempdir().unwrap();
+    let client_dir = tempdir().unwrap();
+    let share = Server::start(host.path(), true);
+    let payload = b"streamed via stdin -> jalantol -> stdout\nline two\n";
+
+    // Pipe stdin into `jalantol send HOST - piped.txt`
+    let mut child = share
+        .command(client_dir.path(), "send", &["-", "piped.txt"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(host.path().join("piped.txt")).unwrap(), payload);
+
+    // Pipe stdout from `jalantol get HOST piped.txt -`
+    let get_out = share
+        .command(client_dir.path(), "get", &["piped.txt", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        get_out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+    assert_eq!(get_out.stdout, payload);
+}
+
+#[test]
+fn sync_respects_jalantolignore_and_exclude_junk() {
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    let dest = local.path().join("work");
+    fs::create_dir_all(dest.join("node_modules/pkg")).unwrap();
+    fs::write(dest.join(".jalantolignore"), "*.secret\n").unwrap();
+    fs::write(dest.join("keep.txt"), "hello").unwrap();
+    fs::write(dest.join("notes.secret"), "private").unwrap();
+    fs::write(dest.join("Thumbs.db"), "junk").unwrap();
+    fs::write(dest.join("node_modules/pkg/a.js"), "junk").unwrap();
+
+    let share = Server::start(host.path(), true);
+    share.run(
+        local.path(),
+        "sync",
+        &["work", "--push", "--exclude-junk", "--exclude", "*.tmp"],
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(host.path().join("keep.txt")).unwrap(),
+        "hello"
+    );
+    assert!(!host.path().join("notes.secret").exists());
+    assert!(!host.path().join("Thumbs.db").exists());
+    assert!(!host.path().join("node_modules").exists());
+
+    // Pulling with --exclude-junk also skips ignored remote subtrees cleanly.
+    fs::create_dir_all(host.path().join("node_modules/deep")).unwrap();
+    fs::write(host.path().join("node_modules/deep/lib.js"), "ignored").unwrap();
+    let pull_dir = tempdir().unwrap();
+    share.run(pull_dir.path(), "sync", &["pulled", "--exclude-junk"], true);
+    assert_eq!(
+        fs::read_to_string(pull_dir.path().join("pulled/keep.txt")).unwrap(),
+        "hello"
+    );
+    assert!(!pull_dir.path().join("pulled/node_modules").exists());
+
+    // Empty --exclude pattern is rejected before syncing.
+    let bad = share
+        .command(pull_dir.path(), "sync", &["pulled", "--exclude", ""])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("invalid --exclude pattern"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+#[test]
+fn media_ticket_range_streaming_and_isolation() {
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("track.mp3"), b"ID3-audio-payload-123456").unwrap();
+    let share = Server::start(host.path(), false);
+    let c = client();
+
+    // Issuing a ticket requires Bearer auth.
+    let unauth = c
+        .post(format!("{}/media-ticket", share.1))
+        .json(&serde_json::json!({"path": "track.mp3"}))
+        .send()
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Authenticated ticket mint returns a 48-hex capability token and safe MIME.
+    let issued: serde_json::Value = c
+        .post(format!("{}/media-ticket", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "track.mp3"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let ticket = issued["ticket"].as_str().unwrap();
+    assert_eq!(ticket.len(), 48);
+    assert_eq!(issued["mime"], "audio/mpeg");
+
+    // Ticket streams directly with Range support and no Bearer header required.
+    let part = c
+        .get(format!("{}/stream/{ticket}", share.1))
+        .header("Range", "bytes=0-3")
+        .send()
+        .unwrap();
+    assert_eq!(part.status(), 206);
+    assert_eq!(
+        part.headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "audio/mpeg"
+    );
+    assert!(
+        part.headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("inline;")
+    );
+    assert_eq!(part.bytes().unwrap().as_ref(), b"ID3-");
+
+    // Bogus ticket is rejected.
+    let bogus = c
+        .get(format!("{}/stream/{}", share.1, "0".repeat(48)))
+        .send()
+        .unwrap();
+    assert_eq!(bogus.status(), 401);
+}
+
+#[test]
+fn sync_json_plan_and_execution() {
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    fs::write(host.path().join("hello.txt"), "world").unwrap();
+    let share = Server::start(host.path(), true);
+
+    let plan_raw = share.run(local.path(), "sync", &["dest", "--dry-run", "--json"], true);
+    let plan: serde_json::Value = serde_json::from_str(plan_raw.trim()).unwrap();
+    assert_eq!(plan["mode"], "pull");
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["copied"], 1);
+    assert_eq!(plan["items"][0]["path"], "hello.txt");
+
+    let run_raw = share.run(local.path(), "sync", &["dest", "--json"], true);
+    let done: serde_json::Value = serde_json::from_str(run_raw.trim()).unwrap();
+    assert_eq!(done["dry_run"], false);
+    assert_eq!(done["copied"], 1);
+    assert_eq!(done["failures"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        fs::read_to_string(local.path().join("dest/hello.txt")).unwrap(),
+        "world"
+    );
+
+    // Large file delta sync with --json must keep stdout strictly pure JSON (no DELTA/RESUME lines).
+    let mut big = vec![b'A'; 5 * 1024 * 1024];
+    fs::write(host.path().join("big.bin"), &big).unwrap();
+    let first_big = share.run(local.path(), "sync", &["dest", "--json"], true);
+    let first_json: serde_json::Value = serde_json::from_str(first_big.trim()).unwrap();
+    assert_eq!(first_json["copied"], 1);
+    big[0] = b'B';
+    fs::write(host.path().join("big.bin"), &big).unwrap();
+    let delta_raw = share.run(local.path(), "sync", &["dest", "--replace", "--json"], true);
+    let delta_json: serde_json::Value = serde_json::from_str(delta_raw.trim()).unwrap();
+    assert_eq!(delta_json["copied"], 1);
+    assert_eq!(delta_json["failures"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn guest_link_list_etag_304_sse_events_and_rate_limit() {
+    use std::io::{BufRead, BufReader};
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    fs::write(host.path().join("report.pdf"), b"%PDF-1.4\nhello").unwrap();
+    let share = Server::start(host.path(), true);
+    let c = client();
+
+    // 1. Paged /list returns weak ETag and honors If-None-Match -> 304 Not Modified.
+    let first = c
+        .get(format!("{}/list?limit=50&offset=0", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let etag = first
+        .headers()
+        .get("etag")
+        .expect("paged /list must include ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let second = c
+        .get(format!("{}/list?limit=50&offset=0", share.1))
+        .bearer_auth(KEY)
+        .header("If-None-Match", &etag)
+        .send()
+        .unwrap();
+    assert_eq!(second.status(), 304);
+
+    // 2. Single-file expiring guest link works without Bearer key & isolates other files.
+    let issued: serde_json::Value = c
+        .post(format!("{}/guest-link", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "report.pdf", "ttl_secs": 600}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let guest_url = issued["url"].as_str().unwrap();
+    assert!(guest_url.starts_with("/g/"));
+    let dl = c.get(format!("{}{guest_url}", share.1)).send().unwrap();
+    assert_eq!(dl.status(), 200);
+    assert!(
+        dl.headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    assert_eq!(dl.bytes().unwrap().as_ref(), b"%PDF-1.4\nhello");
+    let inline = c
+        .get(format!("{}{guest_url}?inline=1", share.1))
+        .send()
+        .unwrap();
+    assert_eq!(inline.status(), 200);
+    assert_eq!(
+        inline
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/pdf"
+    );
+    assert_eq!(
+        c.get(format!("{}/g/{}", share.1, "0".repeat(48)))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 3. Authenticated SSE /events receives live upload notification.
+    let url = share.1.clone();
+    let sse_handle = std::thread::spawn(move || {
+        let resp = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+            .get(format!("{url}/events"))
+            .bearer_auth(KEY)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut reader = BufReader::new(resp);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.strip_prefix("data:") {
+                let v: serde_json::Value = serde_json::from_str(rest.trim()).unwrap();
+                if v["kind"] == "upload" {
+                    return v;
+                }
+            }
+            line.clear();
+        }
+        panic!("SSE stream closed without upload event");
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let up = c
+        .put(format!("{}/file?path=fresh.txt", share.1))
+        .bearer_auth(KEY)
+        .body("live-event-body")
+        .send()
+        .unwrap();
+    assert_eq!(up.status(), 201);
+    let ev = sse_handle.join().unwrap();
+    assert_eq!(ev["path"], "fresh.txt");
+
+    // 4. Rate-limited sync (`--limit 5M`) succeeds cleanly.
+    share.run(local.path(), "sync", &["limited", "--limit", "5M"], true);
+    assert_eq!(
+        fs::read_to_string(local.path().join("limited/fresh.txt")).unwrap(),
+        "live-event-body"
+    );
+}
+
+#[test]
+fn drop_only_blocks_overwrite_and_delta_guest_management_and_cli_json_flags() {
+    use std::io::Read;
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    fs::write(host.path().join("secret.txt"), "existing-secret").unwrap();
+    fs::write(host.path().join("page.html"), "<script>alert(1)</script>").unwrap();
+    fs::create_dir_all(host.path().join("sub")).unwrap();
+    fs::write(host.path().join("sub/deep.txt"), "nested").unwrap();
+    let c = client();
+
+    // 1. drop_only rejects PUT ?old= and POST /delta (403), while still allowing new uploads.
+    let drop_share = Server::start_args(host.path(), &["--drop-only"]);
+    let overwrite = c
+        .put(format!(
+            "{}/file?path=secret.txt&old={}",
+            drop_share.1,
+            "0".repeat(64)
+        ))
+        .bearer_auth(KEY)
+        .body("overwrite-attempt")
+        .send()
+        .unwrap();
+    assert_eq!(overwrite.status(), 403);
+    let delta = c
+        .post(format!(
+            "{}/delta?path=secret.txt&old={}&hash={}",
+            drop_share.1,
+            "0".repeat(64),
+            "1".repeat(64)
+        ))
+        .bearer_auth(KEY)
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(delta.status(), 403);
+    let dropped = c
+        .put(format!("{}/file?path=inbox.txt", drop_share.1))
+        .bearer_auth(KEY)
+        .body("hello-inbox")
+        .send()
+        .unwrap();
+    assert_eq!(dropped.status(), 201);
+    drop(drop_share);
+
+    // 2. Guest link management: /qr.js unauthenticated, max_downloads=1, GET /guest-links, DELETE revoke, safe inline MIME.
+    let share = Server::start(host.path(), true);
+    let qr_js = c.get(format!("{}/qr.js", share.1)).send().unwrap();
+    assert_eq!(qr_js.status(), 200);
+    assert!(qr_js.text().unwrap().contains("window.qrSvg"));
+
+    // One-time guest link ignores tiny Range: bytes=0-1 probes (Safari/PDF viewers),
+    // enforces max_downloads=1 on full GETs, and allows short continuation ranges.
+    let once_link: serde_json::Value = c
+        .post(format!("{}/guest-link", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "secret.txt", "ttl_secs": 300, "max_downloads": 1}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let once_url = once_link["url"].as_str().unwrap();
+    let probe = c
+        .get(format!("{}{once_url}", share.1))
+        .header("Range", "bytes=0-1")
+        .send()
+        .unwrap();
+    assert_eq!(probe.status(), 206);
+    assert_eq!(probe.text().unwrap(), "ex");
+    let first_dl = c
+        .get(format!("{}{once_url}?inline=1", share.1))
+        .send()
+        .unwrap();
+    assert_eq!(first_dl.status(), 200);
+    assert_eq!(first_dl.text().unwrap(), "existing-secret");
+    let cont = c
+        .get(format!("{}{once_url}", share.1))
+        .header("Range", "bytes=2-6")
+        .send()
+        .unwrap();
+    assert_eq!(cont.status(), 206);
+    assert_eq!(cont.text().unwrap(), "istin");
+    let second_dl = c.get(format!("{}{once_url}", share.1)).send().unwrap();
+    assert_eq!(second_dl.status(), 401);
+
+    // Range: bytes=1- before any initial download MUST count toward max_downloads (no Range bypass).
+    let range_link: serde_json::Value = c
+        .post(format!("{}/guest-link", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "secret.txt", "ttl_secs": 300, "max_downloads": 1}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let range_url = range_link["url"].as_str().unwrap();
+    let bypass_attempt = c
+        .get(format!("{}{range_url}", share.1))
+        .header("Range", "bytes=1-")
+        .send()
+        .unwrap();
+    assert_eq!(bypass_attempt.status(), 206);
+    assert_eq!(bypass_attempt.text().unwrap(), "xisting-secret");
+    assert_eq!(
+        c.get(format!("{}{range_url}", share.1))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // HTML guest link with ?inline=1 must still force attachment (no XSS).
+    let html_link: serde_json::Value = c
+        .post(format!("{}/guest-link", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "page.html", "ttl_secs": 300}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let html_url = html_link["url"].as_str().unwrap();
+    let html_ticket = html_url.rsplit('/').next().unwrap();
+    let html_resp = c
+        .get(format!("{}{html_url}?inline=1", share.1))
+        .send()
+        .unwrap();
+    assert_eq!(html_resp.status(), 200);
+    assert!(
+        html_resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+
+    // GET /guest-links lists active links; DELETE /guest-link/{ticket} revokes immediately.
+    let listed: serde_json::Value = c
+        .get(format!("{}/guest-links", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let links = listed["links"].as_array().unwrap();
+    assert!(links.iter().any(|l| l["ticket"] == html_ticket));
+    let revoked = c
+        .delete(format!("{}/guest-link/{html_ticket}", share.1))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap();
+    assert_eq!(revoked.status(), 204);
+    assert_eq!(
+        c.get(format!("{}{html_url}", share.1))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 3. CLI parity flags: ls --recursive --json, get --limit, send --limit, trash list --json, schedules --json, doctor --json.
+    let ls_out = share.run(local.path(), "ls", &["--recursive", "--json"], true);
+    let ls_json: serde_json::Value = serde_json::from_str(ls_out.trim()).unwrap();
+    assert!(
+        ls_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "sub/deep.txt")
+    );
+
+    share.run(
+        local.path(),
+        "get",
+        &["sub/deep.txt", "got.txt", "--limit", "5M"],
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(local.path().join("got.txt")).unwrap(),
+        "nested"
+    );
+    fs::write(local.path().join("up.txt"), "uploaded-limited").unwrap();
+    share.run(
+        local.path(),
+        "send",
+        &["up.txt", "up-remote.txt", "--limit", "5M"],
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(host.path().join("up-remote.txt")).unwrap(),
+        "uploaded-limited"
+    );
+
+    let trash_dir = local.path().join("trash-test");
+    fs::create_dir_all(trash_dir.join(".jalantol-trash/2026-12-27")).unwrap();
+    fs::write(
+        trash_dir.join(".jalantol-trash/2026-12-27/old.txt"),
+        "trash-bytes",
+    )
+    .unwrap();
+    let trash_out = Command::new(BIN)
+        .args(["trash", "list", "--json"])
+        .arg(&trash_dir)
+        .output()
+        .unwrap();
+    assert!(trash_out.status.success());
+    let trash_json: serde_json::Value = serde_json::from_slice(&trash_out.stdout).unwrap();
+    assert_eq!(trash_json["count"], 1);
+    assert_eq!(trash_json["entries"][0]["path"], "old.txt");
+
+    let sched_out = Command::new(BIN)
+        .args(["schedules", "--json"])
+        .output()
+        .unwrap();
+    assert!(sched_out.status.success());
+    let sched_json: serde_json::Value = serde_json::from_slice(&sched_out.stdout).unwrap();
+    assert!(sched_json.is_array());
+
+    let doc_out = Command::new(BIN)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert!(doc_json["version"].is_string());
+    drop(share);
+
+    // 4. Open SSE /events client must not delay serve shutdown by 10s when --for expires.
+    let mut timed = Command::new(BIN)
+        .args(["serve"])
+        .arg(host.path())
+        .args(["--port", "0", "--for", "1s"])
+        .env("JALANTOL_TOKEN", KEY)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(timed.stdout.take().unwrap());
+    let mut url = String::new();
+    let mut line = String::new();
+    while stdout.read_line(&mut line).unwrap() > 0 {
+        if let Some(u) = line.strip_prefix("Open: ") {
+            url = u.trim().trim_end_matches('/').to_owned();
+            break;
+        }
+        line.clear();
+    }
+    assert!(!url.is_empty());
+    let sse_url = url.clone();
+    let sse_client = std::thread::spawn(move || {
+        if let Ok(mut resp) = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap()
+            .get(format!("{sse_url}/events"))
+            .bearer_auth(KEY)
+            .send()
+        {
+            let mut sink = [0u8; 64];
+            while resp.read(&mut sink).unwrap_or(0) > 0 {}
+        }
+    });
+    let started = std::time::Instant::now();
+    let status = timed.wait().unwrap();
+    assert!(status.success());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "serve with open SSE client took too long to shut down: {:?}",
+        started.elapsed()
+    );
+    let _ = sse_client.join();
+}
+
+#[test]
+fn archive_dedup_max_downloads_send_replace_guest_cli_and_verify() {
+    let host = tempdir().unwrap();
+    let local = tempdir().unwrap();
+    fs::create_dir_all(host.path().join("sub")).unwrap();
+    fs::write(host.path().join("sub/nested.txt"), "inside-sub").unwrap();
+    fs::write(host.path().join("alpha.txt"), "v1-alpha").unwrap();
+
+    // 1. Archive deduplicates & folds ancestor paths, and rejects > 10_000 paths.
+    let share = Server::start(host.path(), true);
+    let c = client();
+    let zip_bytes = c
+        .post(format!("{}/archive", share.1))
+        .form(&[
+            ("key", KEY),
+            ("paths", r#"["sub","sub","sub/nested.txt","alpha.txt"]"#),
+        ])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+    let mut names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["alpha.txt", "sub/", "sub/nested.txt"]);
+
+    let many_paths: Vec<&str> = vec!["alpha.txt"; 10_001];
+    let too_many = c
+        .post(format!("{}/archive", share.1))
+        .form(&[
+            ("key", KEY),
+            ("paths", &serde_json::to_string(&many_paths).unwrap()),
+        ])
+        .send()
+        .unwrap();
+    assert_eq!(too_many.status(), 400);
+
+    // 2. `jalantol send --replace` atomically updates existing file and skips when unchanged.
+    fs::write(local.path().join("up.txt"), "v2-updated").unwrap();
+    let rep_out = share.run(
+        local.path(),
+        "send",
+        &["up.txt", "alpha.txt", "--replace"],
+        true,
+    );
+    assert!(rep_out.contains("alpha.txt"), "{rep_out}");
+    assert_eq!(
+        fs::read_to_string(host.path().join("alpha.txt")).unwrap(),
+        "v2-updated"
+    );
+    let same_out = share.run(
+        local.path(),
+        "send",
+        &["up.txt", "alpha.txt", "--replace"],
+        true,
+    );
+    assert!(same_out.contains("Unchanged"), "{same_out}");
+
+    // 2b. `jalantol get --replace`, `ls --sort size --human`, trimmed `JALANTOL_TOKEN`, `key list --json`, `doctor --json`.
+    let local_got = local.path().join("pulled-alpha.txt");
+    fs::write(&local_got, "stale-local-bytes").unwrap();
+    let get_rep = share.run(
+        local.path(),
+        "get",
+        &["alpha.txt", local_got.to_str().unwrap(), "--replace"],
+        true,
+    );
+    assert!(get_rep.contains("Saved"), "{get_rep}");
+    assert_eq!(fs::read_to_string(&local_got).unwrap(), "v2-updated");
+    let get_same = share.run(
+        local.path(),
+        "get",
+        &["alpha.txt", local_got.to_str().unwrap(), "--replace"],
+        true,
+    );
+    assert!(get_same.contains("Unchanged"), "{get_same}");
+    let ls_sorted = share.run(local.path(), "ls", &["--human", "--sort", "size"], true);
+    assert!(ls_sorted.contains("Total:"), "{ls_sorted}");
+    let trimmed_tok = Command::new(BIN)
+        .env("JALANTOL_TOKEN", format!("  {KEY}  "))
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["ls", share.1.trim_start_matches("http://")])
+        .output()
+        .unwrap();
+    assert!(trimmed_tok.status.success(), "{trimmed_tok:?}");
+    let keys_json_out = Command::new(BIN)
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["key", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(keys_json_out.status.success());
+    let _: serde_json::Value = serde_json::from_slice(&keys_json_out.stdout).unwrap();
+
+    // 3. `jalantol guest create / list / revoke` CLI workflow.
+    let guest_host = share.1.trim_start_matches("http://");
+    let run_guest = |args: &[&str]| -> String {
+        let out = Command::new(BIN)
+            .current_dir(local.path())
+            .env("JALANTOL_TOKEN", KEY)
+            .env("JALANTOL_STATE_DIR", state())
+            .arg("guest")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let created_raw = run_guest(&[
+        "create",
+        guest_host,
+        "alpha.txt",
+        "--ttl",
+        "10m",
+        "--max-downloads",
+        "1",
+        "--json",
+    ]);
+    let created: serde_json::Value = serde_json::from_str(created_raw.trim()).unwrap();
+    let ticket = created["ticket"].as_str().unwrap().to_owned();
+    assert_eq!(created["max_downloads"].as_u64(), Some(1));
+    let listed_raw = run_guest(&["list", guest_host, "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(listed_raw.trim()).unwrap();
+    assert!(
+        listed["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["ticket"] == ticket)
+    );
+    run_guest(&["revoke", guest_host, &ticket]);
+    assert_eq!(
+        c.get(format!("{}/g/{ticket}", share.1))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 4. `jalantol verify HOST FOLDER --json` detects identical vs modified/missing/extra.
+    let mirror = local.path().join("mirror");
+    share.run(local.path(), "sync", &["mirror"], true);
+    let ok_raw = share.run(local.path(), "verify", &["mirror", "--json"], true);
+    let ok_json: serde_json::Value = serde_json::from_str(ok_raw.trim()).unwrap();
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["matched"].as_u64(), Some(2));
+    // Tamper local file + add extra file -> exit code 6 (NeedsAttention).
+    fs::write(mirror.join("alpha.txt"), "corrupted!").unwrap();
+    fs::write(mirror.join("extra.txt"), "local-only").unwrap();
+    let bad = share
+        .command(local.path(), "verify", &["mirror", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(6));
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["mismatched"][0], "alpha.txt");
+    assert_eq!(bad_json["extra_local"][0], "extra.txt");
+    drop(share);
+
+    // 5. `jalantol serve --max-downloads 2` serves 2 full downloads then exits cleanly.
+    let mut cap = Command::new(BIN)
+        .env("JALANTOL_TOKEN", KEY)
+        .env("JALANTOL_STATE_DIR", state())
+        .args(["serve", "--port", "0", "--max-downloads", "2"])
+        .arg(host.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out_reader = BufReader::new(cap.stdout.take().unwrap());
+    let mut cap_url = String::new();
+    let mut line = String::new();
+    while out_reader.read_line(&mut line).unwrap() > 0 {
+        if let Some(u) = line.strip_prefix("Open: ") {
+            cap_url = u.trim().trim_end_matches('/').to_owned();
+        }
+        if line.starts_with("Press Ctrl") {
+            break;
+        }
+        line.clear();
+    }
+    assert!(!cap_url.is_empty());
+    assert_eq!(
+        c.get(format!("{cap_url}/file?path=alpha.txt"))
+            .bearer_auth(KEY)
+            .send()
+            .unwrap()
+            .text()
+            .unwrap(),
+        "v2-updated"
+    );
+    let st1: serde_json::Value = c
+        .get(format!("{cap_url}/stats"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(st1["max_downloads"].as_u64(), Some(2));
+    assert_eq!(st1["downloads_remaining"].as_u64(), Some(1));
+    let page1: serde_json::Value = c
+        .get(format!("{cap_url}/list?limit=50&offset=0"))
+        .bearer_auth(KEY)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(page1["max_downloads"].as_u64(), Some(2));
+    assert_eq!(page1["downloads_remaining"].as_u64(), Some(1));
+    assert!(cap.try_wait().unwrap().is_none());
+    assert_eq!(
+        c.get(format!("{cap_url}/file?path=alpha.txt"))
+            .bearer_auth(KEY)
+            .send()
+            .unwrap()
+            .text()
+            .unwrap(),
+        "v2-updated"
+    );
+    let waited = Instant::now();
+    let status = loop {
+        if let Some(st) = cap.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            waited.elapsed() < Duration::from_secs(10),
+            "serve --max-downloads 2 did not exit after 2 downloads"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
 }

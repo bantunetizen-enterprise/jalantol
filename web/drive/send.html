@@ -32,7 +32,8 @@
 <small id="driveNote" hidden>Drive backup covers only the folder chosen in Jalantol. This selection is outside it.</small>
 <div id="syncForm" hidden><label for="syncHost">Copy new files to</label><select id="syncHost"></select>
 <label for="syncEvery">Every</label><select id="syncEvery"><option value="15m">15 minutes</option><option value="1h" selected>hour</option><option value="1d">day</option></select>
-<button id="syncStart">Start syncing</button><small>New files are copied from here to the device. Nothing is deleted or replaced there. This runs in the background, also when Jalantol is closed.</small></div>
+<button id="syncStart">Start syncing</button><small>New files are copied from here to the device. Nothing is deleted or replaced there. This runs in the background, also when Jalantol is closed.</small>
+<button id="synced" hidden>See synced folders</button></div>
 <pre id="output" hidden></pre></details>
 </section>
 <p id="message" role="alert"></p>
@@ -40,4 +41,4 @@
 <h2 id="transfersTitle">Transfers</h2><div id="jobs"></div></section>
 <footer><label class="check"><input type="checkbox" id="menu">Show “Send to Jalantol” when I right-click a file</label><small id="menuNote"></small></footer>
 </main>
-<script src="lang.js"></script><script src="send.js"></script></body></html>
+<script src="theme.js"></script><script src="lang-drive.js"></script><script src="lang.js"></script><script src="send.js"></script></body></html>

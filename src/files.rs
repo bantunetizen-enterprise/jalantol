@@ -26,12 +26,22 @@ pub struct Entry {
     pub hash: Option<String>,
 }
 
+/// Files below this size are transferred many at a time.
+pub const SMALL: u64 = 256 * 1024;
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct Listing {
     #[serde(default)]
     pub share_id: Option<String>,
+    /// The share's identity on its computer: the host's own ID mixed with
+    /// the folder, so two computers sharing the same path differ. Two-way
+    /// history is kept under it. Hosts before 0.8.5 send only `share_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_uid: Option<String>,
     pub folder: String,
     pub write: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_only: bool,
     pub entries: Vec<Entry>,
     pub skipped: usize,
     /// Files that vanished, were locked or kept changing while they were scanned.
@@ -78,6 +88,9 @@ pub fn validate(rel: &str) -> Result<()> {
 /// The name two paths share on a case-insensitive or normalizing file system
 /// (Windows, macOS): Unicode NFC after lowercasing.
 pub fn fold(rel: &str) -> String {
+    if rel.is_ascii() {
+        return rel.to_ascii_lowercase();
+    }
     rel.nfc().collect::<String>().to_lowercase().nfc().collect()
 }
 
@@ -217,12 +230,10 @@ pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn hash_reader(reader: &mut impl Read, hint: u64) -> io::Result<String> {
+fn hash_reader_buf(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    // One large buffer avoids thousands of small syscalls on big files.
-    let mut buf = vec![0; (hint as usize).saturating_add(1).clamp(8 * 1024, 1 << 20)];
     loop {
-        match reader.read(&mut buf) {
+        match reader.read(buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -245,6 +256,12 @@ pub fn digest_of(file: &mut impl Read) -> io::Result<Sha256> {
             Err(e) => return Err(e),
         }
     }
+}
+
+fn hash_reader(reader: &mut impl Read, hint: u64) -> io::Result<String> {
+    // One large buffer avoids thousands of small syscalls on big files.
+    let mut buf = vec![0; (hint as usize).saturating_add(1).clamp(8 * 1024, 1 << 20)];
+    hash_reader_buf(reader, &mut buf)
 }
 
 /// Lowercase hex SHA-256 of an open file from its current position.
@@ -323,7 +340,7 @@ struct CacheFile {
 /// Remembers file hashes by relative path and [`Stamp`], so unchanged files are
 /// never re-read. Optionally persisted (atomically) to a JSON file.
 pub struct HashCache {
-    entries: Mutex<HashMap<String, Cached>>,
+    entries: std::sync::RwLock<HashMap<String, Cached>>,
     file: Option<PathBuf>,
     dirty: AtomicBool,
 }
@@ -331,7 +348,7 @@ pub struct HashCache {
 impl HashCache {
     pub fn memory() -> Self {
         Self {
-            entries: Mutex::default(),
+            entries: std::sync::RwLock::default(),
             file: None,
             dirty: AtomicBool::new(false),
         }
@@ -346,7 +363,7 @@ impl HashCache {
             .map(|c| c.entries)
             .unwrap_or_default();
         Self {
-            entries: Mutex::new(entries),
+            entries: std::sync::RwLock::new(entries),
             file: Some(file),
             dirty: AtomicBool::new(false),
         }
@@ -367,18 +384,53 @@ impl HashCache {
         }
     }
 
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Best-effort removal of stale `hashes-*.json` cache files untouched longer than `max_age`.
+    pub fn sweep_stale_caches(max_age: Duration) {
+        let Some(dir) = std::env::var_os("JALANTOL_CACHE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::cache_dir().map(|d| d.join("jalantol")))
+        else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !(name.starts_with("hashes-") && name.ends_with(".json")) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > max_age)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn read_map(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Cached>> {
+        self.entries.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn map(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Cached>> {
+        self.entries.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn get(&self, rel: &str, stamp: &Stamp) -> Option<String> {
-        self.map()
+        self.read_map()
             .get(rel)
             .filter(|c| c.stamp == *stamp)
             .map(|c| c.hash.clone())
     }
 
     pub fn put(&self, rel: &str, stamp: Stamp, hash: String) {
+        const MAX_ENTRIES: usize = 50_000;
         if !stamp.settled() {
             return;
         }
@@ -387,6 +439,14 @@ impl HashCache {
             .get(rel)
             .is_none_or(|c| c.stamp != stamp || c.hash != hash)
         {
+            if map.len() >= MAX_ENTRIES && !map.contains_key(rel) {
+                // Evict excess entries to bound memory on long-lived shares.
+                let drop_count = map.len() - (MAX_ENTRIES * 9 / 10);
+                let keys: Vec<String> = map.keys().take(drop_count).cloned().collect();
+                for k in keys {
+                    map.remove(&k);
+                }
+            }
             map.insert(rel.to_owned(), Cached { stamp, hash });
             self.dirty.store(true, Ordering::Release);
         }
@@ -405,6 +465,30 @@ impl HashCache {
         if map.len() != before {
             self.dirty.store(true, Ordering::Release);
         }
+    }
+
+    /// Prune entries whose path no longer exists under `source`, so long-lived
+    /// browser shares never accumulate stale paths in memory or on disk.
+    pub fn prune_missing(&self, source: &Source<'_>) {
+        let keys: Vec<String> = self.read_map().keys().cloned().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let gone: Vec<String> = keys
+            .into_iter()
+            .filter(|rel| match source {
+                Source::Confined(dir) => dir.symlink_metadata(rel).is_err(),
+                Source::Ambient => false,
+            })
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        let mut map = self.map();
+        for k in gone {
+            map.remove(&k);
+        }
+        self.dirty.store(true, Ordering::Release);
     }
 
     /// Hash `path` (known as `rel`), reusing the cached value when the file is
@@ -427,14 +511,28 @@ impl HashCache {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        let bytes = {
-            let map = self.map();
-            serde_json::to_vec(&CacheFile {
-                v: 1,
-                entries: map.clone(),
-            })?
-        };
-        durable_write(file, &bytes).inspect_err(|_| self.dirty.store(true, Ordering::Release))
+        #[derive(Serialize)]
+        struct CacheFileRef<'a> {
+            v: u32,
+            entries: &'a HashMap<String, Cached>,
+        }
+        let res = (|| -> Result<()> {
+            let mut tmp = stage(file)?;
+            {
+                let map = self.read_map();
+                let mut writer = io::BufWriter::with_capacity(64 * 1024, tmp.as_file_mut());
+                serde_json::to_writer(
+                    &mut writer,
+                    &CacheFileRef {
+                        v: 1,
+                        entries: &map,
+                    },
+                )?;
+                writer.flush()?;
+            }
+            commit(tmp, file, None)
+        })();
+        res.inspect_err(|_| self.dirty.store(true, Ordering::Release))
     }
 }
 
@@ -527,10 +625,37 @@ impl Source<'_> {
         })
     }
 
-    fn info(&self, root: &Path, rel: &str) -> io::Result<Info> {
+    /// Hash `rel` reusing `buf` and make sure it did not change while read.
+    fn hash_stable_with_buf(
+        &self,
+        root: &Path,
+        rel: &str,
+        buf: &mut [u8],
+    ) -> Result<(String, Stamp)> {
         match self {
-            Self::Ambient => root.join(rel).symlink_metadata().map(|m| Info::of(&m)),
-            Self::Confined(dir) => dir.symlink_metadata(rel).map(|m| Info::of(&m)),
+            Self::Ambient => {
+                let path = root.join(rel);
+                for _ in 0..2 {
+                    let before = Stamp::of_path(&path)?;
+                    let mut file = File::open(&path)?;
+                    let hash = hash_reader_buf(&mut file, buf)?;
+                    if Stamp::of_path(&path)? == before {
+                        return Ok((hash, before));
+                    }
+                }
+                bail!("file kept changing while it was read")
+            }
+            Self::Confined(dir) => {
+                for _ in 0..2 {
+                    let before = Stamp::of(&dir.symlink_metadata(rel)?);
+                    let mut file = dir.open(rel)?.into_std();
+                    let hash = hash_reader_buf(&mut file, buf)?;
+                    if Stamp::of(&dir.symlink_metadata(rel)?) == before {
+                        return Ok((hash, before));
+                    }
+                }
+                bail!("file kept changing while it was read")
+            }
         }
     }
 
@@ -556,8 +681,8 @@ fn hash_jobs(
     jobs: &[String],
     cache: Option<&HashCache>,
 ) -> Vec<Result<(String, Stamp)>> {
-    let work = |rel: &String| {
-        let (hash, stamp) = source.hash_stable(root, rel)?;
+    let work = |rel: &String, buf: &mut [u8]| {
+        let (hash, stamp) = source.hash_stable_with_buf(root, rel, buf)?;
         if let Some(cache) = cache {
             cache.put(rel, stamp, hash.clone());
         }
@@ -568,7 +693,8 @@ fn hash_jobs(
         .clamp(1, 8)
         .min(jobs.len());
     if workers <= 1 {
-        return jobs.iter().map(work).collect();
+        let mut buf = vec![0u8; 256 * 1024];
+        return jobs.iter().map(|rel| work(rel, &mut buf)).collect();
     }
     let next = AtomicUsize::new(0);
     let mut results: Vec<Option<Result<(String, Stamp)>>> = (0..jobs.len()).map(|_| None).collect();
@@ -576,11 +702,14 @@ fn hash_jobs(
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
+                    // One reusable 256 KiB buffer per worker avoids thousands
+                    // of per-file heap allocations on large sync scans.
+                    let mut buf = vec![0u8; 256 * 1024];
                     let mut done = vec![];
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(job) = jobs.get(i) else { break };
-                        done.push((i, work(job)));
+                        done.push((i, work(job, &mut buf)));
                     }
                     done
                 })
@@ -610,6 +739,152 @@ fn modified_secs(m: &impl Meta) -> Option<u64> {
         .map(|duration| duration.as_secs())
 }
 
+/// Common OS metadata and dev build-artifact patterns skipped by `--exclude-junk`.
+pub const JUNK_PATTERNS: &[&str] = &[
+    "Thumbs.db",
+    "desktop.ini",
+    "node_modules/",
+    "target/",
+    "__pycache__/",
+    "*.tmp",
+    "*.part",
+    "*.swp",
+];
+
+#[derive(Clone, Debug, Default)]
+struct IgnoreRule {
+    pattern: String,
+    dir_only: bool,
+    has_slash: bool,
+    case_insensitive: bool,
+}
+
+/// Path exclusion rules loaded from `.jalantolignore`, `--exclude`, and `--exclude-junk`.
+#[derive(Clone, Debug, Default)]
+pub struct IgnoreRules {
+    rules: Vec<IgnoreRule>,
+}
+
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+impl IgnoreRules {
+    pub fn load(root: &Path, extra: &[String], exclude_junk: bool) -> Self {
+        let mut out = Self::default();
+        if let Ok(file) = File::open(root.join(".jalantolignore")) {
+            let mut raw = String::new();
+            if file.take(256 * 1024).read_to_string(&mut raw).is_ok() {
+                for line in raw.strip_prefix('\u{FEFF}').unwrap_or(&raw).lines() {
+                    out.push(line);
+                }
+            }
+        }
+        for pat in extra {
+            out.push(pat);
+        }
+        if exclude_junk {
+            for pat in JUNK_PATTERNS {
+                out.push(pat);
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    fn push(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        let dir_only = normalized.ends_with('/');
+        let core = normalized.trim_start_matches('/').trim_end_matches('/');
+        if core.is_empty() {
+            return;
+        }
+        let has_slash = core.contains('/');
+        // Windows metadata filenames vary in case across drives.
+        let case_insensitive = matches!(
+            core.to_ascii_lowercase().as_str(),
+            "thumbs.db" | "desktop.ini"
+        );
+        let pattern = if case_insensitive {
+            core.to_ascii_lowercase()
+        } else {
+            core.to_owned()
+        };
+        self.rules.push(IgnoreRule {
+            pattern,
+            dir_only,
+            has_slash,
+            case_insensitive,
+        });
+    }
+
+    pub fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        for rule in &self.rules {
+            let pat = rule.pattern.as_bytes();
+            if rule.has_slash {
+                if (!rule.dir_only || is_dir) && glob_match(pat, rel.as_bytes()) {
+                    return true;
+                }
+                // Match any file inside an ignored directory prefix (with or without trailing `/`).
+                for (idx, _) in rel.match_indices('/') {
+                    if glob_match(pat, &rel.as_bytes()[..idx]) {
+                        return true;
+                    }
+                }
+            } else {
+                // Segment match: a dir-only rule matches any directory segment (or this entry if dir).
+                let mut segs = rel.split('/').peekable();
+                while let Some(seg) = segs.next() {
+                    let is_last = segs.peek().is_none();
+                    if rule.dir_only && is_last && !is_dir {
+                        continue;
+                    }
+                    let matched = if rule.case_insensitive {
+                        glob_match(pat, seg.to_ascii_lowercase().as_bytes())
+                    } else {
+                        glob_match(pat, seg.as_bytes())
+                    };
+                    if matched {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Like [`list`], but recursive listings reuse and update `cache`, hash misses in
 /// parallel and report files that disappear or cannot be read in `unreadable`
 /// instead of failing the whole scan.
@@ -620,7 +895,38 @@ pub fn list_cached(
     write: bool,
     cache: Option<&HashCache>,
 ) -> Result<Listing> {
-    list_from(&Source::Ambient, root, sub, recursive, write, cache)
+    list_from_filtered(
+        &Source::Ambient,
+        root,
+        sub,
+        recursive,
+        write,
+        cache,
+        None,
+        true,
+    )
+}
+
+/// Like [`list_cached`], skipping any directory or file matching `ignore`
+/// before recursing or hashing.
+pub fn list_cached_filtered(
+    root: &Path,
+    sub: &str,
+    recursive: bool,
+    write: bool,
+    cache: Option<&HashCache>,
+    ignore: Option<&IgnoreRules>,
+) -> Result<Listing> {
+    list_from_filtered(
+        &Source::Ambient,
+        root,
+        sub,
+        recursive,
+        write,
+        cache,
+        ignore,
+        true,
+    )
 }
 
 /// [`list_cached`] reading through `source`; `root` names the listed folder.
@@ -631,6 +937,31 @@ pub fn list_from(
     recursive: bool,
     write: bool,
     cache: Option<&HashCache>,
+) -> Result<Listing> {
+    list_from_filtered(source, root, sub, recursive, write, cache, None, true)
+}
+
+/// Like [`list_from`] without computing SHA-256 digests on recursive walks (used by `jalantol ls -r`).
+pub fn list_from_unhashed(
+    source: &Source,
+    root: &Path,
+    sub: &str,
+    recursive: bool,
+    write: bool,
+) -> Result<Listing> {
+    list_from_filtered(source, root, sub, recursive, write, None, None, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_from_filtered(
+    source: &Source,
+    root: &Path,
+    sub: &str,
+    recursive: bool,
+    write: bool,
+    cache: Option<&HashCache>,
+    ignore: Option<&IgnoreRules>,
+    compute_hashes: bool,
 ) -> Result<Listing> {
     let mut entries = vec![];
     let mut skipped = 0;
@@ -653,9 +984,9 @@ pub fn list_from(
                 continue;
             };
             if !portable(&name) {
-                // Jalantol's own hash caches, locks and partial files are not
-                // the user's: they are never listed and not worth a warning.
-                if !name.starts_with(".jalantol-") {
+                // Jalantol's own hash caches, locks, partial files and ignore file are not
+                // user content: they are never listed and not worth a warning.
+                if !name.starts_with(".jalantol-") && name != ".jalantolignore" {
                     skipped += 1;
                 }
                 continue;
@@ -674,11 +1005,14 @@ pub fn list_from(
                 continue;
             }
             let dir = m.folder;
+            if ignore.is_some_and(|rules| rules.is_ignored(&path, dir)) {
+                continue;
+            }
             if recursive && dir {
                 folders.push(path);
                 continue;
             }
-            let hash = if recursive {
+            let hash = if recursive && compute_hashes {
                 let hit = cache.and_then(|c| c.get(&path, &m.stamp));
                 if hit.is_none() {
                     misses.push((entries.len(), path.clone()));
@@ -705,8 +1039,8 @@ pub fn list_from(
                     let entry = &mut entries[*index];
                     entry.hash = Some(hash);
                     entry.size = stamp.size;
-                    if let Ok(m) = source.info(root, rel) {
-                        entry.modified = m.modified;
+                    if stamp.mtime > 0 {
+                        entry.modified = Some((stamp.mtime / 1_000_000_000) as u64);
                     }
                 }
                 Err(_) => {
@@ -726,6 +1060,7 @@ pub fn list_from(
     if let Some(cache) = cache
         && recursive
         && sub.is_empty()
+        && ignore.is_none()
     {
         let mut seen: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
         // Keep hashes of files that were only temporarily unreadable.
@@ -738,8 +1073,10 @@ pub fn list_from(
         share_id: Some(hex::encode(Sha256::digest(
             root.as_os_str().as_encoded_bytes(),
         ))),
+        share_uid: None,
         folder: source.folder_name(root),
         write,
+        drop_only: false,
         entries,
         skipped,
         unreadable,
@@ -790,18 +1127,28 @@ pub fn merkle<'a>(
     for dir in dirs {
         let mut hasher = Sha256::new();
         for (name, child) in &children[dir] {
-            let (kind, hash) = match child {
-                Child::File(hash) => ("f", (*hash).to_owned()),
-                Child::Dir => {
-                    let path = if dir.is_empty() {
-                        (*name).to_owned()
-                    } else {
-                        format!("{dir}/{name}")
-                    };
-                    ("d", out.get(&path).cloned().unwrap_or_default())
+            match child {
+                Child::File(hash) => {
+                    hasher.update(b"f\0");
+                    hasher.update(name.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(hash.as_bytes());
+                    hasher.update(b"\n");
                 }
-            };
-            hasher.update(format!("{kind}\0{name}\0{hash}\n"));
+                Child::Dir => {
+                    let hash = if dir.is_empty() {
+                        out.get(*name).map_or("", String::as_str)
+                    } else {
+                        let path = format!("{dir}/{name}");
+                        out.get(&path).map_or("", String::as_str)
+                    };
+                    hasher.update(b"d\0");
+                    hasher.update(name.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(hash.as_bytes());
+                    hasher.update(b"\n");
+                }
+            }
         }
         out.insert(dir.to_owned(), hex::encode(hasher.finalize()));
     }
@@ -853,6 +1200,28 @@ pub fn stage(dest: &Path) -> Result<NamedTempFile> {
     Ok(tempfile::Builder::new()
         .prefix(".jalantol-")
         .tempfile_in(dir)?)
+}
+
+/// A staging file for a file people will open as their own, such as a
+/// download: created with the usual permissions (0666 less the umask, often
+/// 0644). Other staging files hold state, keys and catalogs, and stay private
+/// to this account (0600).
+pub fn stage_content(dest: &Path) -> Result<NamedTempFile> {
+    let dir = dest.parent().unwrap_or(Path::new(""));
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    fs::create_dir_all(dir)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".jalantol-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    Ok(builder.tempfile_in(dir)?)
 }
 
 /// Treat an existing staging file (such as a completed `.part`) as a temp file
@@ -964,6 +1333,11 @@ pub fn commit_new(tmp: NamedTempFile, dest: &Path) -> Result<()> {
 /// Replace `dest`, but only if it still has the identity it had when its old
 /// content was verified.
 pub fn commit_over(tmp: NamedTempFile, dest: &Path, expected: &Stamp) -> Result<()> {
+    // The new content keeps the old file's permissions, as an edit would.
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(dest) {
+        let _ = tmp.as_file().set_permissions(meta.permissions());
+    }
     tmp.as_file().sync_all()?;
     persist(tmp, dest, Some(expected))?;
     sync_parent(dest)
@@ -1036,12 +1410,6 @@ impl Staged {
         self.file
             .as_ref()
             .expect("staging file is open until commit")
-    }
-
-    pub fn reopen(&self) -> io::Result<File> {
-        let mut options = cap_std::fs::OpenOptions::new();
-        options.read(true).write(true);
-        Ok(self.dir.open_with(&self.name, &options)?.into_std())
     }
 
     pub fn hash(&self) -> Result<String> {
@@ -1117,6 +1485,11 @@ impl Anchor {
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         Ok(self.dir.open_with(name, &options)?.into_std())
+    }
+
+    /// Removes a sibling staging/part file confined to this anchor's directory.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        self.dir.remove_file(name)
     }
 
     pub fn stage(&self) -> io::Result<Staged> {
@@ -1300,6 +1673,139 @@ pub fn mark_received(path: &Path) {
     let _ = path;
 }
 
+/// Where `sync --two-way --delete` moves the files it removes: a folder in
+/// the share or the synced folder, by date. Its name starts with a dot, so it
+/// is never listed or synced; empty it when you no longer need what is in it.
+pub const TRASH: &str = ".jalantol-trash";
+
+/// Days a removed file stays in the trash before it is emptied on its own.
+pub const TRASH_DAYS: i64 = 30;
+
+/// True when the trash's day folder `day` (`YYYY-MM-DD`) is at least `days`
+/// old. Other names in the trash are never touched.
+pub fn trash_expired(day: &str, days: i64) -> bool {
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .is_ok_and(|d| (chrono::Local::now().date_naive() - d).num_days() >= days)
+}
+
+/// Removes the day folders of `root`'s trash that are `days` old or older
+/// (all of them with 0). Returns how many it removed.
+pub fn empty_trash_ambient(root: &Path, days: i64) -> Result<usize> {
+    let trash = root.join(TRASH);
+    let Ok(entries) = fs::read_dir(&trash) else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type()?;
+        if kind.is_dir() && trash_expired(&name, days) {
+            fs::remove_dir_all(entry.path())?;
+            removed += 1;
+        }
+    }
+    if fs::read_dir(&trash).is_ok_and(|mut e| e.next().is_none()) {
+        let _ = fs::remove_dir(&trash);
+    }
+    Ok(removed)
+}
+
+/// [`empty_trash_ambient`] for a share, through its directory capability.
+pub fn empty_trash_confined(root: &cap_std::fs::Dir, days: i64) -> usize {
+    let Ok(entries) = root.read_dir(TRASH) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir
+            && trash_expired(&name, days)
+            && root.remove_dir_all(format!("{TRASH}/{name}")).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if root
+        .read_dir(TRASH)
+        .ok()
+        .is_some_and(|mut it| it.next().is_none())
+    {
+        let _ = root.remove_dir(TRASH);
+    }
+    removed
+}
+
+/// `TRASH/YYYY-MM-DD/rel` for a file removed today, numbered like
+/// `name (2).ext` when `taken` says that place is already used.
+pub fn trash_rel(rel: &str, taken: impl Fn(&str) -> bool) -> String {
+    let day = chrono::Local::now().format("%Y-%m-%d");
+    let first = format!("{TRASH}/{day}/{rel}");
+    if !taken(&first) {
+        return first;
+    }
+    let (dir, name) = first.rsplit_once('/').expect("trash paths have folders");
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    (2..)
+        .map(|n| format!("{dir}/{stem} ({n}){ext}"))
+        .find(|p| !taken(p))
+        .expect("a free name")
+}
+
+/// Moves `rel` of the local folder `root` into its trash, if the file still
+/// has the identity `expected` (checked just before the move). Returns where
+/// it went, relative to `root`.
+pub fn trash_ambient(root: &Path, rel: &str, expected: &Stamp) -> Result<String> {
+    let from = resolve(root, rel)?;
+    let to_rel = trash_rel(rel, |p| root.join(p).symlink_metadata().is_ok());
+    let to = root.join(&to_rel);
+    fs::create_dir_all(to.parent().expect("trash paths have folders"))?;
+    match Stamp::of_path(&from) {
+        Ok(now) if now == *expected => {}
+        _ => bail!(CommitError::Changed),
+    }
+    if let Err(e) = fs::rename(&from, &to) {
+        if busy(&e) {
+            bail!(CommitError::Busy);
+        }
+        return Err(e.into());
+    }
+    sync_parent(&from)?;
+    sync_parent(&to)?;
+    Ok(to_rel)
+}
+
+impl Anchor {
+    /// Moves this file into the trash of the share whose folder is `root`,
+    /// if it still has the identity `expected`. Everything runs through the
+    /// share's directory capability, so a link cannot redirect the move.
+    pub fn trash(&self, root: &cap_std::fs::Dir, rel: &str, expected: &Stamp) -> Result<String> {
+        let to_rel = trash_rel(rel, |p| root.symlink_metadata(p).is_ok());
+        let (parent, name) = to_rel.rsplit_once('/').expect("trash paths have folders");
+        root.create_dir_all(parent)?;
+        let into = root.open_dir(parent)?;
+        match self.stamp() {
+            Ok(now) if now == *expected => {}
+            _ => bail!(CommitError::Changed),
+        }
+        if let Err(e) = self.dir.rename(&self.name, &into, name) {
+            if busy(&e) {
+                bail!(CommitError::Busy);
+            }
+            return Err(e.into());
+        }
+        #[cfg(unix)]
+        {
+            let _ = sync_folder(&self.dir);
+            let _ = sync_folder(&into);
+        }
+        Ok(to_rel)
+    }
+}
+
 /// Atomically and durably replace `dest` with `bytes`.
 pub fn durable_write(dest: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = stage(dest)?;
@@ -1374,6 +1880,18 @@ const PART_MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
 /// Best-effort removal of abandoned staging files older than `max_age` (part
 /// files: [`PART_MAX_AGE`]), within a time budget. Returns how many were removed.
 pub fn sweep_temps(source: &Source, root: &Path, max_age: Duration, budget: Duration) -> usize {
+    sweep_temps_filtered(source, root, max_age, budget, None)
+}
+
+/// Like [`sweep_temps`], but skips directories matched by `ignore` so sync does
+/// not descend into `node_modules/`, `target/`, etc.
+pub fn sweep_temps_filtered(
+    source: &Source,
+    root: &Path,
+    max_age: Duration,
+    budget: Duration,
+    ignore: Option<&IgnoreRules>,
+) -> usize {
     let start = Instant::now();
     let mut removed = 0;
     let mut folders = vec![String::new()];
@@ -1394,8 +1912,19 @@ pub fn sweep_temps(source: &Source, root: &Path, max_age: Duration, budget: Dura
                     .flatten()
                     .filter_map(|item| {
                         let name = item.file_name().into_string().ok()?;
+                        let ft = item.file_type().ok()?;
+                        if ft.is_symlink() {
+                            return None;
+                        }
+                        if ft.is_dir() {
+                            let m = item.metadata().ok()?;
+                            return Some((name, regular(&m), true, None));
+                        }
+                        if !(is_temp_name(&name) || name == ".jalantol-sync.lock") {
+                            return None;
+                        }
                         let m = item.metadata().ok()?;
-                        Some((name, regular(&m), m.is_dir(), age(m.modified())))
+                        Some((name, regular(&m), false, age(m.modified())))
                     })
                     .collect()
             }
@@ -1410,8 +1939,19 @@ pub fn sweep_temps(source: &Source, root: &Path, max_age: Duration, budget: Dura
                     .flatten()
                     .filter_map(|item| {
                         let name = item.file_name().into_string().ok()?;
+                        let ft = item.file_type().ok()?;
+                        if ft.is_symlink() {
+                            return None;
+                        }
+                        if ft.is_dir() {
+                            let m = item.metadata().ok()?;
+                            return Some((name, regular(&m), true, None));
+                        }
+                        if !(is_temp_name(&name) || name == ".jalantol-sync.lock") {
+                            return None;
+                        }
                         let m = item.metadata().ok()?;
-                        Some((name, regular(&m), m.is_dir(), age(m.mtime())))
+                        Some((name, regular(&m), false, age(m.mtime())))
                     })
                     .collect()
             }
@@ -1435,10 +1975,10 @@ pub fn sweep_temps(source: &Source, root: &Path, max_age: Duration, budget: Dura
                 format!("{dir}/{name}")
             };
             if is_dir {
-                if portable(&name) {
+                if portable(&name) && !ignore.is_some_and(|r| r.is_ignored(&rel, true)) {
                     folders.push(rel);
                 }
-            } else if is_temp_name(&name)
+            } else if (is_temp_name(&name) || name == ".jalantol-sync.lock")
                 && old
                 && !Live::held(&name)
                 && remove_unused(source, root, &rel)
@@ -1513,13 +2053,13 @@ pub fn chunks(path: &Path) -> Result<(Chunks, Stamp)> {
     Ok((chunks, before))
 }
 
-/// Read exactly `len` bytes at `offset`.
-pub fn read_at(file: &mut File, offset: u64, len: u64) -> Result<Vec<u8>> {
+/// Read exactly `len` bytes at `offset` into a reusable buffer `buf`.
+pub fn read_at_into(file: &mut File, offset: u64, len: u64, buf: &mut Vec<u8>) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0; usize::try_from(len).context("chunk too large")?];
-    file.read_exact(&mut buf)?;
-    Ok(buf)
+    buf.resize(usize::try_from(len).context("chunk too large")?, 0);
+    file.read_exact(buf)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1994,6 +2534,51 @@ mod tests {
             .map(|c| c.len)
             .sum();
         assert!(reused > data.len() as u64 * 2 / 3, "reused {reused}");
+        Ok(())
+    }
+
+    #[test]
+    fn ignore_rules_filter_junk_globs_and_jalantolignore() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        fs::write(
+            d.path().join(".jalantolignore"),
+            "\u{FEFF}*.log\n# comment\nbuild/\ndocs/drafts\ndocs/draft-*.md\n",
+        )?;
+        fs::create_dir_all(d.path().join("node_modules/pkg"))?;
+        fs::create_dir_all(d.path().join("build"))?;
+        fs::create_dir_all(d.path().join("docs/drafts"))?;
+        fs::write(d.path().join("keep.txt"), "ok")?;
+        fs::write(d.path().join("debug.log"), "skip")?;
+        fs::write(d.path().join("thumbs.db"), "skip")?;
+        fs::write(d.path().join("node_modules/pkg/index.js"), "skip")?;
+        fs::write(d.path().join("build/out.bin"), "skip")?;
+        fs::write(d.path().join("docs/drafts/wip.md"), "skip")?;
+        fs::write(d.path().join("docs/draft-1.md"), "skip")?;
+        fs::write(d.path().join("docs/final.md"), "ok")?;
+        fs::write(d.path().join("extra.bak"), "skip")?;
+
+        let rules = IgnoreRules::load(d.path(), &["*.bak".into()], true);
+        assert!(rules.is_ignored("debug.log", false));
+        assert!(rules.is_ignored("Thumbs.db", false));
+        assert!(rules.is_ignored("thumbs.db", false));
+        assert!(rules.is_ignored("node_modules", true));
+        assert!(rules.is_ignored("node_modules/pkg/index.js", false));
+        assert!(rules.is_ignored("build", true));
+        assert!(rules.is_ignored("build/out.bin", false));
+        assert!(rules.is_ignored("docs/drafts", true));
+        assert!(rules.is_ignored("docs/drafts/wip.md", false));
+        assert!(rules.is_ignored("docs/draft-1.md", false));
+        assert!(rules.is_ignored("extra.bak", false));
+        assert!(!rules.is_ignored("keep.txt", false));
+        assert!(!rules.is_ignored("docs/final.md", false));
+
+        let root = d.path().canonicalize()?;
+        let listing = list_cached_filtered(&root, "", true, true, None, Some(&rules))?;
+        let mut names: Vec<_> = listing.entries.iter().map(|e| e.path.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["docs/final.md", "keep.txt"]);
+        // `.jalantolignore` must not be counted as an unexpected skipped hidden entry.
+        assert_eq!(listing.skipped, 0);
         Ok(())
     }
 }

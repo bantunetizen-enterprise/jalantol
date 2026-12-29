@@ -96,15 +96,22 @@ fn power_hold(p: &Prefs) -> Option<&'static str> {
     }
     #[cfg(target_os = "macos")]
     {
-        if p.battery
+        static CACHE: Mutex<Option<(Instant, Option<&'static str>)>> = Mutex::new(None);
+        if let Some((at, reason)) = *CACHE.lock().unwrap()
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return reason.filter(|r| {
+                (p.battery && *r == "On battery") || (p.metered && *r == "Metered connection")
+            });
+        }
+        let reason = if p.battery
             && crate::child::command("pmset")
                 .args(["-g", "batt"])
                 .output()
                 .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("Battery Power"))
         {
-            return Some("On battery");
-        }
-        if p.metered
+            Some("On battery")
+        } else if p.metered
             && crate::child::command("scutil")
                 .arg("--nwi")
                 .output()
@@ -114,7 +121,13 @@ fn power_hold(p: &Prefs) -> Option<&'static str> {
                         .contains("expensive")
                 })
         {
-            return Some("Metered connection");
+            Some("Metered connection")
+        } else {
+            None
+        };
+        *CACHE.lock().unwrap() = Some((Instant::now(), reason));
+        if reason.is_some() {
+            return reason;
         }
     }
     #[cfg(target_os = "linux")]
@@ -131,18 +144,28 @@ fn power_hold(p: &Prefs) -> Option<&'static str> {
         {
             return Some("On battery");
         }
-        if p.metered
-            && crate::child::command("nmcli")
-                .args(["-g", "GENERAL.METERED", "device", "show"])
-                .env("LC_ALL", "C")
-                .output()
-                .is_ok_and(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .any(|s| s.starts_with("yes"))
-                })
-        {
-            return Some("Metered connection");
+        if p.metered {
+            static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+            let is_metered = if let Some((at, v)) = *CACHE.lock().unwrap()
+                && at.elapsed() < Duration::from_secs(60)
+            {
+                v
+            } else {
+                let v = crate::child::command("nmcli")
+                    .args(["-g", "GENERAL.METERED", "device", "show"])
+                    .env("LC_ALL", "C")
+                    .output()
+                    .is_ok_and(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .any(|s| s.starts_with("yes"))
+                    });
+                *CACHE.lock().unwrap() = Some((Instant::now(), v));
+                v
+            };
+            if is_metered {
+                return Some("Metered connection");
+            }
         }
     }
     None
@@ -206,19 +229,24 @@ impl Hub {
         Ok(json!({"dirs":dirs,"files":files,"more":count>offset+250}))
     }
     pub(super) fn last_copy(&self, path: &str, dest: &str) -> Result<Option<(i64, Job)>> {
-        let data:Option<(i64,String)>=self.db().prepare_cached("SELECT id,data FROM (SELECT id,data FROM jobs WHERE json_extract(data,'$.path')=? AND json_extract(data,'$.dest')=? AND state IN ('done','restoring') ORDER BY id DESC LIMIT 1) WHERE id NOT IN (SELECT job FROM invalid)")?.query_row(params![path,dest],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let db = self.reader()?;
+        let data: Option<(i64, String)> = db
+            .prepare_cached(
+                "SELECT id,data FROM (SELECT id,data FROM jobs WHERE j_path=? AND j_dest=? AND state IN ('done','restoring') ORDER BY id DESC LIMIT 1) WHERE id NOT IN (SELECT job FROM invalid)",
+            )?
+            .query_row(params![path, dest], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
         Ok(data
             .map(|(id, s)| serde_json::from_str(&s).map(|j| (id, j)))
             .transpose()?)
     }
     pub(super) fn busy(&self, path: &str, dest: &str) -> Result<bool> {
-        Ok(self.db().query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs
-            WHERE json_extract(data,'$.path')=? AND json_extract(data,'$.dest')=?
-            AND state NOT IN ('done','restoring','cancelled'))",
-            params![path, dest],
-            |r| r.get(0),
-        )?)
+        let db = self.reader()?;
+        Ok(db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE j_path=? AND j_dest=? AND state NOT IN ('done','restoring','cancelled'))",
+            )?
+            .query_row(params![path, dest], |r| r.get(0))?)
     }
     pub fn scan(
         &self,
@@ -365,13 +393,11 @@ impl Hub {
                     );
                     id
                 } else {
-                    let busy: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM jobs
-                    WHERE json_extract(data,'$.path')=? AND json_extract(data,'$.dest')=?
-                    AND id>? AND state!='cancelled')",
-                        params![job.path, dest, watermark],
-                        |r| r.get(0),
-                    )?;
+                    let busy: bool = tx
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM jobs WHERE j_path=? AND j_dest=? AND id>? AND state!='cancelled')",
+                        )?
+                        .query_row(params![job.path, dest, watermark], |r| r.get(0))?;
                     ensure!(!busy, "queue changed. Preview again");
                     tx.prepare_cached("INSERT INTO jobs(data,state) VALUES (?,'queued')")?
                         .execute([serde_json::to_string(&job)?])?;
@@ -419,8 +445,40 @@ impl Hub {
     }
     pub fn schedule(&self, id: i64, delete: bool) -> Result<()> {
         if delete {
+            let pair = self
+                .db()
+                .query_row("SELECT source,dest FROM schedules WHERE id=?", [id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?;
             self.db()
                 .execute("DELETE FROM schedules WHERE id=?", [id])?;
+            // Nothing will retry a removed schedule's held upload or pending dirty watch set.
+            if let Some((source, dest)) = pair {
+                self.runtime
+                    .dirty
+                    .lock()
+                    .unwrap()
+                    .remove(&(source.clone(), dest.clone()));
+                self.release(&source, &dest)?;
+                let still_scheduled: bool = self
+                    .db()
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM schedules WHERE source=? AND dest=?)",
+                        params![source, dest],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if !still_scheduled {
+                    let pair_key = json!([source, dest]);
+                    for prefix in ["audit:", "walk:audit:", "guard_mode:"] {
+                        let _ = self.db().execute(
+                            "DELETE FROM meta WHERE k=?",
+                            [format!("{prefix}{pair_key}")],
+                        );
+                    }
+                }
+            }
         } else {
             self.db()
                 .execute("UPDATE schedules SET next=? WHERE id=?", params![now(), id])?;
@@ -502,6 +560,9 @@ impl Hub {
                 db.query_row("SELECT data FROM jobs WHERE id=?", [id], |r| r.get(0))?;
             let job: Job = serde_json::from_str(&data)?;
             job.discard_parts(self);
+        }
+        if matches!(op, "resume" | "priority") {
+            self.wake_workers();
         }
         self.changed();
         Ok(())
@@ -701,7 +762,7 @@ impl Hub {
     }
     /// Time until the earliest queued job becomes due.
     fn next_due(&self) -> Result<Duration> {
-        let next: Option<i64> = self.db().query_row(
+        let next: Option<i64> = self.reader()?.query_row(
             "SELECT min(next) FROM jobs WHERE state='queued' AND hold=0",
             [],
             |r| r.get(0),
@@ -714,11 +775,14 @@ impl Hub {
     }
     /// A small, recent, verified file for the monthly restore canary.
     pub(super) fn canary_job(&self) -> Result<Option<i64>> {
-        Ok(self.db().query_row(
-            "SELECT id FROM jobs WHERE state='done' AND json_extract(data,'$.size')<=67108864 ORDER BY random() LIMIT 1",
-            [],
-            |r| r.get::<_, i64>(0),
-        ).optional()?)
+        let db = self.reader()?;
+        Ok(db
+            .query_row(
+                "SELECT id FROM (SELECT id FROM jobs WHERE state='done' AND json_extract(data,'$.size')<=67108864 ORDER BY id DESC LIMIT 256) ORDER BY random() LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?)
     }
     /// Stops new uploads, lets running ones reach a checkpoint, and leaves a
     /// clean, checkpointed catalog behind.
@@ -726,16 +790,30 @@ impl Hub {
         self.runtime
             .stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Remove the bridge secret immediately so a forced kill on a slow uplink
+        // can never leave a live secret file behind.
+        let _ = fs::remove_file(self.dir.join("baper-agent.json"));
         self.wake_workers();
-        let until = Instant::now() + Duration::from_secs(10);
+        if let Some(t) = self.runtime.bridge.scheduler.get() {
+            t.unpark();
+        }
+        if let Some(t) = self.runtime.bridge.receipts.get() {
+            t.unpark();
+        }
+        // Leave a 3 s margin under desktop's 10 s STOP_GRACE for log flush and WAL checkpoint.
+        let until = Instant::now() + Duration::from_secs(7);
         while Instant::now() < until {
             let busy: i64 = self
-                .db()
-                .query_row(
-                    "SELECT count(*) FROM jobs WHERE state='uploading'",
-                    [],
-                    |r| r.get(0),
-                )
+                .reader()
+                .ok()
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT count(*) FROM jobs WHERE state IN ('uploading','restoring')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                })
                 .unwrap_or(0);
             if busy == 0 {
                 break;
@@ -743,6 +821,7 @@ impl Hub {
             thread::sleep(Duration::from_millis(200));
         }
         self.flush_log();
+        self.readers.clear();
         let _ = self.db().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     pub fn work(&self) -> Result<bool> {
@@ -900,52 +979,105 @@ impl Hub {
         use notify::Watcher;
         let h = self.clone();
         thread::spawn(move || {
-            while !h
-                .db()
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM schedules WHERE rule='watch')",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap_or(false)
-            {
-                thread::sleep(Duration::from_secs(5));
-            }
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let events = Arc::new(Mutex::new(tuning::Changes::default()));
-            let queue = events.clone();
-            let root = h.root.clone();
-            let Ok(mut w) = notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
-                let mut q = queue.lock().unwrap();
-                match r {
-                    Ok(e) if e.kind.is_access() => return,
-                    Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
-                        for path in e.paths {
-                            q.add(
-                                path.strip_prefix(&root)
-                                    .ok()
-                                    .and_then(|s| s.to_str())
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| s.replace('\\', "/")),
-                            );
-                        }
-                    }
-                    _ => q.add(None),
-                }
-                let _ = tx.try_send(());
-            }) else {
-                return;
+            let has_watch = || {
+                h.reader()
+                    .ok()
+                    .and_then(|db| {
+                        db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM schedules WHERE rule='watch')",
+                            [],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or(false)
             };
-            if w.watch(&h.root, notify::RecursiveMode::Recursive).is_err() {
-                h.log("watch", "Using five minute scans");
-                return;
-            }
-            while rx.recv().is_ok() {
-                thread::sleep(Duration::from_secs(3));
-                let _ = rx.try_recv();
-                let changes = std::mem::take(&mut *events.lock().unwrap());
-                if let Err(e) = h.wake_changes(changes) {
-                    h.log("watch", &e.to_string());
+            loop {
+                while !has_watch() {
+                    if h.runtime
+                        .stopping
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    thread::sleep(Duration::from_secs(5));
+                }
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let events = Arc::new(Mutex::new(tuning::Changes::default()));
+                let queue = events.clone();
+                let root = h.root.clone();
+                let Ok(mut w) =
+                    notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
+                        let mut q = queue.lock().unwrap();
+                        match r {
+                            Ok(e) if e.kind.is_access() => return,
+                            Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
+                                for path in e.paths {
+                                    q.add(
+                                        path.strip_prefix(&root)
+                                            .ok()
+                                            .and_then(|s| s.to_str())
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| s.replace('\\', "/")),
+                                    );
+                                }
+                            }
+                            _ => q.add(None),
+                        }
+                        let _ = tx.try_send(());
+                    })
+                else {
+                    return;
+                };
+                if w.watch(&h.root, notify::RecursiveMode::Recursive).is_err() {
+                    h.log("watch", "Using five minute scans (retrying watcher)");
+                    for _ in 0..12 {
+                        if h.runtime
+                            .stopping
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        thread::sleep(Duration::from_secs(5));
+                    }
+                    continue;
+                }
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(()) => {
+                            if h.runtime
+                                .stopping
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            thread::sleep(Duration::from_secs(3));
+                            if h.runtime
+                                .stopping
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            let _ = rx.try_recv();
+                            let changes = std::mem::take(&mut *events.lock().unwrap());
+                            if let Err(e) = h.wake_changes(changes) {
+                                h.log("watch", &e.to_string());
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if h.runtime
+                                .stopping
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            // Release the recursive OS watcher if all watch schedules were removed.
+                            if !has_watch() {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
                 }
             }
         });
@@ -967,6 +1099,12 @@ impl Hub {
         let h = self.clone();
         thread::spawn(move || {
             loop {
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 if let Err(e) = h.refresh_policy() {
                     let _ = h.set("power", "Waiting for coordinator");
                     eprintln!("Agent policy: {e}");
@@ -978,10 +1116,22 @@ impl Hub {
         thread::spawn(move || {
             let _ = h.runtime.bridge.receipts.set(thread::current());
             loop {
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 if let Err(e) = h.baper_receipts() {
                     h.log("Baper receipt", &e.to_string());
                 }
                 thread::park_timeout(Duration::from_secs(60));
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 thread::sleep(Duration::from_millis(350));
             }
         });
@@ -994,6 +1144,12 @@ impl Hub {
             let mut next_review = 0;
             let mut maintenance = 0;
             loop {
+                if h.runtime
+                    .stopping
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
                 let result = (|| -> Result<()> {
                     if refresh < now() {
                         refresh = now() + 300;
@@ -1058,6 +1214,10 @@ impl Hub {
                             .and_then(|s| s.parse::<i64>().ok())
                             .unwrap_or(0)
                             < now() - 30 * 86400
+                        && !h
+                            .runtime
+                            .audit_active
+                            .swap(true, std::sync::atomic::Ordering::AcqRel)
                     {
                         next_audit = now() + 3600;
                         let audit = h.clone();
@@ -1065,6 +1225,10 @@ impl Hub {
                             if let Err(e) = audit.audit() {
                                 audit.log("audit failed", &e.to_string());
                             }
+                            audit
+                                .runtime
+                                .audit_active
+                                .store(false, std::sync::atomic::Ordering::Release);
                         });
                     }
                     if p.monthly {

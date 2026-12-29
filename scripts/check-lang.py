@@ -1,4 +1,4 @@
-"""Every text in the translated pages has an Indonesian entry in web/drive/lang.js."""
+"""Every text in the pages has an Indonesian entry in web/drive/lang.js, or in lang-drive.js if the page loads it."""
 
 import html
 import pathlib
@@ -6,9 +6,13 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PAGES = ["web/index.html", "web/drive/send.html", "web/drive/share.html", "web/drive/setup.html"]
+PAGES = ["web/index.html", *(f"web/drive/{p}.html" for p in ("index", "send", "share", "setup", "sync"))]
 # Names, code and symbols read the same in both languages.
-SAME = re.compile(r"^(Jalantol|Google Drive|Drive|jalantol[\w. ]*|\.jtkit|[\W\d_]+)$")
+SAME = re.compile(
+    r"^(Jalantol|Google Drive( API)?|Drive|Tailscale|jalantol[\w. -]*|\.jtkit|[\W\d_]+|[A-Z]|Esc|Enter|Backspace|Ctrl\+\w"
+    r"|console\.cloud\.google\.com|APIs & .*|Credentials → .*|OAuth consent screen|Desktop app|Test user"
+    r"|\.jalantol-trash|:port|Thumbs\.db|\w+/|Ctrl K)$"
+)
 
 
 def texts(page):
@@ -22,13 +26,20 @@ def texts(page):
             yield text
 
 
+def words(name):
+    script = (ROOT / "web/drive" / name).read_text(encoding="utf-8")
+    return {k.replace('\\"', '"') for k in re.findall(r'^\s*"((?:[^"\\]|\\.)+)":', script, flags=re.M)}
+
+
 def main():
-    script = (ROOT / "web/drive/lang.js").read_text(encoding="utf-8")
-    known = {k.replace('\\"', '"') for k in re.findall(r'^\s*"((?:[^"\\]|\\.)+)":', script, flags=re.M)}
-    missing = [f"{page}: {text}" for page in PAGES for text in dict.fromkeys(texts(page)) if text not in known]
+    missing = []
+    for page in PAGES:
+        source = (ROOT / page).read_text(encoding="utf-8")
+        known = set().union(*(words(name) for name in ("lang.js", "lang-drive.js") if name + '"' in source))
+        missing += [f"{page}: {text}" for text in dict.fromkeys(texts(page)) if text not in known]
     print("\n".join(missing))
     if missing:
-        sys.exit(f"{len(missing)} texts have no Indonesian entry in web/drive/lang.js")
+        sys.exit(f"{len(missing)} texts have no Indonesian entry")
 
 
 if __name__ == "__main__":

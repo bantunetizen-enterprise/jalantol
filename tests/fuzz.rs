@@ -148,7 +148,7 @@ fn request(r: &mut Random, original: &str) -> (&'static str, String, Vec<u8>) {
     let name = path(r);
     let p = line_safe(&name);
     let new = "the original changed";
-    match r.below(9) {
+    match r.below(13) {
         0 => ("GET", format!("/file?path={p}"), vec![]),
         1 => ("GET", format!("/list?path={p}&hash=true&tree=true"), vec![]),
         2 => ("GET", format!("/chunks?path={p}"), vec![]),
@@ -189,6 +189,26 @@ fn request(r: &mut Random, original: &str) -> (&'static str, String, Vec<u8>) {
             format!("/resume?path={p}&stream={}", "ab".repeat(16)),
             vec![],
         ),
+        8 => (
+            "DELETE",
+            format!("/file?path={p}&old={}", "00".repeat(32)),
+            vec![],
+        ),
+        9 => {
+            let target = r.pick(&["/guest-link", "/media-ticket"]);
+            let body = serde_json::json!({"path": name, "ttl_secs": 60}).to_string();
+            let mut body = body.into_bytes();
+            if r.below(3) == 0 {
+                body.truncate(r.below(body.len()));
+            }
+            ("POST", target.into(), body)
+        }
+        10 => {
+            let kind = r.pick(&["g", "stream"]);
+            let ticket = r.pick(&["00", "", "%00", "..%2f"]).repeat(24);
+            ("GET", format!("/{kind}/{ticket}?inline=1"), vec![])
+        }
+        11 => ("DELETE", format!("/guest-link/{p}"), vec![]),
         7 => {
             // A streamed upload ends with its own checksum.
             let mut body = [b"hello".as_slice(), hash(b"hello").as_bytes()].concat();
@@ -224,7 +244,11 @@ fn send(address: &str, method: &str, target: &str, body: &[u8], short: bool) -> 
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     // Only the browser's forms look at it.
-    let kind = "application/x-www-form-urlencoded";
+    let kind = if matches!(target, "/guest-link" | "/media-ticket") {
+        "application/json"
+    } else {
+        "application/x-www-form-urlencoded"
+    };
     let head = format!(
         "{method} {target} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {KEY}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len() + usize::from(short)
@@ -310,8 +334,11 @@ fn damaged_requests_are_refused_and_harmless() {
         );
         assert!(!shown.contains(OUTSIDE), "left the folder: {}", what());
         assert!(!shown.starts_with("HTTP/1.1 500"), "{}", what());
+        // "/guest-link/ANYTHING" counts as one endpoint.
         let endpoint = target.split('?').next().unwrap_or_default();
-        *accepted.entry(format!("{method} {endpoint}")).or_default() +=
+        let endpoint = endpoint.trim_start_matches('/').split('/').next();
+        let endpoint = endpoint.unwrap_or_default();
+        *accepted.entry(format!("{method} /{endpoint}")).or_default() +=
             u64::from(shown.starts_with("HTTP/1.1 2"));
         sent += 1;
         // Either untouched or exactly what a valid delta makes of it.

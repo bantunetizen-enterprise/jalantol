@@ -1,5 +1,12 @@
 use super::{transfer::Job, *};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct FlagGuard<'a>(&'a AtomicBool);
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 impl Hub {
     pub fn insights(&self) -> Result<Value> {
@@ -12,10 +19,23 @@ impl Hub {
         let audit = self.config("audit_report")?;
         let checked = self.config("last_check")?;
         let audited = self.config("audit_at")?;
-        self.flush_log();
+        let flushed = self.try_flush_log();
         let db = self.reader()?;
         let mut stmt = db.prepare("SELECT at,op,detail FROM events ORDER BY id DESC LIMIT 100")?;
-        let events=stmt.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"detail":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut events=stmt.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"detail":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if !flushed {
+            let pending = self.runtime.pending_log.lock().unwrap().clone();
+            if !pending.is_empty() {
+                let mut merged: Vec<Value> = pending
+                    .into_iter()
+                    .rev()
+                    .map(|(at, op, detail)| json!({"at":at,"op":op,"detail":detail}))
+                    .collect();
+                merged.extend(events);
+                merged.truncate(100);
+                events = merged;
+            }
+        }
         let mut stmt=db.prepare("SELECT id,at,source,dest,coalesce(files,(SELECT count(*) FROM members WHERE snap=ready_snapshots.id)),coalesce(excluded,0) FROM ready_snapshots LEFT JOIN snap_summary ON snap=id ORDER BY id DESC LIMIT 40")?;
         let snaps=stmt.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,"source":r.get::<_,String>(2)?,"dest":r.get::<_,String>(3)?,"files":r.get::<_,u64>(4)?,"excluded":r.get::<_,u64>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let verified: u64 =
@@ -41,7 +61,7 @@ impl Hub {
         )
     }
     pub fn accounting(&self) -> Result<Value> {
-        let db = self.db();
+        let db = self.reader()?;
         let (ack,retry,pending):(u64,u64,u64)=db.query_row("SELECT coalesce(sum(ack),0),coalesce(sum(retry),0),coalesce(sum(pending),0) FROM ledger WHERE day=?",[day()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let mut stmt = db.prepare("SELECT day,used FROM quota ORDER BY day DESC LIMIT 30")?;
         let samples = stmt
@@ -55,9 +75,20 @@ impl Hub {
         let id = v["id"].as_i64().unwrap_or(-1);
         match v["op"].as_str().unwrap_or_default() {
             "scrub" => {
+                ensure!(
+                    !self.runtime.scrub_active.swap(true, Ordering::AcqRel),
+                    "A scrub check is already running"
+                );
                 let h = self.clone();
-                let count = h.prefs()?.scrub_files.max(1);
+                let count = match h.prefs() {
+                    Ok(p) => p.scrub_files.max(1),
+                    Err(e) => {
+                        self.runtime.scrub_active.store(false, Ordering::Release);
+                        return Err(e);
+                    }
+                };
                 std::thread::spawn(move || {
+                    let _reset = FlagGuard(&h.runtime.scrub_active);
                     if let Err(e) = h.scrub(count) {
                         h.log("scrub failed", &e.to_string())
                     }
@@ -65,8 +96,26 @@ impl Hub {
             }
             "audit" | "reconnect" => {
                 let audit = v["op"] == "audit";
+                let flag = if audit {
+                    &self.runtime.audit_active
+                } else {
+                    &self.runtime.reconnect_active
+                };
+                ensure!(
+                    !flag.swap(true, Ordering::AcqRel),
+                    if audit {
+                        "A Drive audit is already running"
+                    } else {
+                        "A Drive reconnect is already running"
+                    }
+                );
                 let h = self.clone();
                 std::thread::spawn(move || {
+                    let _reset = FlagGuard(if audit {
+                        &h.runtime.audit_active
+                    } else {
+                        &h.runtime.reconnect_active
+                    });
                     let result = if audit {
                         h.audit()
                     } else {
@@ -106,6 +155,7 @@ impl Hub {
             }
             "retry_all" => {
                 self.db().execute("UPDATE jobs SET state='queued',error='',hold=0,next=0,data=json_set(data,'$.retries',0) WHERE state='review'",[])?;
+                self.wake_workers();
             }
             "open" => {
                 let j = self.version(id)?;
@@ -150,7 +200,7 @@ impl Hub {
                 let f = scan::open_checked(&self.root, &j.path)?;
                 let m = f.metadata()?;
                 let mut hash = <sha2::Sha256 as sha2::Digest>::new();
-                std::io::copy(&mut &f, &mut hash)?;
+                transfer::hash_reader(&mut &f, &mut hash)?;
                 j.hash = hex::encode(sha2::Digest::finalize(hash));
                 j.size = m.len();
                 j.modified = queue::modified(&m);
@@ -171,6 +221,7 @@ impl Hub {
                     "INSERT INTO jobs(data,state) VALUES (?,'queued')",
                     [serde_json::to_string(&j)?],
                 )?;
+                self.wake_workers();
             }
             "manifest" => return self.snapshot_manifest(id, v["after"].as_i64().unwrap_or(0)),
             "version" => return Ok(json!(self.version(id)?)),
@@ -205,20 +256,35 @@ impl Hub {
         folder: bool,
     ) -> Result<Value> {
         let h = self.clone();
-        let run = transfer::run_name(if folder { "snapshot" } else { "file" }, id)?;
-        let first = if folder {
-            self.dispatch(&source, json!({"op":"manifest","id":id}))?
-        } else {
-            let j = self.dispatch(&source, json!({"op":"version","id":id}))?;
-            json!({"count":1,"total":j["size"],"jobs":[{"id":id,"job":j}]})
+        ensure!(
+            !self.runtime.recover_active.swap(true, Ordering::AcqRel),
+            "Another group restore is already running"
+        );
+        let prep = (|| -> Result<_> {
+            let run = transfer::run_name(if folder { "snapshot" } else { "file" }, id)?;
+            let first = if folder {
+                self.dispatch(&source, json!({"op":"manifest","id":id}))?
+            } else {
+                let j = self.dispatch(&source, json!({"op":"version","id":id}))?;
+                json!({"count":1,"total":j["size"],"jobs":[{"id":id,"job":j}]})
+            };
+            self.dispatch(&target, json!({"op":"space","size":first["total"]}))?;
+            Ok((run, first))
+        })();
+        let (run, first) = match prep {
+            Ok(v) => v,
+            Err(e) => {
+                self.runtime.recover_active.store(false, Ordering::Release);
+                return Err(e);
+            }
         };
-        self.dispatch(&target, json!({"op":"space","size":first["total"]}))?;
         let shown = first["jobs"][0]["job"]["path"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
         let directory = run.clone();
         std::thread::spawn(move || {
+            let _reset = FlagGuard(&h.runtime.recover_active);
             let mut complete = 0;
             let result = (|| -> Result<()> {
                 let count = first["count"].as_u64().context("missing count")?;

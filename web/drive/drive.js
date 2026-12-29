@@ -158,7 +158,12 @@ function bytes(n) {
   }
   return Number(n.toFixed(2)) + " " + ["B", "KB", "MB", "GB", "TB", "PB"][unit];
 }
-const date = (t) => new Date(t * 1000).toLocaleString();
+const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+const date = (t) => {
+  if (t == null || t === "") return "—";
+  const d = new Date(Number(t) * 1000);
+  return Number.isNaN(d.getTime()) ? "—" : dateFmt.format(d);
+};
 let owner = "",
   overview,
   devices = [],
@@ -286,7 +291,7 @@ function drawStats() {
       (d) =>
         '<div class="device">' +
         icon(/spark/i.test(d.device) ? "spark" : /mac/i.test(d.device) ? "mac" : "pc") +
-        '<div class="grow"><strong>' +
+        '<div class="grow"><strong translate="no">' +
         esc(d.device) +
         "</strong><small>" +
         esc(d.offline || d.power || (d.encrypted ? "Encryption on" : "Connected")) +
@@ -302,7 +307,7 @@ function drawStats() {
       Math.ceil(Math.max(0, limit - used) / overview.growth) +
       " days of space left.</p>";
   for (const d of devices.filter((d) => !d.offline)) {
-    stats += "<p><b>" + esc(d.device) + "</b> · " + bytes(d.saved) + " duplicate transfers avoided</p>";
+    stats += '<p><b translate="no">' + esc(d.device) + "</b> · " + bytes(d.saved) + " duplicate transfers avoided</p>";
     for (const f of d.folders)
       stats += "<p>" + esc(f.dest) + " · " + bytes(f.bytes) + " · " + f.files + " versions</p>";
     if (d.older)
@@ -343,8 +348,8 @@ const heldFor = (j) =>
     .find((d) => d.device === j.device)
     ?.info?.held?.find((h) => h.dest === j.dest && (h.source || "") === (j.source || ""));
 function row(j) {
-  const start = '<div data-id="' + j.id + '" data-device="' + esc(j.device) + '" ';
-  const sub = "<small>" + esc(j.device) + " · " + esc(j.dest) + "</small>";
+  const start = '<div data-id="' + esc(j.id) + '" data-device="' + esc(j.device) + '" ';
+  const sub = '<small translate="no">' + esc(j.device) + " · " + esc(j.dest) + "</small>";
   const message = j.error ? "<small>" + esc(j.error) + "</small>" : "";
   if (tab === "Schedules")
     return (
@@ -375,7 +380,7 @@ function row(j) {
       'class="line">' +
       picker(j) +
       badge("check") +
-      '<button class="grow file" data-op="inspect"><strong title="' +
+      '<button class="grow file" data-op="inspect"><strong translate="no" title="' +
       esc(j.path) +
       '">' +
       esc(j.path) +
@@ -427,7 +432,7 @@ function row(j) {
     '">' +
     picker(j) +
     fileIcon +
-    '<button class="grow file" data-op="details"><strong title="' +
+    '<button class="grow file" data-op="details"><strong translate="no" title="' +
     esc(j.path) +
     '">' +
     esc(j.path.split("/").pop()) +
@@ -458,8 +463,11 @@ function render() {
   const queue = tab === "Transfers",
     scheduled = tab === "Schedules";
   document.querySelectorAll("[data-tab]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === tab);
-    b.setAttribute("aria-pressed", b.dataset.tab === tab);
+    const active = b.dataset.tab === tab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
+    if (active) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
   });
   $("title").textContent = queue ? "Drive uploads" : tab;
   $("subtitle").textContent = queue
@@ -482,7 +490,7 @@ function render() {
     ["All", "Uploading", "Waiting", "Review"]
       .map(
         (f) =>
-          '<button class="' + (filter === f ? "active" : "") + '" data-filter="' + f + '">' + f + "</button>",
+          '<button class="' + (filter === f ? "active" : "") + '" data-filter="' + f + '" aria-pressed="' + (filter === f) + '">' + f + "</button>",
       )
       .join(""),
   );
@@ -505,7 +513,21 @@ function render() {
   // Skip building rows at all when nothing they show has changed.
   const truncated = queue && devices.some((d) => (projectQueue ? d.jobs?.length === 100 : d.count > 100));
   const held = scheduled ? devices.map((d) => d.info?.held) : null;
-  const signature = JSON.stringify([tab, filter, view, onlyFav, prefs().paused, [...selected], truncated, list, held]);
+  const listSig = list.map((j) => [
+    j.device,
+    j.id,
+    j.state,
+    j.done,
+    j.total,
+    j.hold,
+    j.error,
+    j.finished,
+    j.power,
+    j.next,
+    j.rule,
+    j.rate ? Math.round(j.rate / 1024) : 0,
+  ]);
+  const signature = JSON.stringify([tab, filter, view, onlyFav, prefs().paused, [...selected], truncated, listSig, held]);
   if ($("rows")._jtSignature !== signature) {
     const kind = queue ? "j:" : scheduled ? "s:" : "h:";
     const items = list.map((j) => [kind + idFor(j), row(j)]);
@@ -517,7 +539,12 @@ function render() {
       ([k]) => k,
       ([, html]) => html,
       queue
-        ? '<div class="empty"><h3>Nothing in this view</h3><p>Select New upload to preview an approved folder.</p></div>'
+        ? (allJobs("history").length === 0
+            ? '<div class="empty"><h3>Nothing in this view</h3><p>First time here? Start in 3 quick steps: preview your first upload, add a daily schedule, then export a recovery kit.</p><div class="tools" style="justify-content:center;margin-top:10px">' +
+              button("source", "1. Preview first upload") +
+              button("backups", "2. Browse snapshots") +
+              '</div></div>'
+            : '<div class="empty"><h3>Nothing in this view</h3><p>Select New upload to preview an approved folder.</p></div>')
         : favorites
           ? '<p class="empty">No favorites on this page.</p>'
           : '<p class="empty">Nothing here yet.</p>',
@@ -609,9 +636,37 @@ async function refresh() {
 function report(e) {
   $("error").textContent = e.message;
 }
+function sanitizeOwnerKey(raw) {
+  return raw.trim().replace(/^(?:owner|access)\s+key:\s*/i, "").trim().replace(/^["']|["']$/g, "").trim();
+}
+function hideOwnerKey() {
+  if ($("owner")) $("owner").type = "password";
+  if ($("toggleOwner")) {
+    $("toggleOwner").textContent = "Show";
+    $("toggleOwner").setAttribute("aria-pressed", "false");
+    $("toggleOwner").setAttribute("aria-label", "Show owner key");
+  }
+}
+if ($("toggleOwner")) {
+  $("toggleOwner").onclick = () => {
+    const show = $("owner").type === "password";
+    $("owner").type = show ? "text" : "password";
+    $("toggleOwner").textContent = show ? "Hide" : "Show";
+    $("toggleOwner").setAttribute("aria-pressed", String(show));
+    $("toggleOwner").setAttribute("aria-label", show ? "Hide owner key" : "Show owner key");
+  };
+}
+addEventListener("blur", hideOwnerKey);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) hideOwnerKey();
+});
+if ($("quick")?.querySelector("kbd") && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)) {
+  $("quick").querySelector("kbd").textContent = "⌘K";
+}
 $("login").onsubmit = (e) => {
   e.preventDefault();
-  return signIn($("owner").value.trim());
+  hideOwnerKey();
+  return signIn(sanitizeOwnerKey($("owner").value));
 };
 async function signIn(credential) {
   owner = credential;
@@ -629,6 +684,7 @@ async function signIn(credential) {
     events();
     prefill();
   } catch (err) {
+    owner = "";
     $("gate").classList.remove("loading");
     $("failure").textContent = err.message;
   }
@@ -638,7 +694,7 @@ if (!nativeDrive) {
   const launch = params.get("launch");
   if (launch && /^[a-f0-9]{64}$/.test(launch)) {
     params.delete("launch");
-    history.replaceState(null, "", location.pathname + "#" + params);
+    history.replaceState(null, "", location.pathname + (params.toString() ? "#" + params : ""));
     window.addEventListener("DOMContentLoaded", () => signIn(launch), { once: true });
   }
 }
@@ -650,13 +706,27 @@ function go(t) {
   selected.clear();
   if (t === "Storage" && tab !== t) lastScan = 0;
   if (tab === "Storage" && t !== "Storage") dropStorageCache();
+  if (tab === "Activity log" && t !== "Activity log") onlyWarnLogs = false;
+  if (["Files", "History"].includes(tab) && !["Files", "History"].includes(t)) clearThumbnails();
   tab = t;
   document.body.classList.remove("mobileMenu");
+  $("collapse")?.setAttribute("aria-expanded", "false");
   filter = "All";
   render();
 }
-document.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => go(b.dataset.tab)));
-// The desktop app can also share a folder; a browser dashboard cannot.
+if (nativeDrive) {
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest?.('a[href^="https://drive.google.com/"],a[href^="https://console.cloud.google.com/"]');
+    if (!a) return;
+    e.preventDefault();
+    nativeDrive("open_external", { url: a.href }).catch(report);
+  });
+}
+document.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => {
+  if (b.dataset.tab === "Activity log") onlyWarnLogs = false;
+  go(b.dataset.tab);
+}));
+// The desktop app can also share or sync a folder; a browser dashboard cannot.
 if (nativeDrive) {
   $("shareFolder").hidden = false;
   $("shareFolder").onclick = () => location.assign("share.html");
@@ -664,6 +734,10 @@ if (nativeDrive) {
   window.__TAURI__.webview?.getCurrentWebview().onDragDropEvent(({ payload }) => {
     if (payload.type === "drop") window.__TAURI__.core.invoke("open_send_window", { paths: payload.paths });
   });
+  if ($("syncFolder")) {
+    $("syncFolder").hidden = false;
+    $("syncFolder").onclick = () => location.assign("sync.html");
+  }
 }
 $("filters").onclick = (e) => {
   if (e.target.dataset.filter) {
@@ -671,10 +745,37 @@ $("filters").onclick = (e) => {
     render();
   }
 };
+let locking = false;
 $("reset").onclick = async () => {
+  if (locking) return;
+  locking = true;
+  window.jtSound?.cancelSpeech?.();
+  if (typeof stream !== "undefined") stream?.abort();
+  if (typeof eventsAbort !== "undefined") eventsAbort?.abort();
+  if ($("dialog")?.open) $("dialog").close();
+  $("menu").hidden = $("main").hidden = $("prefs").hidden = true;
+  for (const id of ["quick", "bell", "collapse", "notice"]) {
+    if ($(id)) $(id).hidden = true;
+  }
+  for (const id of ["rows", "machines", "stats", "toolbar"]) {
+    if ($(id)) $(id).replaceChildren();
+  }
+  for (const id of ["who", "used", "error", "notice", "capacity", "free", "roadState", "spent", "budget", "budgetNote", "speed", "online"]) {
+    if ($(id)) $(id).textContent = "";
+  }
+  if ($("notice")) $("notice").hidden = true;
+  if (Array.isArray(notices)) notices.length = 0;
+  if ($("search")) $("search").value = "";
+  if ($("logSearch")) $("logSearch").value = "";
+  if (typeof clearThumbnails === "function") clearThumbnails();
+  if (typeof dropStorageCache === "function") dropStorageCache();
+  try { sessionStorage.removeItem("jtClear"); } catch {}
+  try { localStorage.removeItem("jtRecent"); localStorage.removeItem("jtFav"); } catch {}
   try {
-    await api("lock");
+    await api("lock", {}, { timeout: 10000 });
+  } catch {
   } finally {
+    owner = "";
     if (nativeDrive) location.replace("setup.html?locked");
     else location.reload();
   }
@@ -704,7 +805,16 @@ $("pause").onclick = () =>
       report(e);
     }
   });
+let dialogSearchTimer = null;
 $("close").onclick = () => $("dialog").close();
+$("dialog").addEventListener("close", () => {
+  if ($("dialog").open) return;
+  clearTimeout(dialogSearchTimer);
+  dialogSearchTimer = null;
+  $("form").onclick = null;
+  $("form").onsubmit = null;
+  $("form").replaceChildren();
+});
 function modal(title, html, label, submit) {
   $("form").onclick = null;
   $("dialog").classList.toggle("drawer", title.includes("details"));
@@ -741,6 +851,8 @@ function modal(title, html, label, submit) {
     }
   };
   if (!$("dialog").open) $("dialog").showModal();
+  const firstField = $("form").querySelector("input:not([type=hidden]):not(:disabled), select:not(:disabled), textarea:not(:disabled)");
+  if (firstField) firstField.focus();
 }
 function settings() {
   const p = prefs();
@@ -809,7 +921,7 @@ $("new").onclick = () => {
   modal(
     tab === "Schedules" ? "New schedule" : "New upload",
     '<label>Source device<select id="device">' +
-      online.map((d) => "<option>" + esc(d.device) + "</option>").join("") +
+      online.map((d) => '<option translate="no">' + esc(d.device) + "</option>").join("") +
       "</select></label>" +
       '<label>File or folder<select id="source"></select></label><div class="tools" id="browseTools"><button type="button" class="outline tiny" id="rootSource">Root</button><input type="search" placeholder="Filter this folder" aria-label="Filter folder" id="filterSource"><button type="button" class="outline tiny" id="sourceBack">Back</button><button type="button" class="outline tiny" id="sourceNext">More</button></div><label>Destination under Jalantol / <span id="prefix"></span><input required id="destination" maxlength="200"></label>' +
       '<label>When<select id="when">' +
@@ -949,6 +1061,7 @@ $("new").onclick = () => {
       $("problem").textContent = "";
     } catch (e) {
       if (sourceEl.isConnected && version === browseSeq) {
+        sourceEl.disabled = false;
         $("problem").textContent = e.message + " · Choose Root to start again.";
       }
     }
@@ -965,8 +1078,10 @@ $("new").onclick = () => {
   $("sourceBack").onclick = () => browse(folder, Math.max(0, page - 250), $("filterSource").value);
   $("filterSource").oninput = () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      if ($("filterSource")) browse(folder, 0, $("filterSource").value);
+    clearTimeout(dialogSearchTimer);
+    const inputEl = $("filterSource");
+    searchTimer = dialogSearchTimer = setTimeout(() => {
+      if (inputEl.isConnected && $("dialog").open) browse(folder, 0, inputEl.value);
     }, 300);
   };
   for (const id of ["when", "time", "destination"]) $(id).oninput = reset;

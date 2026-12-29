@@ -5,7 +5,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -52,7 +51,7 @@ pub fn quote(arg: &str) -> String {
     out
 }
 
-fn xml(text: &str) -> String {
+pub(crate) fn xml(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -97,7 +96,22 @@ impl Task<'_> {
         args.join(" ")
     }
 
+    /// The Task Scheduler command and arguments. Prefers `jalantol-desktop.exe
+    /// --run-hidden` when placed beside `jalantol.exe` so Task Scheduler gets
+    /// zero console flash AND the real sync exit code; falls back to
+    /// `conhost.exe --headless` for standalone CLI installations.
+    pub fn command_and_arguments(&self) -> (String, String) {
+        let desktop = self.exe.with_file_name("jalantol-desktop.exe");
+        if desktop.is_file() {
+            let mut args = vec!["--run-hidden".to_owned()];
+            args.extend(self.sync_args().iter().map(|a| quote(a)));
+            return (desktop.to_string_lossy().into_owned(), args.join(" "));
+        }
+        ("conhost.exe".to_owned(), self.arguments())
+    }
+
     pub fn render(&self) -> String {
+        let (command, arguments) = self.command_and_arguments();
         format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -130,7 +144,7 @@ impl Task<'_> {
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>conhost.exe</Command>
+      <Command>{command}</Command>
       <Arguments>{arguments}</Arguments>
     </Exec>
   </Actions>
@@ -146,7 +160,8 @@ impl Task<'_> {
             every = period(self.every),
             // A little longer than --max-time, which stops the sync cleanly.
             limit = period(RUN_LIMIT + Duration::from_secs(3600)),
-            arguments = xml(&self.arguments()),
+            command = xml(&quote(&command)),
+            arguments = xml(&arguments),
         )
     }
 }
@@ -334,7 +349,7 @@ fn update_index(path: &Path, name: &str, entry: Option<Scheduled>) -> Result<()>
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(&all)?)?;
+    crate::files::durable_write(path, &serde_json::to_vec_pretty(&all)?)?;
     Ok(())
 }
 
@@ -352,8 +367,8 @@ pub fn describe(task_name: &str) -> Result<String> {
     }
 }
 
-fn schtasks(args: &[&str]) -> Result<String> {
-    let out = Command::new("schtasks.exe")
+pub(crate) fn schtasks(args: &[&str]) -> Result<String> {
+    let out = crate::child::command("schtasks.exe")
         .args(args)
         .output()
         .context("run schtasks.exe")?;
@@ -365,11 +380,16 @@ fn schtasks(args: &[&str]) -> Result<String> {
 }
 
 fn windows_register(task_name: &str, task: &Task) -> Result<()> {
+    create_task(task_name, &task.render())
+}
+
+/// Creates (or replaces) the Task Scheduler task `task_name` from its XML.
+pub(crate) fn create_task(task_name: &str, xml: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("task.xml");
     // Task Scheduler reads the XML as UTF-16, as its declaration says.
     let mut bytes = vec![0xFF, 0xFE];
-    for unit in task.render().encode_utf16() {
+    for unit in xml.encode_utf16() {
         bytes.extend(unit.to_le_bytes());
     }
     std::fs::write(&file, bytes)?;
@@ -394,12 +414,12 @@ fn windows_unregister(task_name: &str) -> Result<()> {
 
 /// Task Scheduler keeps an empty Jalantol folder after its last task goes;
 /// schtasks cannot remove folders, the Task Scheduler COM API can.
-fn remove_empty_folder() {
+pub(crate) fn remove_empty_folder() {
     let script = "$s = New-Object -ComObject Schedule.Service; $s.Connect(); \
         $f = $s.GetFolder('\\Jalantol'); \
         if ($f.GetTasks(1).Count -eq 0 -and $f.GetFolders(0).Count -eq 0) \
         { $s.GetFolder('\\').DeleteFolder('Jalantol', 0) }";
-    let _ = Command::new("powershell.exe")
+    let _ = crate::child::command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -422,7 +442,7 @@ fn windows_describe(task_name: &str) -> Result<String> {
 }
 
 /// systemd user timers (Linux) and launchd agents (macOS).
-mod unix {
+pub(crate) mod unix {
     use super::*;
     use crate::service::word;
 
@@ -523,8 +543,8 @@ mod unix {
         )
     }
 
-    fn run(program: &str, args: &[&str]) -> Result<String> {
-        let out = Command::new(program)
+    pub(crate) fn run(program: &str, args: &[&str]) -> Result<String> {
+        let out = crate::child::command(program)
             .args(args)
             .output()
             .with_context(|| format!("run {program}"))?;
@@ -543,7 +563,7 @@ mod unix {
             .join("systemd/user"))
     }
 
-    fn plist_path(label: &str) -> Result<PathBuf> {
+    pub(crate) fn plist_path(label: &str) -> Result<PathBuf> {
         Ok(dirs::home_dir()
             .context("no home folder")?
             .join("Library/LaunchAgents")
@@ -551,21 +571,21 @@ mod unix {
     }
 
     #[cfg(unix)]
-    fn domain() -> String {
+    pub(crate) fn domain() -> String {
         // SAFETY: getuid has no preconditions and cannot fail.
         format!("gui/{}", unsafe { libc::getuid() })
     }
     #[cfg(not(unix))]
-    fn domain() -> String {
+    pub(crate) fn domain() -> String {
         unreachable!("launchd runs only on macOS")
     }
 
     /// launchd agents need someone logged in at the Mac: an SSH session
     /// alone has no `gui/UID` domain to load them into.
-    fn check_gui() -> Result<()> {
+    pub(crate) fn check_gui() -> Result<()> {
         ensure!(
             run("launchctl", &["print", &domain()]).is_ok(),
-            "--schedule needs you to be logged in at the Mac (its desktop), not only over SSH: launchd has no session to run the sync in"
+            "this needs you to be logged in at the Mac (its desktop), not only over SSH: launchd has no session to run it in"
         );
         Ok(())
     }
@@ -773,6 +793,38 @@ mod tests {
             log_path("Jalantol\\Sync spark to Dari Spark")
                 .unwrap()
                 .ends_with("Sync-spark-to-Dari-Spark.log")
+        );
+    }
+
+    #[test]
+    fn tasks_prefer_desktop_hidden_launcher_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("My Tools");
+        std::fs::create_dir(&spaced).unwrap();
+        let exe = spaced.join("jalantol.exe");
+        let desktop = spaced.join("jalantol-desktop.exe");
+        std::fs::write(&exe, b"").unwrap();
+        std::fs::write(&desktop, b"").unwrap();
+        let task = Task {
+            exe: &exe,
+            host: "100.64.0.10",
+            folder: Path::new("D:\\Dari-Spark"),
+            flags: &["--replace"],
+            every: Duration::from_secs(3600),
+            log: Path::new("C:\\logs\\sync.log"),
+            start: "2026-12-25T10:00:00",
+        };
+        let xml = task.render();
+        assert!(
+            xml.contains(&format!(
+                "<Command>&quot;{}&quot;</Command>",
+                desktop.display()
+            )),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<Arguments>--run-hidden sync 100.64.0.10"),
+            "{xml}"
         );
     }
 

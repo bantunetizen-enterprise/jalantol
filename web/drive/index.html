@@ -13,7 +13,7 @@
   <body>
     <header>
       <div class="wrap spread">
-        <button id="collapse" class="square" aria-label="Toggle navigation" hidden>☰</button>
+        <button id="collapse" class="square" aria-label="Toggle navigation" aria-expanded="false" aria-controls="menu" hidden>☰</button>
         <div class="brand">
           <svg width="35" height="35" viewBox="0 0 34 34" aria-hidden="true">
             <rect width="34" height="34" rx="10" fill="#096848" />
@@ -35,7 +35,8 @@
           ><button title="Activity log" data-tab="Activity log" data-icon="clock">
             <span>Activity log</span></button
           ><button id="options" data-icon="settings"><span>Settings</span></button
-          ><button id="shareFolder" title="Share a folder" data-icon="folder" hidden><span>Share a folder</span></button>
+          ><button id="shareFolder" title="Share a folder" data-icon="folder" hidden><span>Share a folder</span></button
+          ><button id="syncFolder" title="Sync a folder" data-icon="arrow" hidden><span>Sync a folder</span></button>
         </nav>
         <button id="quick" hidden class="outline tiny">Search <kbd>Ctrl K</kbd></button
         ><button id="bell" hidden class="action">Alerts</button>
@@ -56,14 +57,19 @@
       <h1>Drive uploads</h1>
       <p class="muted">Use the owner key from your Drive agent. File share keys are separate.</p>
       <form class="stack" id="login">
-        <input
-          type="password"
-          autocomplete="off"
-          id="owner"
-          aria-label="Drive owner key"
-          placeholder="Owner key"
-          required
-        /><button class="primary">Open dashboard</button><span id="failure" role="alert"></span>
+        <div class="tools">
+          <input
+            type="password"
+            autocomplete="off"
+            autofocus
+            id="owner"
+            aria-label="Drive owner key"
+            placeholder="Owner key"
+            style="flex:1;min-width:0"
+            required
+          /><button type="button" id="toggleOwner" class="outline" aria-pressed="false" aria-label="Show owner key">Show</button>
+        </div>
+        <button class="primary">Open dashboard</button><span id="failure" role="alert"></span>
       </form>
     </section>
     <main class="wrap" hidden id="main">
@@ -280,6 +286,9 @@
       <form id="form" class="stack"></form>
     </dialog>
     <div hidden id="notice" role="status"></div>
+    <script src="/lang-drive.js"></script>
+    <script src="/lang.js"></script>
+    <script src="/sound.js"></script>
     <script src="/drive.js"></script>
     <script src="/workspace.js"></script>
     <script src="/storage.js"></script>

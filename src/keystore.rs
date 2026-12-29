@@ -149,7 +149,7 @@ fn update_index(path: &std::path::Path, host: &SocketAddrV4, keep: bool) -> Resu
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(&hosts)?)?;
+    crate::files::durable_write(path, &serde_json::to_vec_pretty(&hosts)?)?;
     Ok(())
 }
 
@@ -228,29 +228,49 @@ pub fn lookup(host: &SocketAddrV4) -> Option<Secret> {
 
 /// Stores `key` for `host`; returns where it went.
 pub fn save(host: &SocketAddrV4, key: &str) -> Result<String> {
-    remember(host, true);
     let stored = os::save(host, key);
     #[cfg(target_os = "linux")]
     if stored.is_err() {
         use anyhow::Context;
         let dir = file::dir().context("no home folder to keep the key in")?;
         file::save(&dir, host, key)?;
+        remember(host, true);
         return Ok(file::place(&dir));
     }
     stored.map_err(|e| e.context("set JALANTOL_TOKEN instead"))?;
+    // If a Linux key-file mirror already exists (created for a logged-out
+    // scheduled sync), keep it updated on key rotation so timers don't 401.
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = file::dir()
+        && file::lookup(&dir, host).is_some()
+    {
+        let _ = file::save(&dir, host, key);
+    }
+    remember(host, true);
     Ok(os_place().to_owned())
 }
 
 /// Removes the key stored for `host`, wherever it is. True if there was one.
 pub fn forget(host: &SocketAddrV4) -> Result<bool> {
-    remember(host, false);
-    let removed = os::forget(host).unwrap_or(false);
+    let os_res = os::forget(host);
     #[cfg(target_os = "linux")]
-    let removed = match file::dir() {
-        Some(dir) => file::forget(&dir, host)? || removed,
-        None => removed,
+    let file_removed = match file::dir() {
+        Some(dir) => file::forget(&dir, host)?,
+        None => false,
     };
-    Ok(removed)
+    #[cfg(not(target_os = "linux"))]
+    let file_removed = false;
+    match os_res {
+        Ok(os_removed) => {
+            remember(host, false);
+            Ok(os_removed || file_removed)
+        }
+        Err(_) if file_removed => {
+            remember(host, false);
+            Ok(true)
+        }
+        Err(e) => Err(e.context("could not remove key from OS keyring")),
+    }
 }
 
 #[cfg(test)]

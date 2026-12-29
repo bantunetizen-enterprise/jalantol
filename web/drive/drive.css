@@ -9,16 +9,16 @@ p {
   margin: 0;
 }
 h1 {
-  font-size: 32px;
+  font-size: var(--text-3xl);
   line-height: 1.22;
   letter-spacing: -1.45px;
 }
 h2 {
-  font-size: 18px;
+  font-size: var(--text-lg);
   letter-spacing: -0.55px;
 }
 h3 {
-  font-size: 15px;
+  font-size: var(--text-md);
   letter-spacing: -0.18px;
 }
 svg.i {
@@ -40,7 +40,7 @@ small {
   color: var(--hint);
 }
 small {
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 .flex,
 .spread,
@@ -69,7 +69,7 @@ header {
 }
 .brand {
   font-weight: 740;
-  font-size: 22px;
+  font-size: var(--text-xl);
   letter-spacing: -0.9px;
   gap: 9px;
 }
@@ -127,12 +127,12 @@ nav button.active {
   z-index: -1;
 }
 .storage .flex {
-  font-size: 15px;
+  font-size: var(--text-md);
   font-weight: 600;
   gap: 10px;
 }
 .storage p {
-  font-size: 14px;
+  font-size: var(--text);
   color: #d4e8db;
 }
 .hero .track {
@@ -157,12 +157,12 @@ nav button.active {
   border-radius: 7px;
   padding: 1px 7px;
   color: var(--hint);
-  font-size: 12px;
+  font-size: var(--text-xs);
   background: var(--paper);
 }
 .tiny {
   padding: 6px 10px;
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 .tiny .i {
   width: 16px;
@@ -177,7 +177,7 @@ nav button.active {
 .tabs button {
   padding: 6px 11px;
   color: var(--hint);
-  font-size: 13px;
+  font-size: var(--text-sm);
   border-radius: 8px;
 }
 .tabs button.active {
@@ -244,13 +244,13 @@ nav button.active {
 }
 .progress .spread {
   margin-bottom: 8px;
-  font-size: 12px;
+  font-size: var(--text-xs);
   color: var(--hint);
   gap: 4px;
 }
 .progress b {
   color: var(--accent);
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 .job .square {
   border: 1px solid var(--line);
@@ -264,8 +264,18 @@ nav button.active {
   color: var(--ochre);
 }
 .warn:hover {
-  background: #ffdf9d;
-  color: #744715;
+  background: color-mix(in srgb, var(--ochre) 24%, var(--sand));
+  color: var(--ochre);
+}
+:root[data-theme="dark"] .badge { background: #15362b; color: #6fe0b5; }
+:root[data-theme="dark"] .purple { background: #2c2240; color: #c2a8f8; }
+:root[data-theme="dark"] .blue { background: #1b2c40; color: #8bb8f8; }
+:root[data-theme="dark"] .orange { background: #3a2f18; color: #f5c56b; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .badge { background: #15362b; color: #6fe0b5; }
+  :root:not([data-theme="light"]) .purple { background: #2c2240; color: #c2a8f8; }
+  :root:not([data-theme="light"]) .blue { background: #1b2c40; color: #8bb8f8; }
+  :root:not([data-theme="light"]) .orange { background: #3a2f18; color: #f5c56b; }
 }
 .review .track div {
   background: #e9a539;
@@ -281,12 +291,12 @@ nav button.active {
 }
 .stat {
   font-weight: 650;
-  font-size: 28px;
+  font-size: var(--text-2xl);
   letter-spacing: -1px;
   margin: 12px 0 0;
 }
 .stat small {
-  font-size: 16px;
+  font-size: var(--text-md);
   font-weight: 500;
   letter-spacing: 0;
 }
@@ -298,14 +308,14 @@ nav button.active {
 }
 .action {
   padding: 4px 6px;
-  font-size: 13px;
+  font-size: var(--text-sm);
   color: var(--accent);
 }
 .aside .track {
   margin: 14px 0 10px;
 }
 .aside p {
-  font-size: 13px;
+  font-size: var(--text-sm);
   color: var(--hint);
   margin-top: 9px;
 }
@@ -313,7 +323,7 @@ nav button.active {
   display: flex;
   gap: 10px;
   align-items: center;
-  font-size: 13px;
+  font-size: var(--text-sm);
   margin-top: 16px;
 }
 .device .i {
@@ -328,14 +338,14 @@ nav button.active {
 }
 footer {
   padding: 24px 0 36px;
-  font-size: 13px;
+  font-size: var(--text-sm);
   color: var(--hint);
 }
 .empty {
   border-top: 1px solid var(--line);
 }
 dialog h2 {
-  font-size: 22px;
+  font-size: var(--text-xl);
 }
 dialog label {
   display: grid;
@@ -370,6 +380,7 @@ dialog .stack {
   border-radius: 12px;
   background: #173f36;
   color: white;
+  border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: var(--shadow);
   width: max-content;
   max-width: 90%;
@@ -384,11 +395,11 @@ dialog .stack {
   align-items: baseline;
   gap: 5px;
   margin: 9px 0 15px;
-  font-size: 18px;
+  font-size: var(--text-lg);
   color: #c2dbcf;
 }
 .amount b {
-  font-size: 32px;
+  font-size: var(--text-3xl);
   letter-spacing: -1.6px;
   line-height: 1.15;
   color: white;
@@ -400,6 +411,8 @@ dialog .stack {
   gap: 15px;
   padding: 20px 23px;
   border-top: 1px solid var(--line);
+  content-visibility: auto;
+  contain-intrinsic-size: 68px;
 }
 .job {
   display: flex;
@@ -407,6 +420,8 @@ dialog .stack {
   gap: 10px;
   padding: 16px;
   border-top: 1px solid var(--line);
+  content-visibility: auto;
+  contain-intrinsic-size: 68px;
 }
 .line .grow {
   min-width: 150px;
@@ -457,7 +472,7 @@ dialog .stack {
     padding: 22px;
   }
   .amount {
-    font-size: 15px;
+    font-size: var(--text-md);
   }
   .scenery {
     width: 53%;
@@ -477,20 +492,20 @@ dialog .stack {
   }
   nav button {
     height: 48px;
-    font-size: 13px;
+    font-size: var(--text-sm);
   }
   .heading {
     margin: 22px 0 16px;
   }
   h1 {
-    font-size: 25px;
+    font-size: var(--text-2xl);
   }
   .heading p {
     display: none;
   }
   .primary {
     padding: 10px 12px;
-    font-size: 13px;
+    font-size: var(--text-sm);
   }
   .storage {
     width: 100%;
@@ -524,7 +539,7 @@ dialog .stack {
     margin: 0 12px 12px;
   }
   .tabs button {
-    font-size: 12px;
+    font-size: var(--text-xs);
     padding: 6px 8px;
   }
   .aside {
@@ -535,7 +550,7 @@ dialog .stack {
     padding: 16px;
   }
   .sample {
-    font-size: 11px;
+    font-size: var(--text-xs);
   }
   .line {
     flex-wrap: wrap;
@@ -551,10 +566,10 @@ dialog .stack {
     width: 16px;
   }
   h2 {
-    font-size: 16px;
+    font-size: var(--text-md);
   }
   .brand {
-    font-size: 20px;
+    font-size: var(--text-xl);
   }
 }
 #error:not(:empty) {
@@ -567,7 +582,7 @@ dialog .stack {
   max-width: 235px;
 }
 .job small {
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 .job .badge {
   width: 34px;

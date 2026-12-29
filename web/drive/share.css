@@ -12,6 +12,37 @@ code{font-family:var(--mono);font-size:.92em}
 .path button{background:var(--card);border-color:var(--line)}
 .danger{margin-top:var(--space-5);background:var(--danger);color:var(--card)}
 .danger:hover{background:var(--danger);filter:brightness(.9)}
+#qrBox,#keyQrBox{margin:var(--space-3) 0;padding:var(--space-3);border:1px solid var(--line);border-radius:var(--radius);background:var(--soft);display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-3)}
+#qrBox[hidden],#keyQrBox[hidden]{display:none}
+#qr svg,#keyQr svg{display:block;border-radius:6px;flex:none}
+.help-check{margin:var(--space-2) 0 var(--space-3);padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--paper);font-size:var(--text-sm);color:var(--hint)}
+.help-check summary{cursor:pointer;font-weight:600;color:var(--ink)}
+.help-check ol{margin:8px 0 2px;padding-left:20px}
+.help-check li{margin:4px 0}
+.warn-note{margin-top:var(--space-2);padding:var(--space-2) var(--space-3);border-radius:var(--radius);background:var(--soft);color:var(--ink);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2)}
+.warn-note[hidden]{display:none}
+.warn-note button{background:var(--card);border-color:var(--line);padding:4px 10px;font-size:var(--text-sm)}
+.stats-pill{display:inline-block;margin-bottom:var(--space-3);padding:4px 10px;border-radius:99px;background:var(--soft);color:var(--accent);font-weight:600}
+.stats-pill[hidden]{display:none}
+.sync-chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 var(--space-2)}
+.sync-chips[hidden]{display:none}
+.sync-chips span{padding:3px 10px;border-radius:99px;background:var(--soft);color:var(--ink);font-size:var(--text-sm);font-weight:600}
+.sync-chips span.warn{background:color-mix(in srgb,var(--danger) 16%,transparent);color:var(--danger)}
+.bulk-conflicts{display:flex;gap:var(--space-2);margin-bottom:var(--space-2);flex-wrap:wrap}
+.preset-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 var(--space-3)}
+.preset-bar[hidden]{display:none}
+.preset-bar small{margin:0 4px 0 0;font-weight:600}
+.preset-chip{display:inline-flex;align-items:center;gap:4px;padding:3px 10px;border:1px solid var(--line);border-radius:99px;background:var(--paper);color:var(--ink);font-size:12px}
+.preset-chip button{border:0;background:transparent;padding:0 2px;font-size:12px;color:inherit;cursor:pointer;min-height:0}
+.preset-chip .preset-del{color:var(--hint)}
+.preset-chip .preset-del:hover{color:var(--danger)}
+.recipe-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:8px 0 4px}
+.recipe-bar small{margin:0 4px 0 0;font-weight:600}
+.recipe-bar button{padding:4px 10px;font-size:12px;border-radius:99px;background:var(--paper);border-color:var(--line);color:var(--ink)}
+.recipe-bar button:hover,.recipe-bar button.active{border-color:var(--accent);color:var(--accent);background:var(--soft)}
+nav a .nav-dot{display:inline-block;width:7px;height:7px;margin-left:6px;border-radius:50%;background:var(--accent);vertical-align:middle}
+.sparkline{display:block;width:220px;height:28px;margin:6px 0 8px;border-radius:6px;background:var(--paper);border:1px solid var(--line)}
+.sparkline[hidden]{display:none}
 @media(max-width:800px){nav a{padding:5px 10px}}
 nav button{padding:5px 14px;min-height:0;border:0;border-radius:30px;background:none;color:var(--hint);font-size:var(--text-sm);font-weight:600}
 nav button:hover{background:none;color:var(--ink)}
@@ -30,3 +61,16 @@ input[type=radio]{width:17px;height:17px;flex:none;accent-color:var(--brand)}
 #linkQr:empty{display:none}
 #makeLink,#addKey,#openFolder,#running li button,#offers button{background:var(--card);border-color:var(--line)}
 #makeLink,#addKey{margin-top:var(--space-3)}
+#keyQr svg,#linkQr svg{display:block;width:100%;height:auto}
+/* The way out stays in view, however much is open above it. */
+.stay{position:sticky;bottom:0;margin:var(--space-3) calc(-1*var(--space-3)) 0;padding:var(--space-3);background:linear-gradient(transparent,var(--card) 30%)}
+.stay .danger{margin-top:0}
+#synced{margin:var(--space-2) 0;padding:0;list-style:none}
+#synced li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 var(--space-3);align-items:center;padding:var(--space-2) 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+#synced small{grid-row:2}
+#synced button{grid-row:1/3;grid-column:2;background:var(--card);border-color:var(--line)}
+#syncedBox{margin-bottom:var(--space-5)}
+/* Down to the smallest window, 620 px, also with longer Indonesian words. */
+@media(max-width:800px){header nav{order:3;width:100%;flex-wrap:wrap;justify-content:center;border-radius:var(--radius)}}
+.inline-field{flex-wrap:wrap}
+.path button{flex:0 1 auto}

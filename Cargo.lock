@@ -1895,11 +1895,12 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jalantol"
-version = "0.8.4"
+version = "0.8.7"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "block2",
  "cap-std",
  "chacha20poly1305",
  "chrono",
@@ -1916,9 +1917,11 @@ dependencies = [
  "keyring",
  "libc",
  "notify",
+ "objc2",
+ "objc2-foundation",
+ "objc2-local-authentication",
  "open",
  "percent-encoding",
- "qrcode",
  "rcgen",
  "reqwest",
  "rusqlite",
@@ -2634,6 +2637,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-local-authentication"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48e0b8b339e0d9d2ed4416b7f93f9d4daadff7d4dd797f89867cde11aeac607"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-quartz-core"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3007,12 +3021,6 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
-
-[[package]]
-name = "qrcode"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quinn"

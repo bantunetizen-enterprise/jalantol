@@ -16,6 +16,20 @@ fn legacy_format() -> u8 {
     1
 }
 
+/// Streams `r` into `h` using a 1 MiB buffer (128x larger than `io::copy`'s 8 KiB).
+pub(super) fn hash_reader(r: &mut impl Read, h: &mut Sha256) -> std::io::Result<u64> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        h.update(&buf[..n]);
+        total += n as u64;
+    }
+}
+
 /// A new restore folder name people can read: what was restored, which
 /// snapshot or version, and when. Four random hex digits keep two restores
 /// started in the same second apart.
@@ -44,8 +58,12 @@ pub fn recover(
     );
     let size = n - frames * OVERHEAD;
     let mut tmp = files::stage(output)?;
+    // Reuse a single frame buffer across the entire recovery instead of
+    // zero-allocating 8 MiB per frame on multi-GB restores.
+    let mut data = Vec::with_capacity(n.min(CHUNK) as usize);
     for i in 0..frames {
-        let mut data = vec![0; (n - i * CHUNK).min(CHUNK) as usize];
+        let want = (n - i * CHUNK).min(CHUNK) as usize;
+        data.resize(want, 0);
         file.read_exact(&mut data)?;
         tmp.write_all(&auth::unseal(
             key,
@@ -102,6 +120,10 @@ pub struct Job {
     /// --timeline` groups uploads by backup run without the catalog.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub run: i64,
+    /// This version did not look like its type, or looked encrypted. Such a
+    /// file is only a warning sign when the one before it did not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub odd: bool,
     /// Claim generation; every update by the worker must still own it.
     #[serde(skip)]
     pub claim: i64,
@@ -323,12 +345,16 @@ impl Job {
                 bytes.resize((total - index * CHUNK).min(CHUNK) as usize, 0);
                 stream.read_exact(&mut bytes)?;
                 wire.update(&bytes);
-                let plain = match key {
-                    Some(k) => auth::unseal(k, &bytes, &self.aad(index))?,
-                    None => std::mem::take(&mut bytes),
+                let decrypted;
+                let plain: &[u8] = match key {
+                    Some(k) => {
+                        decrypted = auth::unseal(k, &bytes, &self.aad(index))?;
+                        &decrypted
+                    }
+                    None => &bytes,
                 };
-                hash.update(&plain);
-                output.write_all(&plain)?;
+                hash.update(plain);
+                output.write_all(plain)?;
             }
             ensure!(stream.read(&mut [0])? == 0, "extra data after download");
             // Grow the range while it is quick, shrink it on a slow link.
@@ -559,7 +585,7 @@ impl Job {
                 "Shared Drive copy changed. Remove job and rescan"
             );
             let mut hash = Sha256::new();
-            std::io::copy(&mut file, &mut hash)?;
+            hash_reader(&mut file, &mut hash)?;
             self.unchanged(&file)?;
             ensure!(
                 hex::encode(hash.finalize()) == self.hash,
@@ -653,7 +679,7 @@ impl Job {
             wire_at = (self.done / CHUNK) * CHUNK;
         } else if self.encrypted {
             let prefix = (self.done / CHUNK) * self.payload();
-            std::io::copy(&mut (&mut file).take(prefix), &mut plain)?;
+            hash_reader(&mut (&mut file).take(prefix), &mut plain)?;
         }
         let mut hashed = self.done / CHUNK;
         while self.done < total {
@@ -843,7 +869,7 @@ impl Hub {
         };
         let mut queue = self.runtime.restores.lock().unwrap();
         if queue.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<RestoreRequest>();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<RestoreRequest>(64);
             let h = self.clone();
             std::thread::spawn(move || {
                 while let Ok(r) = rx.recv() {
@@ -855,13 +881,24 @@ impl Hub {
         queue
             .as_ref()
             .unwrap()
-            .send(RestoreRequest {
+            .try_send(RestoreRequest {
                 id,
                 job,
                 verify,
                 canary,
             })
-            .map_err(|_| anyhow::anyhow!("restore worker stopped"))?;
+            .map_err(|e| match e {
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    let _ = self.db().execute(
+                        "UPDATE jobs SET state='done' WHERE id=? AND state='restoring'",
+                        [id],
+                    );
+                    anyhow::anyhow!("Too many restores queued; wait for current restores to finish")
+                }
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    anyhow::anyhow!("restore worker stopped")
+                }
+            })?;
         Ok(())
     }
     /// Checks a read-back's Drive digest against the stored checksum. Versions
@@ -898,6 +935,21 @@ impl Hub {
             let run = run_name(if canary { "test" } else { "file" }, id)?;
             let rel = format!("{run}/{}", job.path);
             self.materialize(&job, &rel)?;
+            if canary {
+                // Keep only the newest monthly canary directory so `restore_dir`
+                // does not accumulate 64 MiB/month indefinitely.
+                for e in fs::read_dir(&self.restore).into_iter().flatten().flatten() {
+                    let Some(name) = e.file_name().into_string().ok() else {
+                        continue;
+                    };
+                    if name.starts_with("restore-test-")
+                        && name != run
+                        && e.metadata().is_ok_and(|m| m.is_dir())
+                    {
+                        let _ = fs::remove_dir_all(e.path());
+                    }
+                }
+            }
             Ok(format!("Restored to {rel}"))
         })();
         // The health canary proves a real download and decryption end to end,

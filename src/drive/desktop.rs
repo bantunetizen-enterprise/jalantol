@@ -15,8 +15,8 @@ pub(super) fn command(name: &str) -> Command {
     };
     c
 }
-/// Reaps a dialog process in the background so it never lingers as a zombie.
-#[cfg(feature = "tray")]
+/// Reaps a dialog/notification process in the background so it never lingers as a zombie.
+#[cfg(any(feature = "tray", target_os = "macos", target_os = "linux"))]
 fn reap(child: std::io::Result<std::process::Child>) {
     if let Ok(mut child) = child {
         std::thread::spawn(move || {
@@ -25,47 +25,101 @@ fn reap(child: std::io::Result<std::process::Child>) {
     }
 }
 pub fn gpu_busy(limit: u8) -> bool {
-    limit > 0
-        && command("nvidia-smi")
+    if limit == 0 {
+        return false;
+    }
+    static MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if MISSING.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, u8)>> = std::sync::Mutex::new(None);
+    let max_util = {
+        let guard = CACHE.lock().unwrap();
+        if let Some((at, util)) = *guard
+            && at.elapsed() < std::time::Duration::from_secs(30)
+        {
+            return util >= limit;
+        }
+        drop(guard);
+        let util = match command("nvidia-smi")
             .args([
                 "--query-gpu=utilization.gpu",
                 "--format=csv,noheader,nounits",
             ])
             .output()
-            .is_ok_and(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter_map(|v| v.trim().parse::<u8>().ok())
-                    .any(|n| n >= limit)
-            })
+        {
+            Ok(o) => String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|v| v.trim().parse::<u8>().ok())
+                .max()
+                .unwrap_or(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                MISSING.store(true, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+            Err(_) => 0,
+        };
+        *CACHE.lock().unwrap() = Some((std::time::Instant::now(), util));
+        util
+    };
+    max_util >= limit
 }
 /// A desktop notification. The text travels in an environment variable, so
 /// folder names never become part of a script. `warn` shows a warning icon.
 fn notify(text: &str, warn: bool) {
     #[cfg(target_os = "macos")]
-    let _ = command("osascript")
-        .env("JT_NOTE", text)
-        .args([
-            "-e",
-            // A warning also plays the alert sound.
-            if warn {
-                r#"display notification (system attribute "JT_NOTE") with title "Jalantol" sound name "Basso""#
-            } else {
-                r#"display notification (system attribute "JT_NOTE") with title "Jalantol""#
-            },
-        ])
-        .status();
+    reap(
+        command("osascript")
+            .env("JT_NOTE", text)
+            .args([
+                "-e",
+                // A warning also plays the alert sound.
+                if warn {
+                    r#"display notification (system attribute "JT_NOTE") with title "Jalantol" sound name "Basso""#
+                } else {
+                    r#"display notification (system attribute "JT_NOTE") with title "Jalantol""#
+                },
+            ])
+            .spawn(),
+    );
     #[cfg(target_os = "linux")]
-    let _ = command("notify-send")
-        .args(if warn {
-            ["-u", "critical"]
-        } else {
-            ["-u", "normal"]
-        })
-        .args(["Jalantol", text])
-        .status();
+    reap(
+        command("notify-send")
+            .args(if warn {
+                ["-u", "critical"]
+            } else {
+                ["-u", "normal"]
+            })
+            .args(["Jalantol", text])
+            .spawn(),
+    );
     #[cfg(windows)]
-    let _=command("powershell.exe").env("JT_NOTE", text).env("JT_ICON", if warn {"Warning"} else {"Information"}).args(["-NoProfile","-NonInteractive","-Command",r#"Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::($env:JT_ICON); $n.Visible=$true; $n.ShowBalloonTip(8000,'Jalantol',$env:JT_NOTE,$(if($env:JT_ICON -eq 'Warning'){2}else{1})); Start-Sleep 9; $n.Dispose()"#]).status();
+    {
+        static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let text = text.to_owned();
+        let icon = if warn { "Warning" } else { "Information" };
+        let spawned = std::thread::Builder::new()
+            .name("notify".into())
+            .spawn(move || {
+                let _ = command("powershell.exe")
+                    .env("JT_NOTE", text)
+                    .env("JT_ICON", icon)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        r#"Add-Type -AssemblyName System.Windows.Forms; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::($env:JT_ICON); $n.Visible=$true; $n.ShowBalloonTip(8000,'Jalantol',$env:JT_NOTE,$(if($env:JT_ICON -eq 'Warning'){2}else{1})); Start-Sleep 9; $n.Dispose()"#,
+                    ])
+                    .status();
+                IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            });
+        if spawned.is_err() {
+            IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let _ = (text, warn);
 }
@@ -85,12 +139,16 @@ fn alarms(h: &Hub) -> (BTreeSet<String>, u64) {
         })
         .collect();
     let gone = h
-        .db()
-        .query_row(
-            "SELECT count(*) FROM invalid WHERE reason IN (?,?)",
-            [catalog::TRASHED, catalog::DELETED],
-            |r| r.get(0),
-        )
+        .reader()
+        .ok()
+        .and_then(|db| {
+            db.query_row(
+                "SELECT count(*) FROM invalid WHERE reason IN (?,?)",
+                [catalog::TRASHED, catalog::DELETED],
+                |r| r.get(0),
+            )
+            .ok()
+        })
         .unwrap_or(0);
     (held, gone)
 }
@@ -104,8 +162,19 @@ pub fn monitor(h: Arc<Hub>) {
         let mut inhibitor: Option<std::process::Child> = None;
         loop {
             std::thread::sleep(Duration::from_secs(5));
+            if h.runtime
+                .stopping
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                #[cfg(not(windows))]
+                if let Some(mut c) = inhibitor.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                return;
+            }
             let Ok(p) = h.prefs() else { continue };
-            let db = h.db();
+            let Ok(db) = h.reader() else { continue };
             let active = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('uploading','restoring'))",

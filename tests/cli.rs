@@ -12,6 +12,12 @@ use tempfile::tempdir;
 const BIN: &str = env!("CARGO_BIN_EXE_jalantol");
 const KEY: &str = "fedcba0987654321fedcba0987654321";
 
+/// Jalantol's data folder for every process these tests start.
+fn state() -> &'static Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| tempdir().unwrap()).path()
+}
+
 /// A share with a fixed key, its address, and the banner it printed.
 struct Share(
     Child,
@@ -55,6 +61,7 @@ fn share(root: &Path) -> Share {
 
 fn jalantol(key: &str, args: &[&str]) -> std::process::Output {
     Command::new(BIN)
+        .env("JALANTOL_STATE_DIR", state())
         .env("JALANTOL_TOKEN", key)
         .args(args)
         .output()
@@ -181,6 +188,7 @@ fn a_run_with_no_key_and_nobody_to_type_one_says_what_fixes_it() {
     // No share needed: the key is asked for before connecting. Port 9 has no
     // stored key on any machine that runs the tests.
     let out = Command::new(BIN)
+        .env("JALANTOL_STATE_DIR", state())
         .env_remove("JALANTOL_TOKEN")
         .args(["ls", "127.0.0.1:9"])
         .current_dir(dir.path())
@@ -190,4 +198,59 @@ fn a_run_with_no_key_and_nobody_to_type_one_says_what_fixes_it() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("jalantol key save 127.0.0.1:9"), "{text}");
+}
+
+#[cfg(windows)]
+#[test]
+fn stop_event_stops_a_key_file_share_cleanly() {
+    use sha2::{Digest, Sha256};
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent},
+    };
+
+    let dir = tempdir().unwrap();
+    let key_file = dir.path().join("share.key");
+    fs::write(&key_file, format!("{KEY}\n")).unwrap();
+    let mut child = Command::new(BIN)
+        .env("JALANTOL_STATE_DIR", state())
+        .arg("serve")
+        .arg(dir.path())
+        .args(["--port", "0", "--key-file"])
+        .arg(&key_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        if line.unwrap().starts_with("Press Ctrl") {
+            break;
+        }
+    }
+    let canonical = fs::canonicalize(&key_file).unwrap();
+    let shown = canonical
+        .display()
+        .to_string()
+        .trim_start_matches(r"\\?\")
+        .to_lowercase();
+    let fp = hex::encode(Sha256::digest(shown.as_bytes()))[..12].to_owned();
+    let wide: Vec<u16> = format!("Local\\JalantolStop-{fp}\0")
+        .encode_utf16()
+        .collect();
+    // SAFETY: wide is NUL-terminated UTF-16; handle is checked before use.
+    let signaled = unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+        assert!(!h.is_null(), "named stop event not created");
+        let ok = SetEvent(h) != 0;
+        CloseHandle(h);
+        ok
+    };
+    assert!(signaled);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Stopping: finishing open transfers"),
+        "{stderr}"
+    );
 }

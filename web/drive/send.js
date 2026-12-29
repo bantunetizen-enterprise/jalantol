@@ -2,6 +2,8 @@
 const el = id => document.getElementById(id);
 const invoke = window.__TAURI__.core.invoke;
 let paths = [], chosen = {}, survey = null, devices = [], busy = false, looked = 0;
+// The newest transfer and what it holds, so "Undo" can put the selection back.
+let newest = { id: "", paths: [] };
 
 const size = n => {
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -104,11 +106,17 @@ async function find() {
   try { devices = await invoke("send_devices"); }
   catch (e) { devices = []; problem = String(e); }
   const known = [];
+  // A device may be named in a transfer and stored by its address: one row.
+  const place = host => {
+    const [, at, port = "7433"] = host.match(/^(.*?)(?::(\d+))?$/);
+    const d = devices.find(d => d.ip === at || d.name.toLowerCase() === at.toLowerCase());
+    return { host, online: d ? d.online : null, at: (d ? d.ip : at.toLowerCase()) + ":" + port };
+  };
   for (const d of devices)
-    for (const port of d.ports) known.push({ host: port === 7433 ? d.name : d.name + ":" + port, name: d.name, online: d.online, port });
-  for (const host of chosen.recent || [])
-    if (!known.some(k => k.host === host)) known.push({ host, name: host, online: null });
-  const rank = k => { const i = (chosen.recent || []).indexOf(k.host); return (k.online === false ? 100 : 0) + (i < 0 ? 50 : i); };
+    for (const port of d.ports) known.push(place(port === 7433 ? d.name : d.name + ":" + port));
+  const recent = (chosen.recent || []).map(place);
+  for (const r of recent) if (!known.some(k => k.at === r.at)) known.push(r);
+  const rank = k => { const i = recent.findIndex(r => r.at === k.at); return (k.online === false ? 100 : 0) + (i < 0 ? 50 : i); };
   known.sort((a, b) => rank(a) - rank(b) || a.host.localeCompare(b.host));
   const rows = known.map(k => {
     const row = make("button", undefined, "device");
@@ -131,7 +139,8 @@ async function find() {
   ready();
 }
 const send = host => task("Preparing…", async () => {
-  await invoke("send_start", { options: { host, paths, clean: el("cleanPhotos").checked, secrets: el("allowSecrets").checked } });
+  const id = await invoke("send_start", { options: { host, paths, clean: el("cleanPhotos").checked, secrets: el("allowSecrets").checked } });
+  newest = { id, paths };
   await select([], false);
   await jobs();
 });
@@ -162,6 +171,7 @@ el("hash").onclick = () => task("Reading the files…", async () => {
   el("output").textContent = (await invoke("send_hash", { paths })).trim();
   el("output").hidden = false;
 });
+el("synced").onclick = () => task("", () => invoke("open_page", { page: "sync.html" }));
 el("syncIt").onclick = () => {
   el("syncForm").hidden = !el("syncForm").hidden;
   if (!el("syncHost").options.length) el("message").textContent = "Save the key of a device first.";
@@ -169,13 +179,14 @@ el("syncIt").onclick = () => {
 el("syncStart").onclick = () => task("Setting up the sync…", async () => {
   if (!el("syncHost").value) throw "Save the key of a device first.";
   el("output").textContent = (await invoke("send_schedule", { host: el("syncHost").value, folder: paths[0], every: el("syncEvery").value })).trim();
-  el("output").hidden = false;
+  el("output").hidden = el("synced").hidden = false;
 });
 
 /* Transfers. Rows are kept between updates, so buttons stay under the pointer. */
 const rows = new Map();
 const says = {
   asking: () => "Waiting for someone on the other device to accept",
+  soon: j => "Sends in " + plural(j.left, "second"),
   queued: () => "Starts soon",
   away: () => "Waiting for the device to be back",
   paused: () => "Paused",
@@ -204,9 +215,16 @@ function row(job) {
     button.onclick = () => invoke(cmd, { id: job.id }).catch(e => (el("message").textContent = String(e))).then(jobs);
   };
   r.act.hidden = done && !job.shown;
-  act(r.act, done ? "Show in folder" : running ? "Pause" : "Retry", done ? "send_reveal" : running ? "send_pause" : "send_retry");
-  if (job.state === "paused") r.act.textContent = "Resume";
-  act(r.drop, done ? "Clear" : "Cancel", "send_remove");
+  const verb = { done: ["Show in folder", "send_reveal"], soon: ["Send now", "send_retry"], paused: ["Resume", "send_retry"] }[job.state]
+    || (running ? ["Pause", "send_pause"] : ["Retry", "send_retry"]);
+  act(r.act, ...verb);
+  act(r.drop, done ? "Clear" : job.state === "soon" ? "Undo" : "Cancel", "send_remove");
+  if (job.state === "soon") r.drop.onclick = () => task("", async () => {
+    await invoke("send_remove", { id: job.id });
+    await jobs();
+    if (newest.id === job.id && !paths.length) await select(newest.paths);
+    return "Taken back. Nothing was sent.";
+  });
   return r.box;
 }
 async function jobs() {

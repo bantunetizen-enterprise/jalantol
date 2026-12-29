@@ -256,6 +256,52 @@ fn a_stopped_transfer_continues_where_it_was() {
     assert_eq!(count(&b.inbox()), 2, "nothing arrived twice");
 }
 
+/// The desktop's progress bar and time left come from these numbers.
+#[test]
+fn one_large_file_reports_its_progress() {
+    let b = Bench::new(&["--drop-only", "--limit", "8M"]);
+    let large = b.mine("big.bin", &noise(24 << 20));
+    let id = b.ok(&["outbox", "add", &b.host(), &large]);
+    let said = b.ok(&["outbox", "run", id.trim(), "--json"]);
+    let done: Vec<u64> = said
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|e| e["event"] == "progress")
+        .map(|e| e["done"].as_u64().unwrap())
+        .collect();
+    let size = 24 << 20;
+    assert!(done.iter().any(|d| (1..size).contains(d)), "{done:?}");
+    assert!(
+        done.is_sorted() && done.iter().all(|d| *d <= size),
+        "{done:?}"
+    );
+}
+
+#[test]
+fn large_files_travel_together() {
+    let b = Bench::new(&["--drop-only", "--limit", "8M"]);
+    let files: Vec<String> = (0..4)
+        .map(|i| b.mine(&format!("{i}.bin"), &noise(5 << 20)))
+        .collect();
+    let list = b.dir.path().join("list");
+    fs::write(&list, files.join("\0")).unwrap();
+    let mut child = b
+        .command(&["send", &b.host(), "--paths-from", list.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut most = 0;
+    while child.try_wait().unwrap().is_none() {
+        let parts = fs::read_dir(b.inbox()).unwrap().flatten();
+        let parts = parts.filter(|e| e.file_name().to_string_lossy().ends_with(".part"));
+        most = most.max(parts.count());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(child.wait().unwrap().success());
+    assert!((2..=4).contains(&most), "{most} at once");
+    assert_eq!(count(&b.inbox()), 4);
+}
+
 #[test]
 fn a_file_that_changes_while_it_is_sent_is_not_kept() {
     let b = Bench::new(&["--inbox"]);

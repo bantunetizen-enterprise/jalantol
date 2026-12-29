@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInPlace, Payload},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,7 +35,7 @@ pub fn capture_env() {
                 continue;
             };
             if let Ok(v) = value.into_string() {
-                keys.insert(name.clone(), Zeroizing::new(v));
+                keys.insert(name.to_ascii_uppercase(), Zeroizing::new(v));
             }
             // SAFETY: called at the start of `drive::run`, before this process
             // starts any thread that could read the environment concurrently.
@@ -67,7 +67,10 @@ fn parse_key(name: &str, text: &str) -> Result<Zeroizing<[u8; 32]>> {
 
 pub fn env_key(name: &str) -> Result<Option<Zeroizing<[u8; 32]>>> {
     if let Some(keys) = CAPTURED.get() {
-        return keys.get(name).map(|v| parse_key(name, v)).transpose();
+        return keys
+            .get(&name.to_ascii_uppercase())
+            .map(|v| parse_key(name, v))
+            .transpose();
     }
     match std::env::var(name) {
         Ok(s) => Ok(Some(parse_key(name, &Zeroizing::new(s))?)),
@@ -78,17 +81,72 @@ pub fn env_key(name: &str) -> Result<Option<Zeroizing<[u8; 32]>>> {
 
 /// Keys `drive keys set` can keep on this computer, sealed with the vault key
 /// (like the Google sign-in), and the file each one is kept in.
-pub const STORED_KEYS: [(&str, &str); 2] = [
+pub const STORED_KEYS: [(&str, &str); 3] = [
     ("JALANTOL_BACKUP_KEY", "backup-key.bin"),
     ("JALANTOL_RECOVERY_KEY", "recovery-key.bin"),
+    ("JALANTOL_PAIR_KEY", "pair-key.bin"),
 ];
 
+fn valid_peer_key_suffix(peer: &str) -> bool {
+    !peer.is_empty()
+        && peer.len() <= 50
+        && !peer.starts_with('-')
+        && peer
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
 fn stored_file(base: &Path, env: &str) -> Result<std::path::PathBuf> {
-    let (_, file) = STORED_KEYS
-        .iter()
-        .find(|(name, _)| *name == env)
-        .context("this key cannot be stored")?;
-    Ok(base.join(file))
+    if let Some((_, file)) = STORED_KEYS.iter().find(|(name, _)| *name == env) {
+        return Ok(base.join(file));
+    }
+    if let Some(peer) = env.strip_prefix("JALANTOL_PAIR_KEY_")
+        && valid_peer_key_suffix(peer)
+    {
+        return Ok(base.join(format!("pair-key-{peer}.bin")));
+    }
+    bail!("this key cannot be stored")
+}
+
+/// Peers that have an individual pairing key sealed in `base`.
+pub fn list_stored_peer_keys(base: &Path) -> Vec<String> {
+    let mut peers: Vec<String> = fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            if !e.file_type().ok()?.is_file() {
+                return None;
+            }
+            let name = e.file_name().into_string().ok()?;
+            let peer = name.strip_prefix("pair-key-")?.strip_suffix(".bin")?;
+            valid_peer_key_suffix(peer).then(|| peer.to_owned())
+        })
+        .collect();
+    peers.sort();
+    peers
+}
+
+/// Peers that have `JALANTOL_PAIR_KEY_<peer>` set in the process environment.
+pub fn env_peer_keys() -> Vec<String> {
+    let mut peers: Vec<String> = if let Some(keys) = CAPTURED.get() {
+        keys.keys()
+            .filter_map(|k| {
+                let peer = k.strip_prefix("JALANTOL_PAIR_KEY_")?;
+                valid_peer_key_suffix(peer).then(|| peer.to_owned())
+            })
+            .collect()
+    } else {
+        std::env::vars_os()
+            .filter_map(|(k, _)| {
+                let k = k.into_string().ok()?;
+                let peer = k.strip_prefix("JALANTOL_PAIR_KEY_")?;
+                valid_peer_key_suffix(peer).then(|| peer.to_owned())
+            })
+            .collect()
+    };
+    peers.sort();
+    peers
 }
 
 /// Whether `drive keys set` stored this key on this computer.
@@ -193,18 +251,13 @@ pub fn vault(create: bool) -> Result<Zeroizing<[u8; 32]>> {
 // purpose and, for backups, the Drive file ID, frame number and original size.
 pub fn seal(key: &[u8; 32], data: &[u8], aad: &str) -> Result<Vec<u8>> {
     let nonce = random::<24>()?;
-    let mut out = nonce.to_vec();
-    out.extend(
-        XChaCha20Poly1305::new(key.into())
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: data,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow::anyhow!("encryption failed"))?,
-    );
+    let mut out = Vec::with_capacity(24 + data.len() + 16);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(data);
+    let tag = XChaCha20Poly1305::new(key.into())
+        .encrypt_in_place_detached(XNonce::from_slice(&nonce), aad.as_bytes(), &mut out[24..])
+        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    out.extend_from_slice(&tag);
     Ok(out)
 }
 /// Deterministic authenticated encryption for backup frames (format 2).
@@ -230,18 +283,13 @@ pub fn seal_frame(key: &[u8; 32], data: &[u8], aad: &str) -> Result<Vec<u8>> {
     mac.update(data);
     let tag = mac.finalize().into_bytes();
     let nonce = &tag[..24];
-    let mut out = nonce.to_vec();
-    out.extend(
-        XChaCha20Poly1305::new(key.into())
-            .encrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: data,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow::anyhow!("encryption failed"))?,
-    );
+    let mut out = Vec::with_capacity(24 + data.len() + 16);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(data);
+    let auth_tag = XChaCha20Poly1305::new(key.into())
+        .encrypt_in_place_detached(XNonce::from_slice(nonce), aad.as_bytes(), &mut out[24..])
+        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    out.extend_from_slice(&auth_tag);
     Ok(out)
 }
 pub fn unseal(key: &[u8; 32], data: &[u8], aad: &str) -> Result<Vec<u8>> {
@@ -270,11 +318,22 @@ pub fn http() -> Result<reqwest::blocking::Client> {
         .no_proxy()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(180))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(60))
         .build()?)
 }
 
+fn shared_http() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let c = http()?;
+    Ok(CLIENT.get_or_init(|| c))
+}
+
 fn exchange(form: &[(&str, &str)]) -> Result<Value> {
-    let response = http()?
+    let response = shared_http()?
         .post("https://oauth2.googleapis.com/token")
         .form(form)
         .send()
@@ -282,11 +341,18 @@ fn exchange(form: &[(&str, &str)]) -> Result<Value> {
     if response.status().is_server_error() || response.status().as_u16() == 429 {
         bail!("retry: Google token service unavailable")
     }
-    ensure!(
-        response.status().is_success(),
-        "Google token exchange failed ({}). Check your Desktop OAuth client and repeat drive login.",
-        response.status()
-    );
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.json::<Value>().unwrap_or(Value::Null);
+        if body["error"].as_str() == Some("invalid_grant") {
+            bail!(
+                "Google sign-in expired or was revoked (invalid_grant). Apps in Google Cloud Testing mode expire after 7 days: click Reconnect in the desktop app, or run `jalantol drive login`."
+            );
+        }
+        bail!(
+            "Google token exchange failed ({status}). Check your Desktop OAuth client and repeat drive login."
+        );
+    }
     Ok(response.json()?)
 }
 impl Credentials {
@@ -312,7 +378,7 @@ impl Credentials {
     }
     /// Invalidates the refresh token at Google. An already invalid token counts as revoked.
     pub fn revoke(&self) -> Result<()> {
-        let response = http()?
+        let response = shared_http()?
             .post("https://oauth2.googleapis.com/revoke")
             .form(&[("token", self.refresh_token.as_str())])
             .send()

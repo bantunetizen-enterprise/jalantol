@@ -6,7 +6,8 @@
 
 use crate::{
     access::{self, Answer, Proposal},
-    client::{self, Peer},
+    awake,
+    client::{self, Peer, SMALL, WORKERS},
     files, photo, sensitive,
     server::{BATCH_FILES, Item},
 };
@@ -18,12 +19,13 @@ use std::{
     fs,
     io::Write,
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-/// Files up to this size travel together.
-const SMALL: u64 = 256 << 10;
 const BATCH_BYTES: u64 = 8 << 20;
 /// How long a sender waits for the inbox's owner to answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(300);
@@ -46,7 +48,18 @@ pub struct Job {
     pub keep: bool,
     /// Remove location and camera data from photos.
     pub clean: bool,
+    /// Bytes per second, at most.
+    #[serde(default)]
+    pub limit: Option<u64>,
     pub pieces: Vec<Piece>,
+}
+
+impl Job {
+    pub fn peer(&self) -> Result<Peer> {
+        let mut peer = Peer::new(self.host.clone())?;
+        peer.set_limit(self.limit);
+        Ok(peer)
+    }
 }
 
 /// What a selection holds, before anything is sent.
@@ -213,6 +226,9 @@ pub fn deliver(
     if ready.is_empty() {
         return Ok(failed);
     }
+    // An offline device ends here, before this computer is kept awake for it.
+    peer.check()?;
+    let _awake = awake::start();
     let offer = ask(peer, &ready, report)?;
     let how = client::How {
         keep: job.keep,
@@ -224,6 +240,10 @@ pub fn deliver(
         .map(|p| p.size)
         .sum();
     let arrived = AtomicU64::new(earlier);
+    // Bytes under way in each worker's current file, so one large file moves
+    // the progress too.
+    let under_way: [Arc<AtomicU64>; WORKERS] = Default::default();
+    let all: u64 = earlier + ready.iter().map(|(_, _, size)| size).sum::<u64>();
     let before = client::moved();
     let over = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -241,7 +261,10 @@ pub fn deliver(
                 if last.elapsed() >= Duration::from_millis(500) {
                     last = Instant::now();
                     let moved = client::moved().saturating_sub(before);
-                    report.progress(arrived.load(Ordering::Relaxed), moved);
+                    let now: u64 = under_way.iter().map(|b| b.load(Ordering::Relaxed)).sum();
+                    let done = arrived.load(Ordering::Relaxed) + now;
+                    report.progress(done.min(all), moved);
+                    awake::touch();
                 }
             }
         });
@@ -263,20 +286,45 @@ pub fn deliver(
             rest = later;
             failed += send_small(peer, job, now, &how, report, &arrived)?;
         }
-        for (index, piece, size) in large {
-            match send_large(peer, job, piece, &how) {
-                Ok(()) => {
-                    arrived.fetch_add(size, Ordering::Relaxed);
-                    report.arrived(index, piece);
-                }
-                Err(e) if fatal(&e) => return Err(e),
-                Err(e) => {
-                    failed += 1;
-                    report.failed(piece, &format!("{e:#}"));
-                }
+        // Several at once: each waits for its own disk flush at the end.
+        let (next, bad, stop) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(None));
+        std::thread::scope(|workers| {
+            for at in under_way.iter().take(large.len()) {
+                let (next, bad, stop, large) = (&next, &bad, &stop, &large);
+                let (how, arrived) = (&how, &arrived);
+                workers.spawn(move || {
+                    let stopped = || {
+                        let stop = stop.lock().unwrap_or_else(PoisonError::into_inner);
+                        Option::<anyhow::Error>::is_some(&stop)
+                    };
+                    while !stopped()
+                        && let Some((index, piece, size)) =
+                            large.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let sent = send_large(peer, job, piece, how, at);
+                        if sent.is_ok() {
+                            arrived.fetch_add(*size, Ordering::Relaxed);
+                        }
+                        at.store(0, Ordering::Relaxed);
+                        match sent {
+                            Ok(()) => report.arrived(*index, piece),
+                            Err(e) if fatal(&e) => {
+                                let mut stop = stop.lock().unwrap_or_else(PoisonError::into_inner);
+                                stop.get_or_insert(e);
+                            }
+                            Err(e) => {
+                                bad.fetch_add(1, Ordering::Relaxed);
+                                report.failed(piece, &format!("{e:#}"));
+                            }
+                        }
+                    }
+                });
             }
+        });
+        match stop.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(e) => Err(e),
+            None => Ok(failed + bad.into_inner()),
         }
-        Ok(failed)
     })
 }
 
@@ -376,7 +424,13 @@ fn send_small(
     Ok(failed)
 }
 
-fn send_large(peer: &Peer, job: &Job, piece: &Piece, how: &client::How) -> Result<()> {
+fn send_large(
+    peer: &Peer,
+    job: &Job,
+    piece: &Piece,
+    how: &client::How,
+    at: &Arc<AtomicU64>,
+) -> Result<()> {
     if job.clean && photo::kind(&piece.src) == photo::Kind::Cleanable {
         ensure!(
             fs::metadata(&piece.src)?.len() <= photo::MAX,
@@ -385,9 +439,9 @@ fn send_large(peer: &Peer, job: &Job, piece: &Piece, how: &client::How) -> Resul
         let mut tmp = tempfile::NamedTempFile::new()?;
         tmp.write_all(&load(job, piece)?)?;
         // The same photo cleans to the same bytes, so a retry still resumes.
-        return peer.put_streamed(tmp.path(), &piece.path, &token(piece)?, how);
+        return peer.put_streamed(tmp.path(), &piece.path, &token(piece)?, how, at);
     }
-    peer.put_streamed(&piece.src, &piece.path, &token(piece)?, how)
+    peer.put_streamed(&piece.src, &piece.path, &token(piece)?, how, at)
 }
 
 /// Names a file's upload across runs, so a retry finds the part that arrived.
@@ -414,6 +468,32 @@ pub struct Waiting {
     pub names: Vec<String>,
     /// The folder the first file is in.
     pub from: Option<PathBuf>,
+    /// Whether the device answers now, when that was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reachable: Option<bool>,
+}
+
+/// Sets `reachable` on every job, looking at each device once.
+pub fn probe(jobs: &mut [Waiting]) {
+    let hosts: HashSet<String> = jobs.iter().map(|j| j.host.clone()).collect();
+    let answers: Mutex<HashSet<String>> = Mutex::default();
+    std::thread::scope(|scope| {
+        for host in &hosts {
+            scope.spawn(|| {
+                let up = crate::devices::resolve(host).is_ok_and(|at| {
+                    std::net::TcpStream::connect_timeout(&at.into(), Duration::from_secs(2)).is_ok()
+                });
+                if up {
+                    let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
+                    answers.insert(host.clone());
+                }
+            });
+        }
+    });
+    let answers = answers.into_inner().unwrap_or_else(PoisonError::into_inner);
+    for job in jobs {
+        job.reachable = Some(answers.contains(&job.host));
+    }
 }
 
 impl Outbox {
@@ -474,6 +554,7 @@ impl Outbox {
                     .pieces
                     .first()
                     .and_then(|p| Some(PathBuf::from(crate::server::shown(p.src.parent()?)))),
+                reachable: None,
             });
         }
         all.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
@@ -500,7 +581,7 @@ impl Outbox {
             .append(true)
             .open(self.file(id, "done")?)?;
         let noted = Noted { report, notes };
-        let failed = deliver(&Peer::new(job.host.clone())?, &job, &done, &noted)?;
+        let failed = deliver(&job.peer()?, &job, &done, &noted)?;
         if failed == 0 {
             drop(lock);
             self.remove(id)?;

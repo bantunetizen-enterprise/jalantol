@@ -2,8 +2,8 @@
 
 <p align="center">
   <strong>Your files, on every device you own. No cloud in the middle.</strong><br>
-  Share a folder over Tailscale, open it in any browser, or sync it from the terminal.<br>
-  One Rust executable for Windows, macOS and Linux, from laptops to a DGX Spark.
+  Share a folder over Tailscale, open it in any browser, sync it two-way, or back it up encrypted to Google Drive.<br>
+  One fast Rust executable (plus an optional desktop app) for Windows, macOS, Linux and DGX Spark.
 </p>
 
 <p align="center">
@@ -24,6 +24,7 @@
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#why-jalantol">Why Jalantol</a> ·
+  <a href="#desktop-app">Desktop app</a> ·
   <a href="#google-drive">Google Drive</a> ·
   <a href="#get-jalantol">Get Jalantol</a> ·
   <a href="#file-transfers">File transfers</a> ·
@@ -32,9 +33,13 @@
   <a href="#troubleshooting">Troubleshooting</a>
 </p>
 
-![A shared Studio folder in the browser, with two files ticked and a Download ZIP button](docs/screenshots/studio.png)
+<p align="center">
+  <img src="docs/screenshots/demo.gif" width="820" alt="Animated demo: connecting with an access key, ticking two files to download as a ZIP, opening Inbox and uploading a photo with a progress bar">
+</p>
 
-Keep the footage on your Windows PC, grab a shot list from your Mac, and pull a training run onto a DGX Spark. Any machine can host. Only the host needs Jalantol for browser access. For command-line transfers and recurring sync, install Jalantol on the second machine too.
+<p align="center"><em>The real share page with demo files: connect, pick, download as a ZIP, drop a file in.</em></p>
+
+Keep raw footage on your Windows PC, grab a shot list from your Mac, stream audio or photos straight to your phone, and pull a 300 MB checkpoint onto a DGX Spark. Any machine can host. Only the host needs Jalantol for browser access; for command-line transfers and recurring sync, install Jalantol on the second machine too.
 
 ## Why Jalantol
 
@@ -42,34 +47,34 @@ Keep the footage on your Windows PC, grab a shot list from your Mac, and pull a 
 <tr>
 <td width="33%" valign="top">
 
-**Nothing to install on the other side.** Phones, tablets and laptops open the share in a browser: browse, search, sort, download a whole selection as one ZIP, or, on a share started with `--write`, drop files in to upload.
+**Nothing to install on the other side.** Phones, tablets and laptops open the share in any browser: browse in List or Grid view, preview photos, docs, audio & video inline, download a selection as one ZIP, or drop files & voice notes into a `--write` or `--drop-only` share.
 
 </td>
 <td width="33%" valign="top">
 
-**Private by default.** Listens only on this computer or your Tailscale address, makes a fresh random key at every start, rejects unexpected Host headers and stays read-only until you add `--write`.
+**Private by default.** Listens only on loopback or your Tailscale IPv4 address, mints a fresh random key at every start, rejects unexpected Host headers, stays read-only until you pass `--write`, and lets you share one file via an expiring guest link without revealing the folder key.
 
 </td>
 <td width="33%" valign="top">
 
-**Every byte checked.** Each file is verified with SHA-256 and staged beside its destination, then moved into place. A failed file never replaces a good one.
+**Every byte checked.** Each file is verified with SHA-256 and staged beside its destination before moving into place. Interrupted transfers (`>= 4 MiB`) resume cleanly, and a failed file never replaces a good one.
 
 </td>
 </tr>
 <tr>
 <td valign="top">
 
-**Fast on big and small files.** Up to 32 small files at once, folder hashes skip unchanged subtrees, changed files of 8 MiB or more send only their changed chunks, and interrupted downloads resume.
+**Fast on big and small files.** Up to 32 small files at once, Merkle folder hashes skip unchanged subtrees in one request, changed files of `>= 8 MiB` send only their changed FastCDC chunks, and optional `--limit` keeps video calls smooth.
 
 </td>
 <td valign="top">
 
-**Sync that respects your data.** One-way or two-way, once or every hour. Deletions never propagate, conflicts keep both versions, and `--dry-run` shows the plan first.
+**Sync that respects your data.** One-way or two-way, once or scheduled in the background. Deletions propagate only when you ask (into `.jalantol-trash` for 30 days), conflicts keep both versions with side-by-side diffs, `--max-change` blocks ransomware blasts, and `--dry-run` shows the plan first.
 
 </td>
 <td valign="top">
 
-**A desktop app when you want one.** Share a folder with two clicks, watch it from the tray, and back up to Google Drive with encryption, scheduling and verified recovery.
+**A polished desktop app too.** Share with quick recipes, sync with visual text & image conflict previews, watch everything from the tray, and run encrypted Google Drive backups with provable test restores and kit-free recovery.
 
 </td>
 </tr>
@@ -81,38 +86,24 @@ Keep the footage on your Windows PC, grab a shot list from your Mac, and pull a 
   <img src="docs/screenshots/terminal-sync.svg" width="100%" alt="Recorded jalantol sync output: a first sync copies 8 files, a second sync after a new checkpoint reuses 309,682,931 of 314,572,800 bytes and transfers 4.9 MB, and an hourly sync prints when it runs next">
 </p>
 
-<p align="center"><em>Real Jalantol 0.8.1 output from a demo share. After training rewrites a 300 MB checkpoint, the second sync sends 4.9 MB.</em></p>
+<p align="center"><em>Real Jalantol output from a demo share. After training rewrites a 300 MB checkpoint, the second sync sends 4.9 MB.</em></p>
 
 ### How it works
 
-```mermaid
-flowchart LR
-    subgraph tailnet["Your tailnet · encrypted by Tailscale"]
-        host["🖥️ Windows PC<br/>jalantol serve"]
-        mac["💻 Mac<br/>any browser"]
-        phone["📱 Phone<br/>any browser"]
-        spark["⚡ DGX Spark<br/>jalantol sync"]
-    end
-    mac -- "browse · download · upload" --> host
-    phone -- "browse · download · upload" --> host
-    spark <-- "sync · SHA-256 verified · deltas" --> host
-    host -. "optional encrypted backup" .-> drive[("☁️ Google Drive")]
-```
+<p align="center">
+  <img src="docs/flow.svg" width="100%" alt="A Windows PC shares a folder: a Mac and a phone browse, download and upload in a browser, a DGX Spark syncs with it, and an encrypted backup can go to Google Drive">
+</p>
 
-The host serves one folder over plain HTTP inside Tailscale's encrypted WireGuard tunnels, behind an access key. Nothing is uploaded to a third party unless you turn on Drive backups.
+The host serves one folder over HTTP inside Tailscale's encrypted WireGuard tunnels, behind an access key. Nothing is uploaded to a third party unless you turn on Google Drive backups.
 
-### What's new in 0.8.4
+### Highlights in 0.8.7 & latest
 
-- **Shares that run on their own:** `jalantol service install FOLDER` turns a Linux share into a hardened systemd service with a fixed key that survives reboots and logouts, and keys no longer end up in service logs.
-- **Syncs that run on their own:** `jalantol key save HOST` keeps a share's key in the OS credential store (or, on a headless Linux machine, a file only you can read), and `sync --schedule 1h` runs the sync hidden and logged: Task Scheduler on Windows, a systemd timer on Linux, launchd on macOS. `jalantol schedules` lists them with their last result.
-- **Scheduler-friendly syncs:** `--quiet`, `--log` with the cause of each failure, a `--max-time` that saves its progress, distinct exit codes, and a retry within 30 seconds after a host reboots.
-- **The desktop app can keep a share's key** across restarts, and runs on DGX Spark.
-- **Ransomware guard:** an upload in which most files changed at once or within a day, files stopped looking like their type or now look encrypted, or one ransom note appeared in several folders, is held until you look, with a desktop notification; backups trashed outside Jalantol raise an alert; `drive status --check` tells a monitor; `restore-drive --timeline` finds the last clean run and `--compare` shows which files were hit; `sync --max-change 30` refuses to spread a damaged folder.
-- **No real keys or addresses in the repository:** every push is checked for keys, tokens and Tailscale addresses.
+- **Browser Share & Media Studio:** List/Grid view with lazy thumbnails, clickable Folder Composition Bar, category filter pills with byte totals, instant local + subfolder search, `Auto / Dark / Light` themes, Compact mode, `Phone QR`, live SSE file-arrival updates, Range-streamed audio/video with a persistent **Mini-Player** (playlist auto-advance, Sleep timer, **Waveform Scrubber**, **Voice Boost** EQ, **A–B Loop**, timestamp notes), Video **Picture-in-Picture** & **Grab Frame (PNG)**, Photo **Filmstrip** & **Slideshow** (rotate/zoom/copy), **Markdown / Pretty JSON / sortable CSV** previews with `Ctrl+F` find-in-file, noise-filtered **Voice Notes**, optional **Optimize photos & strip GPS**, and expiring single-file **Share links** with QR & revocation.
+- **Desktop app (`jalantol-desktop`):** Quick share recipes & up to 8 saved **Recent** presets, **Drop-only inbox**, **Auto-stop** timers, **Speed limit**, live throughput sparklines & chimes, 2-step **Key QR** (30s auto-hide), side-by-side **Compare** conflict viewer for both **text** (LCS line + inline word diffs, lockstep scroll) and **images**, **Direct Drive Restore (no kit needed)** with timeline picker, free disk-space badges, one-click **Compact catalog**, cross-page **Dark / Light / Auto** theme sync, `Ctrl+K` / `⌘K` command palette, and rich tray controls.
+- **CLI power tools & automation:** `jalantol doctor --check`, `jalantol ping` (latency, throughput & DERP detection), `jalantol devices --scan`, `jalantol ls --search` / `--sort` / `--recursive`, `jalantol get/send --replace` (atomic CAS + FastCDC delta), `jalantol guest {create,list,revoke}`, `jalantol verify` (read-only end-to-end SHA-256 check), `serve --for` / `--once` / `--max-downloads` / `--drop-only` / `--limit` / `--qr`, `service {list,logs,restart}`, `key status --check`, `.jalantolignore` + `--exclude-junk`, and `--json` output across commands.
+- **Hardened & faster end to end:** Private owner-only ACLs applied before secret writes, SQLite WAL + incremental vacuum + reader-pool offload for Drive, reusable zero-realloc transfer/hash buffers, wall-clock sleep-safe auto-lock, and stronger ransomware guard detection (including slow rename-encrypt patterns).
 
-0.8.2 made recovery provable: Test restore, keys in the vault, recovery kits kept on Drive and restores without a kit.
-
-See the [changelog](CHANGELOG.md) for every release.
+See the [changelog](CHANGELOG.md) for full details across every release.
 
 ## Quick start
 
@@ -124,13 +115,53 @@ Connect both devices to the same Tailscale network. [Get the Windows executable]
 .\jalantol.exe serve "D:\Studio" --tailscale
 ```
 
-This starts a **read-only** share. Keep the terminal open and the PC awake. Press **Ctrl+C** to stop. For a local preview on the host, omit `--tailscale`.
+This starts a **read-only** share. Keep the terminal open and the PC awake, and press **Ctrl+C** to stop. Omit `--tailscale` for a local preview on the host.
 
-### Open from a Mac
+Handy `serve` options:
+- `--write` — allow authenticated uploads and explicit replacements
+- `--drop-only` — upload-only inbox that hides existing files and blocks downloads
+- `--for 30m` — auto-stop after a duration (`--once` stops after 1 download; `--max-downloads 5` after 5)
+- `--limit 15M` — cap transfer speed (`500K`, `10M`, or `25` for 25 MB/s) so calls stay smooth
+- `--qr` — print a scannable QR code in the terminal (handy over SSH)
 
-Open the exact URL printed by the host in a browser and paste the access key from the same terminal. Click a folder to browse or a file to download. Tick several files or folders to download them as one ZIP. Search covers the current folder, or its subfolders too when you tick **Include subfolders in search**. Sort by name, size, or modification time. The folder is part of the address, so Back and refresh keep your place. The browser keeps the key for that tab until you close it or choose **Disconnect**.
+Run `jalantol doctor` any time to check Tailscale, port `7433`, stored keys, background services and scheduled syncs.
 
-To send files back, stop the host and restart it with `--write`. Use the new key, then drop files into the destination folder or choose **Upload files**.
+### Open in any browser
+
+<p align="center">
+  <img src="docs/screenshots/studio.png" width="80%" alt="A shared Studio folder in the browser, with two files ticked and a Download ZIP button">
+</p>
+
+Open the exact URL printed by the host in any browser and paste the access key from the same terminal (or tap **Paste**). The folder path lives in the URL, so Back and refresh keep your place. The browser keeps the key for that tab until you close it, click **Disconnect**, or sit idle for 30 minutes.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Browse, search & preview**
+- **List & Grid** views with lazy image thumbnails, file-type badges, **Auto / Dark / Light** theme, **Compact** mode, and **Phone QR**.
+- Clickable **Folder Composition Bar**, category filter pills (**Images**, **Docs**, **Media**, **Other**) with byte totals, instant local search, and optional **Include subfolders in search**.
+- Inline **Preview** with `←` / `→` (or touch swipe) gallery navigation:
+  - **Images:** filmstrip, 4s slideshow, 1:1 zoom, rotate 90°, pixel dimensions, copy image.
+  - **Docs & data:** PDFs, **Markdown** (*Formatted / Raw*), **Pretty JSON**, **sortable CSV tables**, plain text, and `Ctrl+F` **Find in file…**.
+- **ZIP downloads** for any folder or multi-file selection (`Shift+Click` supported), plus live **Server-Sent Events** updates when new files arrive.
+- **Expiring Share link:** mint a 1-hour or 1-time single-file link with inline QR and instant **Revoke** without sharing the folder's master key.
+
+</td>
+<td width="50%" valign="top">
+
+**Media studio & private uploads**
+- **Range-streamed Audio & Video** with no browser RAM ceiling, `−10s`/`+10s` skip, `0.75×–2×` speed, video **Picture-in-Picture** & **Grab Frame (PNG)**, and a live audio visualizer.
+- Persistent bottom **Mini-Player** bar so audio keeps playing while you browse — with playlist auto-advance, **Waveform Scrubber** (`<= 8 MB`), **Voice Boost** speech EQ, **A–B Loop**, **Sleep timer** (`15m / 30m / End`), automatic playback resume, and **Copy timestamp / Note @ time**.
+- Restart the host with `--write` (or `--drop-only`) to upload:
+  - Drag and drop files or whole folders onto the page, subfolder rows, or breadcrumbs; large files (`>= 4 MB`) resume automatically after a network drop, and small files upload in parallel with Web Worker SHA-256 pipelining.
+  - Optional **Optimize photos & strip GPS** (`<= 1920 px`), **Take photo** on phones, **Into subfolder…** targeting, `Ctrl+V` / `Cmd+V` clipboard paste, **Send note**, and a noise-filtered **Voice note** recorder (80 Hz cut + auto level + pause/listen-back review).
+
+</td>
+</tr>
+</table>
+
+> **Keyboard shortcuts:** `/` search · `J` / `K` move · `Enter` open/preview · `Backspace` up · `Ctrl+V` paste upload · `Ctrl+F` find in file · `R` / `+` / `-` rotate/zoom image · `Space` play/pause · `Esc` close or clear · `?` show all shortcuts.
 
 ```powershell
 .\jalantol.exe serve "D:\Studio" --tailscale --write
@@ -144,13 +175,19 @@ To send files back, stop the host and restart it with `--write`. Use the new key
 
 <p align="center"><em>Local demo at a narrow browser width. On another device, use the host’s Tailscale URL.</em></p>
 
-**Write access applies to the whole share.** Browser uploads and `send` refuse duplicate names, but anyone with the key and network access can replace files through sync. To only receive files, use `--inbox` instead of `--write`: its key can add files but not list, open or replace any. Add `--ask` to accept each new device yourself, and `--qr` to connect a phone without typing the key.
+**Write access applies to the whole share.** Browser uploads and `send` refuse duplicate names (the browser offers numbered copies), while sync and `send --replace` can update files. To only receive files, use `--drop-only` (or its other name, `--inbox`) instead of `--write`: its key can add files but not list, open or replace any. Add `--ask` to accept each new device yourself, and `--qr` to connect a phone without typing the key.
 
-### Share from the desktop app
+## Desktop app
 
-Prefer not to use a terminal? From Jalantol 0.8.0, open `jalantol-desktop`, choose **Share a folder**, pick the folder and choose whether your Tailscale devices can reach it and whether they may upload. **Start sharing** shows the address and a fresh access key with **Copy** and **Open** buttons. **Stop sharing**, or **Quit and stop agent** in the tray, lets open transfers finish and makes the key useless. Closing the window keeps the share running: the tray shows it and can stop it after asking first. The computer stays awake while a folder is shared, also on battery; closing a laptop's lid can still put it to sleep. After 15 minutes without input (or the dashboard's own limit when Drive is set up) Jalantol locks: the share page hides the address and key until you unlock with this computer's sign-in, but **Stop sharing** still works. The key is also hidden again whenever the window loses focus. The app remembers the folder and options, never the key, unless you tick **Keep the same access key next time** (0.8.4): then the folder keeps its key in this computer's credential store, so devices that sync on a schedule keep working after the share restarts; untick it to retire that key. It refuses an entire drive and Jalantol's own data folder. On Windows, allow `jalantol.exe` through the firewall on private networks, or other devices cannot connect.
+Prefer not to use a terminal? Open `jalantol-desktop` (`Jalantol.app` on macOS) for a unified desktop workspace with **Share a folder**, **Sync a folder**, and **Drive backup** — synced across **Dark / Light / Auto** themes and controlled from the system tray.
 
-![The desktop app sharing a folder on Tailscale, with its address, a hidden access key and a Stop sharing button](docs/screenshots/desktop-share.png)
+<p align="center">
+  <img src="docs/screenshots/desktop-share.png" width="90%" alt="The desktop app sharing a folder on Tailscale, with its address, a hidden access key and a Stop sharing button">
+</p>
+
+- **Share a folder:** Pick a folder (or use **Quick recipes** like *Quick send (2h read-only)*, *Collect files (drop inbox)*, or *Sync with another PC*, plus up to 8 **Recent** presets). Configure Tailscale access, write/drop-only mode, **Auto-stop** (`30m`/`2h`/`6h`/`once`), and **Speed limit**. While running, see live transfer stats & a throughput sparkline, URL **QR**, temporary 30-second **Key QR**, **Invite** (key-free message), **Sync cmd**, **Open**, sound chimes, and a **"Can't connect from your phone?"** self-check. Tick **Keep the same access key next time** (stored in the OS credential store) so scheduled syncs keep working across restarts.
+- **Sync a folder:** Pick from **Recent** presets and Tailscale device autocomplete, run **Test link** to check latency & DERP relays, preview changes in grouped buckets with a plain-English summary, resolve conflicts in a side-by-side **Compare** modal (LCS line + inline word diffs, lockstep scroll, `↑ Prev / ↓ Next diff`, **side-by-side image previews**, **Keep mine / Keep theirs / Keep both**, or bulk resolve), set `--max-change` safety limits, skip OS & build junk, browse/restore `.jalantol-trash`, and toggle background schedules.
+- **Tray, awake & auto-lock:** Closing the window keeps active shares and Drive backups running in the tray (with quick actions like *Back up now*, *Pause after current file*, *Pause Drive 1 hour*, *Open restore folder*, and *Lock Jalantol*). The computer stays awake while sharing (closing a laptop lid can still sleep it). After 15 minutes idle (sleep-safe wall-clock) Jalantol locks and hides addresses, keys and cached previews until you unlock with your OS sign-in (or Touch ID on macOS); **Stop sharing** still works while locked. On Windows, allow `jalantol.exe` through the firewall on private networks.
 
 ### Send from the right-click menu
 
@@ -166,46 +203,50 @@ The window lists your devices: choose one and the files go to the folder it shar
 
 ## Google Drive
 
-**Jalantol 0.8.2** makes recovery provable: test restores, keys in the vault, recovery kits kept on Drive and restores that need no kit; 0.8.0 added folder sharing from the desktop app. [Download the Windows x64 ZIP](https://github.com/gungunfebrianza/jalantol/releases/latest), extract the folder and start `jalantol-desktop.exe`. Keep `jalantol.exe` next to it. Read the [upgrade guide](docs/drive/README.md#upgrading-to-080) before replacing an existing installation: 0.8.0 upgrades the catalog in place. See the [changelog](CHANGELOG.md).
+Jalantol includes an encrypted, verifiable **Google Drive** backup agent and owner-only web dashboard. Download the release archive, extract it, and start `jalantol-desktop` (keep `jalantol` next to it). Read the [setup, upgrade and recovery guide](docs/drive/README.md) before replacing an older installation or enabling unattended encrypted backups.
 
-Open **Recovery → Test restore** to restore one small file end to end, or **Verify contents** to check a batch of downloads. The health panel shows the last batch result and current transfer limits. **Settings → Protection, storage and session limits** controls scheduled verification, retention and inactivity locking. Automatic repair and daily download checks are opt-in.
+Open **Recovery → Test restore** to restore one small file end to end, or **Verify contents** to check a batch of downloads. **Settings → Protection, storage and session limits** controls scheduled verification, retention and inactivity locking. Use `Ctrl+K` / `⌘K` anywhere in the dashboard to jump tabs, search files, or run quick actions.
 
-![The Drive recovery screen with backup health, verification results and recovery actions, from the local simulator](docs/drive/health.png)
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/drive/health.png" alt="Recovery screen with backup health, verification results and recovery actions"><br><sub><b>Recovery:</b> what is verified, and when a restore was last proven</sub></td>
+<td width="50%" valign="top"><img src="docs/drive/dashboard.png" alt="Upload queue with paused transfers and Google Drive storage"><br><sub><b>Transfers:</b> the upload queue, speed limit and daily budget</sub></td>
+</tr>
+<tr>
+<td valign="top"><img src="docs/drive/setup.png" alt="Desktop setup screen for connecting Google Drive and choosing folders"><br><sub><b>Setup:</b> connect Drive, generate/test keys and choose folders</sub></td>
+<td valign="top"><img src="docs/drive/storage.png" alt="Storage manager with usage by file type and the largest files"><br><sub><b>Storage:</b> treemap, instant search, duplicates and checkpoints</sub></td>
+</tr>
+</table>
 
-Read the [upgrade, retention and device security guide](docs/drive/README.md#upgrading-to-060) before switching agents. Export a recovery kit, keep your keys separate and test a small restore first.
+<p align="center"><em>Screens from the local Drive simulator with made-up data.</em></p>
 
-Keep both executables together. Open **jalantol-desktop**, choose your Google Desktop OAuth JSON or reuse a saved sign-in, then choose separate backup and restore folders. The desktop app opens the dashboard, shows progress in the tray and can launch at sign-in.
+Keep both executables together. Open **jalantol-desktop**, follow the built-in 4-step OAuth guide (or reuse a saved sign-in with **Quick reconnect**), generate/test/store your keys, and pick separate backup and restore folders (with live free disk-space badges). The desktop app launches the dashboard, shows progress in the tray, and offers one-click **Compact catalog** maintenance.
 
-[Desktop setup preview](docs/drive/setup.png) · [Storage manager preview](docs/drive/storage.png) · [Setup and recovery guide](docs/drive/README.md)
+[Setup and recovery guide](docs/drive/README.md)
 
-**Storage** maps your latest backed-up paths by folder, device or type. Compare duplicates, review older files and protect recent model checkpoints. Optional content reuse lets multiple paths share a verified Drive object. Keep your recovery catalog and keys. Archiving a local copy requires confirmation and a full download check.
+**Storage** maps your latest backed-up paths with an interactive treemap, legend, and instant search by folder, device or type. Compare duplicates, review older files and protect recent model checkpoints. Optional content reuse lets multiple paths (and paired devices) share a verified Drive object. Archiving a local copy requires confirmation and a full download check.
 
-![Jalantol Drive dashboard showing paused transfers and storage information from the local simulator](docs/drive/dashboard.png)
-
-Use **Backups** to compare two snapshots or restore a folder to a paired device. **Recovery** checks Drive copies and exports an encrypted catalog. On DGX Spark, you can delay transfers while the GPU is busy and trigger a scheduled backup when training ends.
-
-Start with a small test folder. You need a Google Desktop OAuth client and must sign in on each source device. Read the [setup and recovery guide](docs/drive/README.md) before enabling encryption or scheduling unattended uploads.
+Use **Backups** to compare two snapshots or restore a folder to a paired device, **Activity log** (with debounced search and a *Warnings only* filter) to audit events, and **Recovery** to verify Drive copies and export encrypted kits. On DGX Spark, you can delay transfers while the GPU is busy and trigger a scheduled backup when training ends.
 
 ```powershell
 .\jalantol.exe drive login "$HOME\Downloads\client_secret.json"
 .\jalantol.exe drive run "D:\Studio" --device windows --restore-dir "D:\Restores"
+.\jalantol.exe drive snapshots --device windows
+.\jalantol.exe drive status --device windows --check --max-age 24h
+.\jalantol.exe drive vacuum --device windows
 ```
 
-The dashboard defaults to localhost on port 7440. Run `jalantol drive --help` for the available commands. The existing `serve` and `sync` commands work independently of Google.
+The dashboard defaults to localhost on port `7440`. Run `jalantol drive --help` for every subcommand. The `serve` and `sync` commands work completely independently of Google.
 
-The agent protects its own catalog:
+The agent protects its own catalog and backups:
 
-- **Integrity checks.** It checks the catalog's structure at startup and, once a day, its encrypted pages and every snapshot's file list against the digest recorded when the snapshot was sealed. Archive, cleanup and retention refuse to run until the latest check has passed. Recovery kits carry these digests too, and a restore from a kit refuses a file list that does not match.
-- **Catalog backups.** After each new complete snapshot, it keeps up to three verified, encrypted copies (`catalog.bak-0.jtdb` to `catalog.bak-2.jtdb`) in the agent's data folder. It makes at most one copy an hour.
-- **Recovery code.** When the local vault key is first created, the agent prints it as a recovery code, and the desktop app shows it after the first Google connection. Store that code offline. `jalantol drive unlock --show-recovery-code` shows it again after a local sign-in check.
-- **Keys without environment variables.** `jalantol drive keys set backup` and `set recovery` seal the keys with the same vault, so scheduled and sign-in launches can encrypt and export kits. Keep a copy in your password manager.
-- **Recovery without a kit.** `jalantol drive restore-drive --device NAME DIR` restores and verifies the newest copy of every file a device uploaded, straight from Drive. Add `--before DATE` for the files as they were before then, `--list` to look first, `--resume` to continue. `--timeline` lists the backup runs with the `--before` value for each, and `--compare FOLDER` says which files in a folder differ from the backup without writing anything (`--quick` compares names and sizes only).
-- **Ransomware guard.** An upload is held when half or more of a folder changed or was renamed at once, or within a day; when changed files no longer look like their type or now look encrypted; or when the same ransom-note-like file appears in several folders. The last snapshot stays the newest, a desktop notification pops up, and the dashboard says why until you choose **Upload anyway** (or `jalantol drive holds --device NAME --allow DEST` over SSH). Each upload folder can be watched **Normal**, **Strict** or **Off**. Backup copies trashed or deleted outside Jalantol are reported in Alerts, Recovery and a notification. `jalantol drive status --device NAME --check` exits with code 6 when anything needs attention, for cron or a monitor.
-- **Kits on Drive.** With **Keep a recovery kit on Drive** on, each device keeps its newest two kits in `Jalantol/Recovery kits`, encrypted with the recovery key. `jalantol drive fetch-kit` gets one on a new computer.
-- **Upgrades.** Older catalogs are upgraded in place in one transaction. A catalog from a newer release is refused.
-- **Upload faults.** Temporary Drive errors back off for up to 30 minutes. One that keeps failing for a day, over 24 attempts, while other uploads still verify goes to review with its last error. If Drive holds a copy with the wrong checksum, the agent discards that copy and uploads the file again, up to three times.
-- **Resumable encryption.** Encrypted blocks use a nonce derived from the block's content, its Drive file and its position, so an interrupted upload resumes without downloading what Drive already holds. Two blocks look identical only when they are the same bytes at the same position of the same Drive file.
-- **Restore checks.** Once a month, with monthly checks enabled, the agent restores one small file end to end. The health panel shows when that last worked.
+- **Integrity checks.** Verifies the encrypted SQLCipher catalog at startup and daily, checking every snapshot's file list against its sealed digest. Archive, cleanup and retention refuse to run until the latest check passes. Recovery kits carry these digests too.
+- **Catalog backups & compaction.** After each new complete snapshot (at most once an hour), keeps up to three verified, encrypted copies (`catalog.bak-0.jtdb` to `catalog.bak-2.jtdb`). Use **Compact catalog** in the desktop app or `jalantol drive vacuum` to reclaim space safely.
+- **Vault & recovery code.** When the local vault key is first created, Jalantol shows a recovery code to store offline (`jalantol drive unlock --show-recovery-code` reveals it after an OS sign-in check). `jalantol drive keys set backup` and `set recovery` (or **Generate / Test / Store** in the desktop app) seal keys in the vault so sign-in and scheduled launches work without environment variables.
+- **Recovery with or without a kit.** Restore a full snapshot or a single relative path from a `.jtkit` file (locally or fetched from Drive) — or restore **directly from Google Drive without a kit** from either the desktop app (**Restore directly from Google Drive**) or the CLI: `jalantol drive restore-drive --device NAME DIR` (`--timeline` lists backup runs, `--before "YYYY-MM-DD HH:MM"` restores point-in-time, `--list` previews, `--resume` continues interrupted runs, and `--compare FOLDER [--quick]` audits local files without writing).
+- **Ransomware guard.** Holds an upload when half or more of a folder changes or is renamed at once or within a day, when changed files look encrypted or mismatch their file type (including slow rename-encrypt attacks), or when ransom-note-like files appear across folders. External Drive deletions are flagged in Alerts, Recovery and notifications. Each folder can be watched **Normal**, **Strict** or **Off**. `jalantol drive status --device NAME --check` exits with code `6` when anything needs attention.
+- **Kits on Drive.** With **Keep a recovery kit on Drive** enabled, each device keeps its newest two encrypted kits in `Jalantol/Recovery kits`. `jalantol drive fetch-kit` retrieves one on a replacement computer.
+- **Resumable encryption & fault handling.** Encrypted blocks derive their nonce from block content, Drive file and position, so interrupted uploads resume without re-downloading. Temporary Drive errors back off up to 30 minutes; checksum mismatches retry up to three times; monthly automated **Test restores** prove end-to-end recoverability.
 
 ## Baper backup health
 
@@ -221,26 +262,28 @@ The report records upload completion. Choose **Load Drive snapshots** and **Test
 
 ## Get Jalantol
 
-Download the archive for your machine from the [latest release](https://github.com/gungunfebrianza/jalantol/releases/latest), check it against its `.sha256` file and extract it. Each archive has `START-HERE.txt` and the Drive guide.
+Download the archive for your machine from the [latest release](https://github.com/gungunfebrianza/jalantol/releases/latest), verify it against its `.sha256` file and extract it. Each archive includes `START-HERE.txt` and the Drive guide. From an existing install, run `jalantol update` to check for a newer release and print your platform's download and checksum URLs.
 
 | Machine | Release archive | Desktop app and tray |
 | --- | --- | --- |
 | Windows PC | `Jalantol-VERSION-windows-x64.zip` | Yes |
-| Mac (Apple silicon) | `Jalantol-VERSION-macos-arm64.tar.gz` | Yes |
+| Mac (Apple silicon & Intel) | `Jalantol-VERSION-macos-universal.tar.gz` | Yes (`Jalantol.app`, Touch ID) |
 | Ubuntu desktop | `Jalantol-VERSION-linux-x64.tar.gz` | Yes |
-| DGX Spark / Ubuntu ARM64 | `Jalantol-VERSION-linux-arm64.tar.gz` | Desktop app from 0.8.4; the CLI also runs headless |
+| DGX Spark / Ubuntu ARM64 | `Jalantol-VERSION-linux-arm64.tar.gz` | Yes (CLI also runs headless) |
 
 ```sh
 tar -xzf Jalantol-VERSION-linux-arm64.tar.gz
 sudo install Jalantol-VERSION-linux-arm64/jalantol /usr/local/bin/jalantol
 ```
 
-The examples below assume `jalantol` is on your `PATH`. Otherwise, use `./jalantol` from the extracted folder. Releases up to 0.8.0 shipped only the Windows ZIP; for those, take the build artifact of a successful [GitHub Actions](https://github.com/gungunfebrianza/jalantol/actions/workflows/test.yml) run instead (sign in to GitHub, then `chmod +x` the extracted files).
+On macOS, after verifying the checksum, run `xattr -dr com.apple.quarantine` on the extracted folder if Gatekeeper blocks an unsigned build; the archive contains `Jalantol.app` and a `jalantol` link to the CLI inside it. Upgrading an older pre-0.8.5 folder? Delete the old `jalantol-desktop` and open `Jalantol.app` once. See the step-by-step [Mac guide](docs/blog/2026-12-25-0751-blog-cara-install-jalantol-di-mac.md).
+
+The examples below assume `jalantol` is on your `PATH` (otherwise use `./jalantol` from the extracted folder).
 
 <details>
 <summary><strong>Build from source</strong></summary>
 
-Install stable Rust, native C build tools, make and Perl. The Drive build compiles SQLCipher and OpenSSL. On Windows, use MSVC and [Strawberry Perl](https://strawberryperl.com/releases.html) earlier on PATH than Git’s Perl. Run the following commands from the repository root.
+Install stable Rust, native C build tools, `make` and Perl. The default Drive build compiles SQLCipher and OpenSSL. On Windows, use MSVC and [Strawberry Perl](https://strawberryperl.com/releases.html) earlier on `PATH` than Git’s Perl. Run from the repository root:
 
 ```sh
 # CLI and browser server, including headless Linux
@@ -250,7 +293,7 @@ cargo install --path . --locked
 cargo build --release --locked --features tray
 ```
 
-The desktop build lands in `target/release/`. On Ubuntu Desktop, install `libgtk-3-dev` and `libayatana-appindicator3-dev` and use a desktop with an indicator area. The browser assets are embedded in the binary. Rebuild after editing `web/`. Use `--no-default-features` for the smaller sharing-only build without Drive.
+The build lands in `target/release/`. On Ubuntu Desktop, install `libgtk-3-dev` and `libayatana-appindicator3-dev` and use a desktop with an indicator area. Browser assets are embedded in the binary — rebuild after editing `web/`. Use `--no-default-features` for a smaller sharing-only build without Drive.
 
 </details>
 
@@ -261,28 +304,41 @@ The desktop build lands in `target/release/`. On Ubuntu Desktop, install `libgtk
 jalantol serve ~/Studio --tailscale
 ```
 
-On a desktop build, add `--tray` to open the folder or browser, pause new requests, resume, or quit from the tray menu. Active transfers can finish while paused. Keep the terminal open.
+On a desktop build, add `--tray` to open the folder or browser, pause new requests, resume, or quit from the tray menu. Active transfers finish cleanly while paused. Keep the terminal open, or install a background service below.
 
 </details>
 
 ## File transfers
 
-Use `jalantol devices` to see your Tailscale peers. The **online** label describes the peer's Tailscale status. The host must also be running `jalantol serve`.
-
-In these shell examples, replace `studio-pc` with the verified host name or Tailscale IPv4 address. Add a port if you changed the default of `7433`. Use forward slashes for remote paths.
+Use `jalantol devices --scan` to discover your Tailscale peers and highlight which ones are actively sharing on port `7433`. In these examples, replace `studio-pc` with your verified host name or Tailscale IPv4 address (add `:PORT` if not `7433`, and use forward slashes for remote paths).
 
 ```sh
-jalantol devices
+jalantol doctor --check                        # check Tailscale, port 7433, keys, services & schedules
+jalantol devices --scan                        # list Tailscale peers & probe active shares
 PC=studio-pc
 
-jalantol ls "$PC"
-jalantol get "$PC" "Shot list.csv" ./shots.csv
-jalantol send "$PC" ./preview.jpg "Inbox/preview.jpg"
+jalantol ping "$PC"                            # measure RTT & speed (flags slow DERP relays)
+jalantol ls "$PC" --human --sort modified      # human-readable listing with folder totals
+jalantol ls "$PC" --search report              # instant recursive filename search (no hashing)
+jalantol get "$PC" "Shot list.csv" ./shots.csv --replace --limit 20M
+jalantol send "$PC" ./checkpoint.pt "Runs/checkpoint.pt" --replace   # FastCDC delta >= 8 MiB
+jalantol verify "$PC" ~/datasets               # end-to-end SHA-256 verification (read-only)
+
+# Expiring single-file guest link (folder key stays private)
+jalantol guest create "$PC" "Exports/cut.mp4" --ttl 1h --max-downloads 1 --qr
+jalantol guest list "$PC"
+jalantol guest revoke "$PC" <ticket>
+
+# Stream directly through stdin / stdout (SHA-256 verified)
+dmesg | jalantol send "$PC" - "logs/dmesg.txt"
+jalantol get "$PC" "logs/dmesg.txt" - | tail -n 50
 ```
 
 `send` also takes folders and several files (`--add`). `--keep-both` keeps both files when a name is taken, `--strip-location` removes location data from photos, and `--later` keeps the files in the outbox when the device cannot be reached.
 
-The CLI prompts for the host key without showing what you type (from 0.8.1; earlier releases echo it). For repeated transfers, you can supply the key through the environment.
+Most inspection and automation commands (`devices`, `doctor`, `ping`, `ls`, `key list`, `service status/list`, `schedules`, `trash list`, `guest`, `verify`, `sync`, `drive status/holds`) also accept `--json` for scripts and monitors.
+
+The CLI prompts for the host key without echoing what you type. For scripts or repeated commands, you can supply the key via `JALANTOL_TOKEN` or store it once in your OS credential store.
 
 <details>
 <summary><strong>Enter the key privately in Bash or Zsh</strong></summary>
@@ -296,18 +352,20 @@ export JALANTOL_TOKEN
 unset JALANTOL_TOKEN
 ```
 
-The server also reads `JALANTOL_TOKEN`. Leave it unset on the host to generate a fresh random key at startup. A custom key must contain 32–128 ASCII letters or digits. Use a random value and keep it private.
+The server also reads `JALANTOL_TOKEN`. Leave it unset on the host to generate a fresh random key at startup. A custom key must contain 32–128 ASCII letters or digits.
 
 </details>
 
 <details>
 <summary><strong>Store a share's key on this computer</strong></summary>
 
-From 0.8.4, `jalantol key save HOST` asks for the key (hidden), checks it against the share and stores it in Windows Credential Manager, the macOS Keychain or the Secret Service keyring. `ls`, `get`, `send` and `sync` then use it whenever `JALANTOL_TOKEN` is not set. `jalantol key status HOST` shows its fingerprint and where it is stored, `jalantol key list` shows every stored key, and `jalantol key forget HOST` removes one. From 0.8.4, a Linux machine without a keyring (a DGX Spark, a server) keeps the key in `~/.config/jalantol/keys/`, readable by your account only.
+`jalantol key save HOST` prompts for the key (hidden), checks it against the share and stores it in Windows Credential Manager, macOS Keychain or Secret Service (on headless Linux / DGX Spark, in `~/.config/jalantol/keys/` readable by you only). `ls`, `get`, `send`, `guest`, `verify` and `sync` then use it automatically whenever `JALANTOL_TOKEN` is unset.
 
 ```sh
 jalantol key save "$PC"
-jalantol sync "$PC" ~/datasets
+jalantol key status "$PC" --check              # fingerprint, storage location & live check
+jalantol key list --json                       # list all stored keys
+jalantol key forget "$PC"                      # remove a stored key
 ```
 
 </details>
@@ -329,147 +387,147 @@ Roles are `read`, `write` (only while the share runs with `--write`) and `drop` 
 </details>
 
 <details>
-<summary><strong>Keep one key across restarts (a share that runs as a service)</strong></summary>
+<summary><strong>Keep one key across restarts (background share service)</strong></summary>
 
-A share makes a new key every time it starts, so a client syncing with `--every` stops with `401 Unauthorized` (exit code 3) after the host restarts. On Linux, `jalantol service install` (0.8.4) runs a share as a systemd user service with a fixed key: it starts at boot, keeps running after you log out, waits for Tailscale, restarts after errors and stops cleanly on `systemctl stop`.
+An interactive share generates a fresh key on every start, so scheduled clients stop with `401 Unauthorized` (exit code `3`) after a host reboot. `jalantol service install` runs a share automatically with a fixed key:
+
+| System | What it sets up | Runs |
+| --- | --- | --- |
+| Linux | A hardened systemd user service (`NoNewPrivileges`) | From boot, also after logout; restarts on errors and stops cleanly |
+| macOS | A launchd agent, `org.jalantol.share-NAME` | While logged in; restarts on errors |
+| Windows | A Task Scheduler task, `Jalantol\Share NAME` | While signed in; restarted within 5 minutes if stopped |
+
+Each waits for Tailscale at startup, keeps the machine awake while plugged in (and on battery only while active + 5 minutes), and stores its key in a private user-only file (never inside unit/task definitions or logs).
 
 ```sh
-jalantol service install ~/hasil-training        # prints the access key once
-jalantol service status                          # running? folder, key fingerprint
-jalantol service status --show-key               # the key itself
-jalantol service install ~/hasil-training --new-key   # replace the key
+jalantol service install ~/hasil-training              # prints the access key once
+jalantol service list                                  # list all installed share services & ports
+jalantol service status                                # running? listening? folder & key fingerprint
+jalantol service status --show-key                     # reveal the key
+jalantol service logs -n 50                            # view recent service log lines
+jalantol service restart                               # restart cleanly without changing the key
+jalantol service install ~/hasil-training --new-key    # rotate the key
 jalantol service install ~/datasets --name datasets --port 7434 --write
-jalantol service install ~/datasets --bind 127.0.0.1   # 0.8.4: loopback only, e.g. behind SSH
+jalantol service install ~/datasets --bind 127.0.0.1   # loopback only, e.g. behind SSH
 jalantol service uninstall
 ```
 
-The key lives in `~/.config/jalantol/NAME.env`, readable by you only. A share started with `JALANTOL_TOKEN` prints only the key's fingerprint, so the systemd journal never holds the key. The service runs the `jalantol` you ran `service install` with: install it to `/usr/local/bin` first, so deleting a download does not break the share (0.8.4 warns otherwise). From 0.8.4 the unit also refuses privilege gain (`NoNewPrivileges` and related settings); options that need user namespaces are left out, because Ubuntu 24.04 restricts those for user services.
-
-<details>
-<summary>The same by hand, or with 0.8.2 and earlier</summary>
-
-```sh
-mkdir -p ~/.config/jalantol
-printf 'JALANTOL_TOKEN=%s\n' "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > ~/.config/jalantol/share.env
-chmod 600 ~/.config/jalantol/share.env
-mkdir -p ~/.config/systemd/user
-cat > ~/.config/systemd/user/jalantol-share.service <<'UNIT'
-[Unit]
-Description=Jalantol share
-After=network-online.target
-
-[Service]
-EnvironmentFile=%h/.config/jalantol/share.env
-ExecStart=/usr/local/bin/jalantol serve %h/hasil-training --tailscale
-# Tailscale may still be connecting at boot: try again until it is.
-Restart=on-failure
-RestartSec=10
-# Before 0.8.4, stop like Ctrl+C so open transfers finish first.
-KillSignal=SIGINT
-
-[Install]
-WantedBy=default.target
-UNIT
-systemctl --user enable --now jalantol-share
-loginctl enable-linger "$USER"   # keep it running while you are logged out
-grep JALANTOL_TOKEN ~/.config/jalantol/share.env
-```
-
-</details>
-
-Anyone with that key can read the share until you replace it. The desktop app's **Keep the same access key next time** does the same for a share started there.
+Install `jalantol` to `/usr/local/bin` (or a permanent folder) before running `service install`, so deleting a download never breaks the service. Anyone with the fixed key can access the share until you rotate it. The desktop app's **Keep the same access key next time** provides the same persistence for GUI shares.
 
 </details>
 
 ## Folder sync
 
-Sync covers the **entire shared folder**. To copy only datasets to a DGX Spark, host `D:\Studio\Datasets` as its own share. On the DGX, set `PC` to the host as above and preview the transfer.
+Sync covers the **entire shared folder**. To sync only datasets to a DGX Spark, host `D:\Studio\Datasets` as its own share. Preview first, then run:
 
 ```sh
 jalantol sync "$PC" ~/datasets --dry-run
 jalantol sync "$PC" ~/datasets
 ```
 
-By default, Jalantol adds missing files, skips differing copies, and keeps extra files at the destination. **Deletions never propagate.**
+The desktop app runs the exact same sync engine from its **Sync a folder** page — complete with **Test link**, grouped previews, side-by-side text & image conflict **Compare**, **Keep mine / Keep theirs / Keep both**, **Skip OS & build junk**, `.jalantol-trash` restore, and background scheduling.
+
+By default, Jalantol copies missing files, skips differing copies, and keeps extra files at the destination. **Deletions never propagate**, except in a two-way sync with `--delete`. Drop a `.jalantolignore` file into a synced folder (one glob or folder prefix per line, e.g. `*.log`, `build/`) or pass `--exclude PATTERN` / `--exclude-junk` to skip OS metadata (`Thumbs.db`, `desktop.ini`) and build artifacts (`node_modules/`, `target/`, `__pycache__/`).
 
 | Goal | Command |
 | --- | --- |
 | Preview updates, including replacements | `jalantol sync "$PC" ~/datasets --replace --dry-run` |
-| Refresh from the PC every hour | `jalantol sync "$PC" ~/datasets --replace --every 3600` |
-| Send results to a writable share on port 7434 | `jalantol sync "$PC:7434" ~/results --push` |
-| Preview changes in both directions | `jalantol sync "$PC" ~/Studio --two-way --dry-run` |
-| Exchange edits every five minutes | `jalantol sync "$PC" ~/Studio --two-way --every 300` |
-| Sync every hour on its own, hidden and logged | `jalantol sync PC D:\Datasets --replace --schedule 1h` |
+| Refresh from the PC every hour | `jalantol sync "$PC" ~/datasets --replace --every 1h` |
+| Send results to a writable share on port 7434 | `jalantol sync "$PC:7434" ~/results --push --limit 25M` |
+| Preview changes in both directions | `jalantol sync "$PC" ~/Studio --two-way --exclude-junk --dry-run` |
+| Exchange edits every five minutes | `jalantol sync "$PC" ~/Studio --two-way --every 5m` |
+| Sync every hour in the background, hidden and logged | `jalantol sync "$PC" D:\Datasets --replace --schedule 1h` |
 
-`--replace` overwrites differing destination files even if they are newer. With `--every`, each run starts with a timestamp and ends with the time of the next one. A large sync reports progress every few seconds, and every sync ends with how much it transferred, how long it took and the speed. A download that continues from a `.part` file says `RESUME`. `--push` and `--two-way` require write access for actual transfers. Use the key for the specific share you connect to. A timer waits after each scan; after a failed run it tries again after 30 seconds and waits twice as long each time, up to 15 minutes or the interval if that is longer. A refused key stops it. Only one sync can use a folder at a time: a second one exits with an error.
+`--replace` overwrites differing destination files even if they are newer. `--every` accepts durations (`5m`, `1h`, or seconds like `3600`), reports live progress with total bytes & ETA, and backs off exponentially on transient failures (30s up to 15m) while stopping immediately on a refused key. Only one sync can lock a folder at a time.
 
-For runs nobody watches, `--quiet` prints one summary per run instead of a line per file, `--log FILE` appends everything to a file (trimmed past 1 MiB) with a timestamp and a `Finished:` line per run, and `--max-time 12h` stops a run that takes too long: from 0.8.4 the file in progress finishes and the sync state is saved first, and the next run continues. Exit codes: `0` done, `1` failed, `2` host unreachable (asleep, rebooting, Tailscale down), `3` access key refused, `4` stopped by `--max-time`, `5` stopped by `--max-change`, `6` needs attention (`drive status --check`). `--max-change 30` makes a run with `--replace`, `--push` or `--two-way` stop before writing anything if it would overwrite more than 30% of the files on one side: a source hit by ransomware changes them all at once, and the sync would carry the damage to a healthy copy.
+For unattended runs, combine `--quiet`, `--log FILE` (trimmed past 1 MiB), `--max-time 12h` (finishes the active file and saves state so the next run continues), and `--max-change 30` (aborts before writing if >30% of files on one side would be overwritten — protecting healthy copies from ransomware on the source).
 
-`--schedule 1h` (or `30m`, `1d`) runs this sync on its own, one run at a time, with `--quiet --log --max-time 12h`. Store the key first with `jalantol key save HOST`. `--schedule-status` shows the next run and the last result with its cause, read from the log; `--unschedule` removes the job and its log. `jalantol schedules` lists every scheduled sync on this computer. On Linux, `--schedule` also copies the key to `~/.config/jalantol/keys/`, because a desktop keyring is locked while you are logged out.
+**Exit codes:** `0` done · `1` failed · `2` host unreachable · `3` access key refused · `4` stopped by `--max-time` · `5` stopped by `--max-change` · `6` needs attention (`doctor --check` / `drive status --check`) · `7` two-way conflicts to resolve.
+
+`--schedule 1h` (or `15m`, `30m`, `6h`, `1d`) installs a background sync (`--quiet --log --max-time 12h`) using your stored `jalantol key save` credential. Check with `--schedule-status`, remove with `--unschedule`, or list all jobs with `jalantol schedules [--json]`. On Linux, `--schedule` mirrors the key to `~/.config/jalantol/keys/` so it still works while logged out.
 
 | System | What `--schedule` sets up | Log |
 | --- | --- | --- |
-| Windows 10 1809 or later | A hidden Task Scheduler task under **Jalantol**, while you are signed in; runs missed while the PC slept start when it wakes. Its **Last Run Result** is always `0`: use `--schedule-status` | `%LOCALAPPDATA%\.jalantol\logs` |
-| Linux | A systemd user timer, `jalantol-sync-….timer`; it starts again after a reboot, and runs while you are logged out when linger is on | `~/.local/share/jalantol/logs` |
-| macOS | A launchd agent in `~/Library/LaunchAgents`, while you are logged in | `~/Library/Application Support/jalantol/logs` |
-
-The job's name ends with a short code from the whole folder path, so `D:\A\Data` and `E:\B\Data` get separate jobs and logs. In Windows PowerShell 5.1, read the log with `Get-Content -Encoding utf8 LOG`, so file names with accents show correctly.
+| Windows 10 1809+ | A hidden Task Scheduler task under **Jalantol** (runs missed jobs on wake; uses `jalantol-desktop.exe --run-hidden` when present for zero console flash) | `%LOCALAPPDATA%\.jalantol\logs` |
+| Linux | A systemd user timer, `jalantol-sync-….timer` (survives reboots and runs while logged out with linger) | `~/.local/share/jalantol/logs` |
+| macOS | A launchd agent in `~/Library/LaunchAgents` while logged in | `~/Library/Application Support/jalantol/logs` |
 
 ### When both machines edit a file
 
-Two-way sync remembers the last version the two folders agreed on. Run it from the same client each time. Keep a backup before the first run.
+Two-way sync remembers the last version the two folders agreed on. Run it from the same client each time, and keep a backup before the first run.
 
 | What changed | What happens |
 | --- | --- |
 | One side edited a file | The edit replaces the unchanged copy. |
-| A file exists on only one side | It gets copied to the other side. A deletion or rename can bring back the old path. |
-| Both sides edited a file differently, or the initial copies disagree | Jalantol reports a conflict and leaves both versions in place. Other files still sync. |
+| A file exists on only one side | It gets copied to the other side. |
+| One side deleted a file the other did not change | It comes back unless `--delete` is set; with `--delete`, the other side's copy moves to its `.jalantol-trash/DATE/` folder for 30 days. |
+| One side deleted a file the other side edited | The edit wins: the edited file comes back. |
+| Both sides edited a file differently, or initial copies disagree | Jalantol reports a conflict (with local & remote sizes/timestamps) and leaves both versions untouched. Other files still sync. |
 
-A conflict makes the run fail, and the timer retries later. Names that differ only by case or Unicode normalization (`Photo.jpg` and `photo.jpg`) are reported as conflicts before anything is copied. Preserve both versions, merge them or make both copies identical, then run sync again. Two-way sync cannot be combined with `--push` or `--replace`.
+A conflict exits with code `7`. Case-only or Unicode-normalization collisions (`Photo.jpg` vs `photo.jpg`) are caught before copying. Resolve conflicts from the desktop app's **Compare** modal, by renaming/merging, or from the CLI with `--keep-local PATH` / `--keep-remote PATH` (`.` for all conflicts):
+
+```sh
+jalantol sync "$PC" ~/Studio --two-way --delete --dry-run          # preview deletions & trash target
+jalantol sync "$PC" ~/Studio --two-way --keep-local notes/plan.md  # keep local version of one file
+jalantol sync "$PC" ~/Studio --two-way --keep-remote Laporan       # keep share's version for a folder
+```
+
+`.jalantol-trash` starts with a dot (never listed or synced; press `⌘⇧.` in Finder to view) and auto-expires days older than 30. Manage it with `jalantol trash`:
+
+```sh
+jalantol trash list ~/Studio --json                # newest day first (with total size)
+jalantol trash restore ~/Studio notes/plan.md      # restore one file
+jalantol trash restore ~/Studio --day 2026-12-28   # restore all non-conflicting files from one day
+jalantol trash restore ~/Studio --all              # restore all non-conflicting files
+jalantol trash empty ~/Studio --older-than 7       # delete permanently
+```
 
 <details>
 <summary><strong>Sync history, performance and file limits</strong></summary>
 
-- The client keeps agreed SHA-256 hashes in a local `.jalantol-<pair>.json` file. Changing the host address, port or shared path, or removing this file, starts a new comparison. Dry runs leave history untouched.
-- Both sides remember file hashes by size, modification time and file identity, so unchanged files are not read again: the client in `.jalantol-hashes.json`, the host in its user cache folder. Folder hashes let a sync skip unchanged subtrees, so an unchanged share costs a single request.
-- Up to four files transfer at once, or 32 when downloading files under 256 KiB. Every transfer is verified with SHA-256 and staged beside the destination. A failed file is reported and the others continue; the run then exits with an error and retries it next time.
-- Interrupted transfers of files from 4 MiB resume from `.jalantol-*.part` files. When a file of 8 MiB or more changes, only the changed content-defined chunks travel. Older hosts fall back to whole-file transfers.
-- Files that are locked, vanish or keep changing during a scan are listed as unreadable and skipped. Abandoned temporary files older than an hour are removed when the host starts and hourly after that. Partial uploads (`.part` files) are kept for a week so an interrupted transfer can resume, and on Windows a file another program still has open is never removed.
-- Empty folders and file metadata are not replicated. Avoid concurrent jobs or active writes to the same dataset.
-- Jalantol skips dot-prefixed entries, symlinks, Windows reparse points, special files and unsupported names. Use portable UTF-8 names and avoid differences only in case or Unicode normalization. The Windows hidden attribute alone does not exclude a file.
+- Agreed SHA-256 history lives in Jalantol's data folder (`~/.local/share/jalantol/sync`, `~/Library/Application Support/jalantol/sync`, `%LOCALAPPDATA%\.jalantol\sync`), never cluttering your synced folder. History follows the share itself whether you connect by name or IP, and dry runs leave it untouched.
+- Both sides cache file hashes by size, mtime and file identity, and Merkle folder hashes let an unchanged share finish in a single request.
+- Up to 4 files transfer concurrently, or 32 when downloading small files under 256 KiB. Every transfer is verified with SHA-256 and atomically staged.
+- Interrupted transfers of `>= 4 MiB` resume from `.jalantol-*.part` files (kept for 7 days; stale temps older than 1 hour are swept automatically). Changed files of `>= 8 MiB` use FastCDC content-defined delta transfers.
+- Empty folders and file metadata are not replicated. New files receive standard local permissions; replaced files keep theirs. Dot-prefixed entries, symlinks, Windows reparse points, special files and unsupported names are skipped.
 - Use trusted folders without untrusted local writers or hard links to sensitive files. A writable share can consume the host's available disk space.
 
 </details>
 
 ## Guides
 
-Step-by-step walkthroughs with screenshots, written for newcomers (in Indonesian):
+Step-by-step walkthroughs with screenshots, written for newcomers (in Indonesian unless noted):
 
 - [Cara install Jalantol di Windows](docs/blog/2026-12-24-1506-blog-cara-install-jalantol-di-windows.md): download, verify, share a folder, open it on a phone and set up Drive backups.
-- [Cara install Jalantol di DGX Spark](docs/blog/2026-12-24-2320-blog-cara-install-jalantol-di-dgx-spark.md): the ARM64 download or a source build with the desktop app, a first share, an always-on service and Drive backups.
-- [Sync hasil training dari DGX Spark ke Windows](docs/blog/2026-12-24-1828-blog-sync-hasil-training-dgx-spark-ke-windows.md): install on a Spark, pull checkpoints to a PC, delta updates, hourly sync and sending datasets back.
+- [Cara install Jalantol di Mac](docs/blog/2026-12-25-0751-blog-cara-install-jalantol-di-mac.md): universal download for Apple silicon & Intel, `shasum`, Gatekeeper, `Jalantol.app`, Tailscale, desktop app, scheduled syncs and background shares.
+- [Cara install Jalantol di DGX Spark](docs/blog/2026-12-24-2320-blog-cara-install-jalantol-di-dgx-spark.md): ARM64 download or source build with the desktop app, first share, always-on service and Drive backups.
+- [Cara download file dari DGX Spark untuk pemula](docs/blog/2026-12-26-2145-blog-cara-download-file-dari-dgx-spark-untuk-pemula.md): beginner-friendly guide to pulling datasets and checkpoints via Browser, `jalantol get`, or `jalantol sync`.
+- [Sync hasil training dari DGX Spark ke Windows](docs/blog/2026-12-24-1828-blog-sync-hasil-training-dgx-spark-ke-windows.md): pull checkpoints to a PC, FastCDC delta updates, hourly sync and pushing datasets back.
+- [Sync dua arah Mac dan Windows](docs/blog/2026-12-25-1030-blog-sync-dua-arah-mac-dan-windows.md): `--two-way`, `--dry-run`, `--delete` & trash, resolving conflicts, `--max-change` and automatic syncs.
 - [Backup Google Drive dan restore setelah laptop hilang](docs/blog/2026-12-24-2047-blog-backup-google-drive-dan-restore-setelah-laptop-hilang.md): keys, encrypted backups, nightly schedules, test restores, snapshot compare, recovery kits and restoring on a new laptop.
-- [Share DGX Spark yang selalu hidup dengan systemd](docs/blog/2026-12-24-2335-blog-share-dgx-spark-selalu-hidup-dengan-systemd.md): a fixed key, a systemd user service that survives reboots and logouts, and an hourly sync from Windows Task Scheduler with the key encrypted by DPAPI.
-- [Bagikan folder dalam dua klik](docs/blog/2026-12-25-0230-blog-bagikan-folder-dua-klik-aplikasi-desktop.md): the desktop app for people who avoid terminals, opening a share on a phone, the tray and the lock.
-- [Selamat dari ransomware](docs/blog/2026-12-25-0230-blog-selamat-dari-ransomware-pulihkan-file-dari-google-drive.md): the held upload and what it means, find the attack with `restore-drive --timeline`, restore the last clean snapshot from the dashboard or the terminal, prove it with `--compare`, and the settings that keep the next attack harmless.
+- [Satu dashboard untuk banyak komputer: Paired Agents & hemat kuota Drive](docs/blog/2026-12-26-1710-blog-satu-dashboard-banyak-komputer-paired-agents-storage.md): coordinator + satellite architecture (Windows + Mac + DGX Spark), per-device permissions, mutual TLS, cross-device deduplication and storage treemap.
+- [Share DGX Spark yang selalu hidup dengan systemd](docs/blog/2026-12-24-2335-blog-share-dgx-spark-selalu-hidup-dengan-systemd.md): fixed key, systemd user service surviving reboots & logouts, and scheduled Windows Task Scheduler sync.
+- [Bagikan folder dalam dua klik](docs/blog/2026-12-25-0230-blog-bagikan-folder-dua-klik-aplikasi-desktop.md): the desktop app for people who avoid terminals, opening a share on a phone, the tray and auto-lock.
+- [Selamat dari ransomware](docs/blog/2026-12-25-0230-blog-selamat-dari-ransomware-pulihkan-file-dari-google-drive.md): held uploads, finding the clean snapshot with `restore-drive --timeline`, restoring from the dashboard or terminal, proving with `--compare`, and hardening settings.
 - [Setup and recovery guide](docs/drive/README.md) for Google Drive (in English).
 
 Writing a post? Go through [the checklist](docs/blog/CHECKLIST.md) first: screenshots are not scanned for keys or addresses.
 
 ## Troubleshooting
 
-Jalantol uses HTTP inside [Tailscale’s encrypted connections](https://tailscale.com/docs/reference/connection-types). It has no built-in TLS. Keep Tailscale connected, bypass browser proxies for the share and never forward its port to the public internet. The [address range](https://tailscale.com/docs/concepts/tailscale-ip-addresses) alone cannot verify that a route uses Tailscale.
+Jalantol uses HTTP inside [Tailscale’s encrypted connections](https://tailscale.com/docs/reference/connection-types) and has no built-in TLS for folder shares. Keep Tailscale connected, bypass browser proxies for the share and never forward its port to the public internet. The [address range](https://tailscale.com/docs/concepts/tailscale-ip-addresses) alone cannot verify that a route uses Tailscale.
 
 | Symptom | What to check |
 | --- | --- |
-| The URL starts with `127.0.0.1` | Restart with `--tailscale` for remote access. Plain Wi-Fi addresses and IPv6 are unsupported. |
-| Device name fails | Names require the Tailscale CLI. Use the host's verified Tailscale IPv4 address instead. A host without the CLI can use `--bind` followed by its Tailscale IPv4 address. |
-| `nothing is listening at …` | The host is reachable but nothing is shared on that port: start `jalantol serve` there or fix the port. |
-| `could not reach …` or the browser cannot connect | Check that the host is awake and sharing. Run `tailscale ping studio-pc` with the actual name and check the tailnet policy and firewall for TCP port 7433 or your chosen port. |
-| Invalid key (exit code 3) | Check the current terminal on the host. Restarting normally generates a new key; [keep one key across restarts](#file-transfers) for a long-running share, and store it on the client with `jalantol key save HOST`. |
-| Upload button is missing | Restart the share with `--write`. Cancel stops the current upload and queue. Retry resends unfinished files to the original folder. |
+| The URL starts with `127.0.0.1` | Restart with `--tailscale` (or tick **Reachable from my Tailscale devices** in the desktop app). Plain Wi-Fi addresses and IPv6 are unsupported. |
+| Device name fails | Names require the Tailscale CLI. Use the host's verified Tailscale IPv4 address instead, or pass `--bind` on a host without the CLI. |
+| `nothing is listening at …` | The host is reachable but nothing is shared on that port: start `jalantol serve` there or check the port (`jalantol doctor`). |
+| `could not reach …` or phone cannot connect | Verify Tailscale is on and signed into the same account on both devices, run `tailscale ping studio-pc`, and allow TCP port `7433` on private/Tailscale networks in your firewall. |
+| Slow transfers (`< 3 MB/s`) | Run `jalantol ping HOST` (or **Test link** in Desktop Sync) to check whether Tailscale is routing through a DERP relay instead of a direct peer connection. |
+| Invalid key (exit code `3`) | Check the host's current key. Interactive shares generate a new key on restart; use `jalantol service install` or **Keep the same access key next time** for a persistent key, and `jalantol key save HOST` on clients. |
+| Upload button is missing | Restart the share with `--write` (or `--drop-only`). Cancel stops the current upload and queue; Retry resends unfinished files to the original folder. |
 
-Jalantol provides browser and terminal access. It does not mount a drive in Finder or File Explorer.
+Jalantol provides browser, desktop and terminal access. It does not mount a virtual drive in Finder or File Explorer.
 
 ## Development
 
@@ -479,8 +537,8 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-Integration tests run real client and server processes against temporary folders on a random loopback port. `node scripts/drive-ui.cjs <test binary>` drives the Drive dashboard and desktop pages in a headless browser and writes the screenshots used in [docs/drive](docs/drive/README.md); `node scripts/share-ui.cjs target/release/jalantol` does the same for the share page. `tests/fuzz.rs` sends damaged requests to a running share for a few seconds, or longer with `JALANTOL_FUZZ_SECONDS`. `python3 scripts/check-lang.py` lists page texts without an Indonesian entry in `web/drive/lang.js`. Exceptions for `cargo audit` are in `.cargo/audit.toml`, each with its reason.
+Integration tests run real client and server processes against temporary folders on a random loopback port. `node scripts/share-ui.cjs`, `node scripts/share-access-ui.cjs` and `node scripts/drive-ui.cjs <test binary>` drive the Web Share UI, Drive dashboard and desktop pages in headless Chromium (and `drive-ui.cjs` writes the screenshots in [docs/drive](docs/drive/README.md)). The animation and share screenshots on this page come from [`scripts/docs/readme-shots.cjs`](scripts/docs/README.md). `node scripts/render-icons.cjs` renders the app icons in `desktop/icons` from `icon.svg`. `tests/fuzz.rs` sends damaged requests to a running share for a few seconds, or longer with `JALANTOL_FUZZ_SECONDS`. `python3 scripts/check-lang.py` lists page texts without an Indonesian entry in `web/drive/lang.js` or `lang-drive.js`. Exceptions for `cargo audit` are in `.cargo/audit.toml`, each with its reason.
 
-Releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml): push a `vX.Y.Z` tag that matches `Cargo.toml` and it attaches the four platform archives to a draft release.
+Releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml): push a `vX.Y.Z` tag matching `Cargo.toml` and it attaches all four platform archives to a draft release.
 
 <p align="center"><sub>Jalantol means "toll road" in Indonesian: a fast, private lane between your own machines.</sub></p>

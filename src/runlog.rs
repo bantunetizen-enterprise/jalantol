@@ -16,6 +16,22 @@ pub(crate) const LOG_MAX: u64 = 1 << 20;
 static QUIET: AtomicBool = AtomicBool::new(false);
 static STAMPED: AtomicBool = AtomicBool::new(false);
 static LOGGING: AtomicBool = AtomicBool::new(false);
+/// The file `--log` sends output to, for trimming while a long run goes on.
+static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static CLEANUP_LOCK: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Registers a legacy `.jalantol-sync.lock` to remove if `--max-time` exits the process.
+pub fn register_cleanup(path: std::path::PathBuf) {
+    if let Ok(mut g) = CLEANUP_LOCK.lock() {
+        *g = Some(path);
+    }
+}
+
+pub fn clear_cleanup() {
+    if let Ok(mut g) = CLEANUP_LOCK.lock() {
+        *g = None;
+    }
+}
 
 /// The line that ends every run written to a log, read back by
 /// `--schedule-status` (Task Scheduler only sees the hidden console's result).
@@ -35,6 +51,7 @@ pub fn outcome(code: u8) -> String {
         exit::TIMED_OUT => format!("exit code {code} (stopped by --max-time)"),
         exit::TOO_MANY_CHANGES => format!("exit code {code} (stopped by --max-change)"),
         exit::NEEDS_ATTENTION => format!("exit code {code} (needs attention)"),
+        exit::CONFLICTS => format!("exit code {code} (conflicts to resolve)"),
         _ => format!("exit code {code} (failed)"),
     }
 }
@@ -57,7 +74,15 @@ pub fn finished(code: u8, cause: Option<&str>) -> String {
 /// The last `Finished` line of a log: `ok at TIME`, or
 /// `exit code 2 (host unreachable) at TIME: CAUSE`.
 pub fn last_outcome(log: &Path) -> Option<String> {
-    let text = fs::read_to_string(log).ok()?;
+    let mut f = fs::File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    let tail = len.min(64 * 1024);
+    if len > tail {
+        let _ = f.seek(SeekFrom::Start(len - tail));
+    }
+    let mut buf = Vec::with_capacity(tail as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
     let line = text.lines().rev().find(|l| l.contains(FINISHED))?;
     let (at, what) = line.trim_start_matches('[').split_once(FINISHED)?;
     Some(match what.split_once(BECAUSE) {
@@ -102,13 +127,24 @@ pub fn redirect(path: &Path) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
     trim(path, LOG_MAX)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
         .open(path)
         .with_context(|| format!("open the log {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     #[cfg(windows)]
     {
+        let _ = crate::service::restrict_windows_acl(path);
         use std::os::windows::io::IntoRawHandle;
         use windows_sys::Win32::System::Console::{
             STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
@@ -125,7 +161,6 @@ pub fn redirect(path: &Path) -> Result<()> {
             bail!("could not write to the log {}", path.display());
         }
     }
-    LOGGING.store(true, Ordering::Relaxed);
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -135,11 +170,27 @@ pub fn redirect(path: &Path) -> Result<()> {
         if !ok {
             bail!("could not write to the log {}", path.display());
         }
+        // If stdout/stderr started closed, `open()` may have assigned fd 1 or 2;
+        // dropping `file` would immediately close the redirected stream (never leak fd 0).
+        if fd == 1 || fd == 2 {
+            std::mem::forget(file);
+        }
     }
+    LOGGING.store(true, Ordering::Relaxed);
+    let _ = LOG_PATH.set(path.to_owned());
     Ok(())
 }
 
 /// Keeps the newest half of a log that is larger than `max`, from a line start.
+/// Cuts the `--log` file back to its newest half once it passes 1 MiB, for a
+/// process that runs for months (a share started by a service). The output
+/// handle appends, so writes go on at the new end.
+pub fn keep_log_small() {
+    if let Some(path) = LOG_PATH.get() {
+        let _ = trim(path, LOG_MAX);
+    }
+}
+
 pub(crate) fn trim(path: &Path, max: u64) -> Result<()> {
     let Ok(mut file) = fs::File::open(path) else {
         return Ok(());
@@ -192,6 +243,8 @@ pub mod exit {
     /// `drive status --check`: an upload is held, backups went missing, or
     /// versions failed a check.
     pub const NEEDS_ATTENTION: u8 = 6;
+    /// `sync --two-way`: conflicts are left for someone to resolve.
+    pub const CONFLICTS: u8 = 7;
 }
 
 /// `drive status --check` found something a person has to look at.
@@ -245,6 +298,11 @@ pub fn limit(limit: Duration) {
         eprintln!("[{}] S{}", now(), &why[1..]);
         if logging() {
             eprintln!("{}", finished(exit::TIMED_OUT, Some(&why)));
+        }
+        if let Ok(mut g) = CLEANUP_LOCK.lock()
+            && let Some(path) = g.take()
+        {
+            let _ = fs::remove_file(path);
         }
         std::process::exit(i32::from(exit::TIMED_OUT));
     });
@@ -313,5 +371,27 @@ mod tests {
         assert!(kept.len() <= 500, "{}", kept.len());
         assert!(kept.starts_with("line "), "starts at a line: {kept:?}");
         assert!(kept.ends_with("line 199\n"));
+    }
+
+    #[test]
+    fn a_log_trimmed_while_written_goes_on_at_its_end() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("share.log");
+        // As the redirected output of a running share holds it.
+        let mut out = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        for i in 0..200 {
+            writeln!(out, "line {i:03}").unwrap();
+        }
+        trim(&log, 1000).unwrap();
+        writeln!(out, "after the trim").unwrap();
+        let kept = fs::read_to_string(&log).unwrap();
+        assert!(kept.len() < 600, "{}", kept.len());
+        assert!(kept.ends_with("line 199\nafter the trim\n"), "{kept:?}");
+        assert!(!kept.contains('\0'), "no gap where the old content was");
     }
 }

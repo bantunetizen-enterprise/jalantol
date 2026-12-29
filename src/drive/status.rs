@@ -42,7 +42,21 @@ fn when(at: i64) -> String {
 /// The device's state, and how many things need a person: an upload held,
 /// backups trashed or deleted outside Jalantol, versions that failed a check,
 /// uploads waiting for review.
+#[cfg(test)]
 pub fn status(dir: &Path, vault: &[u8; 32], device: &str) -> Result<(String, usize)> {
+    status_with(dir, vault, device, None, None, false)
+}
+
+/// Same as `status`, with optional backup freshness limit (`max_age`), mTLS
+/// identity directory inspection (`tls_dir`), and JSON output.
+pub fn status_with(
+    dir: &Path,
+    vault: &[u8; 32],
+    device: &str,
+    max_age: Option<std::time::Duration>,
+    tls_dir: Option<&Path>,
+    json_out: bool,
+) -> Result<(String, usize)> {
     let db = catalog(dir, vault)?;
     let mut out = String::new();
     macro_rules! say {
@@ -78,8 +92,8 @@ pub fn status(dir: &Path, vault: &[u8; 32], device: &str) -> Result<(String, usi
     let flagged = flagged - trashed - deleted;
     let held = holds(&db)?;
     say!("{device}");
-    match last {
-        Some((at, dest, files)) => say!("  Last backup: {} ({dest}, {files} files)", when(at)),
+    match &last {
+        Some((at, dest, files)) => say!("  Last backup: {} ({dest}, {files} files)", when(*at)),
         None => say!("  Last backup: none yet"),
     }
     say!("  Uploads: {uploading} uploading, {queued} waiting, {review} need review");
@@ -107,7 +121,153 @@ pub fn status(dir: &Path, vault: &[u8; 32], device: &str) -> Result<(String, usi
     say!("  Backup copies moved to the Drive Trash outside Jalantol: {trashed}");
     say!("  Backup copies deleted from Drive outside Jalantol: {deleted}");
     say!("  Versions that failed a check: {flagged}");
+    let health: String = db
+        .query_row("SELECT v FROM meta WHERE k='health'", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
+    let schedules = db
+        .prepare("SELECT id,source,dest,rule,next,error FROM schedules ORDER BY id")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A held upload also leaves its schedule with an error: counted once.
+    let failing: Vec<(String, String, String)> = schedules
+        .iter()
+        .filter(|(_, source, dest, _, _, error)| {
+            !error.is_empty()
+                && !held
+                    .iter()
+                    .any(|h| h["source"] == *source && h["dest"] == *dest)
+        })
+        .map(|(_, source, dest, _, _, error)| (source.clone(), dest.clone(), error.clone()))
+        .collect();
+    if !schedules.is_empty() {
+        say!("  Schedules ({}):", schedules.len());
+        for (id, source, dest, rule, next, error) in &schedules {
+            let label = if source.is_empty() {
+                dest.clone()
+            } else {
+                format!("{dest} / {source}")
+            };
+            let suffix = if error.is_empty() {
+                format!("next {}", when(*next))
+            } else {
+                format!("error: {error}")
+            };
+            say!("    #{id} {label} ({rule}) · {suffix}");
+        }
+    }
+    if !health.is_empty() {
+        say!("  Last Drive check failed: {health}");
+    }
+    for (source, dest, error) in &failing {
+        say!("  Schedule for {dest} {source} failed: {error}");
+    }
+    let mut stale = false;
+    if let Some(limit) = max_age {
+        let limit_secs = i64::try_from(limit.as_secs()).unwrap_or(i64::MAX);
+        match &last {
+            Some((at, _, _)) if now().saturating_sub(*at) > limit_secs => {
+                stale = true;
+                say!("  Last backup is older than the --max-age limit");
+            }
+            None => {
+                stale = true;
+                say!("  No backup has completed yet (--max-age check)");
+            }
+            _ => {}
+        }
+    }
+    let mut tls_certs: Option<Vec<peer_tls::CertSummary>> = None;
+    let mut tls_error: Option<String> = None;
+    if let Some(path) = tls_dir {
+        match peer_tls::inspect_dir(path) {
+            Ok(certs) => {
+                say!("  Mutual TLS certificates ({}):", certs.len());
+                for c in &certs {
+                    let utc = |ts: i64| {
+                        chrono::DateTime::from_timestamp(ts, 0)
+                            .map(|t| t.format("%Y-%m-%d UTC").to_string())
+                            .unwrap_or_else(|| "unknown".into())
+                    };
+                    let expiry = match c.expires_at {
+                        Some(exp) if c.expired => format!("EXPIRED ({})", utc(exp)),
+                        Some(exp) if c.expiring_soon => {
+                            let days = u64::try_from(exp.saturating_sub(now()))
+                                .unwrap_or(0)
+                                .div_ceil(86400);
+                            format!("expires in {days}d ({})", utc(exp))
+                        }
+                        Some(exp) => format!("valid until {}", utc(exp)),
+                        None => "expiry unknown".into(),
+                    };
+                    say!(
+                        "    {}: SHA-256 {} · {expiry}",
+                        c.name,
+                        &c.fingerprint[..12.min(c.fingerprint.len())]
+                    );
+                }
+                tls_certs = Some(certs);
+            }
+            Err(e) => {
+                say!("  Mutual TLS directory check failed: {e}");
+                tls_error = Some(e.to_string());
+            }
+        }
+    }
     let mut todo = vec![];
+    if stale {
+        todo.push(
+            "last backup is older than the --max-age limit: check schedules and Google sign-in"
+                .into(),
+        );
+    }
+    if let Some(err) = &tls_error {
+        todo.push(format!("check --tls-dir certificates: {err}"));
+    }
+    if let Some(certs) = &tls_certs {
+        for c in certs {
+            if !c.expired && !c.expiring_soon {
+                continue;
+            }
+            let state = if c.expired {
+                "has expired"
+            } else {
+                "expires within 30 days"
+            };
+            let action = if c.name == "local" {
+                format!(
+                    "generate a new identity with `jalantol drive identity`, copy its public.pem to peers/{device}.next.pem on each peer, then replace local key.pem and public.pem"
+                )
+            } else if let Some(peer) = c.name.strip_suffix(" (next)") {
+                format!(
+                    "replace or remove peers/{peer}.next.pem with a fresh public.pem from {peer}"
+                )
+            } else {
+                format!(
+                    "generate a new identity on {} with `jalantol drive identity` and place its public.pem at peers/{}.next.pem",
+                    c.name, c.name
+                )
+            };
+            todo.push(format!("mTLS certificate '{}' {state}: {action}", c.name));
+        }
+    }
+    if !health.is_empty() {
+        todo.push(
+            "Drive could not be checked: reconnect in the dashboard if the sign-in expired".into(),
+        );
+    }
+    if !failing.is_empty() {
+        todo.push("a schedule is failing: open the dashboard to see why".into());
+    }
     if !held.is_empty() {
         todo.push(format!(
             "{} held: if the files are yours, `jalantol drive holds --device {device} --allow DEST`; if they are damaged, restore the last snapshot",
@@ -125,18 +285,53 @@ pub fn status(dir: &Path, vault: &[u8; 32], device: &str) -> Result<(String, usi
     if review > 0 {
         todo.push("uploads wait for review in Transfers".into());
     }
+    let todo_count = todo.len();
+    if json_out {
+        let payload = json!({
+            "device": device,
+            "last_backup": last.as_ref().map(|(at, dest, files)| json!({"at": at, "dest": dest, "files": files})),
+            "stale": stale,
+            "uploads": {"uploading": uploading, "queued": queued, "review": review},
+            "held": held,
+            "trashed_outside": trashed,
+            "deleted_outside": deleted,
+            "flagged": flagged,
+            "health_error": if health.is_empty() { Value::Null } else { Value::String(health) },
+            "failing_schedules": failing
+                .iter()
+                .map(|(source, dest, error)| json!({"source": source, "dest": dest, "error": error}))
+                .collect::<Vec<_>>(),
+            "schedules": schedules
+                .iter()
+                .map(|(id, source, dest, rule, next, error)| json!({
+                    "id": id,
+                    "source": source,
+                    "dest": dest,
+                    "rule": rule,
+                    "next": next,
+                    "error": if error.is_empty() { Value::Null } else { Value::String(error.clone()) },
+                }))
+                .collect::<Vec<_>>(),
+            "tls_certs": tls_certs,
+            "tls_error": tls_error,
+            "todo": todo,
+            "needs_attention": todo_count > 0,
+        });
+        return Ok((serde_json::to_string(&payload)?, todo_count));
+    }
     if todo.is_empty() {
         say!("Nothing needs attention.");
     }
     for t in &todo {
         say!("To do: {t}");
     }
-    Ok((out.trim_end().to_owned(), todo.len()))
+    Ok((out.trim_end().to_owned(), todo_count))
 }
 
 /// Lists held uploads, or lets one through once, as Upload anyway does: the
 /// next upload of that folder within an hour is not held, and its schedule
 /// runs within a minute.
+#[cfg(test)]
 pub fn holds_command(
     dir: &Path,
     vault: &[u8; 32],
@@ -144,9 +339,23 @@ pub fn holds_command(
     allow: Option<&str>,
     source: &str,
 ) -> Result<String> {
+    holds_command_with(dir, vault, device, allow, source, false)
+}
+
+pub fn holds_command_with(
+    dir: &Path,
+    vault: &[u8; 32],
+    device: &str,
+    allow: Option<&str>,
+    source: &str,
+    json_out: bool,
+) -> Result<String> {
     let db = catalog(dir, vault)?;
     let held = holds(&db)?;
     let Some(dest) = allow else {
+        if json_out {
+            return Ok(serde_json::to_string(&held)?);
+        }
         if held.is_empty() {
             return Ok(format!("No uploads are held on {device}."));
         }
@@ -196,4 +405,71 @@ pub fn holds_command(
         "Upload of {} allowed once, within the next hour. A schedule for it runs within a minute; start any other upload of it again.",
         place(hold)
     ))
+}
+
+/// Lists completed snapshots recorded in a device's catalog (for headless servers).
+pub fn snapshots_cli(dir: &Path, vault: &[u8; 32], device: &str, json_out: bool) -> Result<String> {
+    let db = catalog(dir, vault)?;
+    let rows = db
+        .prepare(
+            "SELECT r.id, r.at, r.source, r.dest,
+                    coalesce(s.files, (SELECT count(*) FROM members WHERE snap=r.id)),
+                    coalesce(s.excluded, 0)
+             FROM ready_snapshots r
+             LEFT JOIN snap_summary s ON s.snap = r.id
+             ORDER BY r.id DESC
+             LIMIT 200",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if json_out {
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|(id, at, source, dest, files, excluded)| {
+                json!({
+                    "id": id,
+                    "at": at,
+                    "source": source,
+                    "dest": dest,
+                    "files": files,
+                    "excluded": excluded,
+                })
+            })
+            .collect();
+        return Ok(serde_json::to_string(&json!({
+            "device": device,
+            "count": items.len(),
+            "snapshots": items,
+        }))?);
+    }
+    if rows.is_empty() {
+        return Ok(format!("No completed snapshots recorded for {device} yet."));
+    }
+    let mut lines = vec![format!("{device} — {} snapshot(s):", rows.len())];
+    for (id, at, source, dest, files, excluded) in &rows {
+        let target = if source.is_empty() {
+            dest.clone()
+        } else {
+            format!("{dest} / {source}")
+        };
+        let excl = if *excluded > 0 {
+            format!(", {excluded} excluded")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "  #{id:<4} {}  {target}  ({files} files{excl})",
+            when(*at)
+        ));
+    }
+    Ok(lines.join("\n"))
 }

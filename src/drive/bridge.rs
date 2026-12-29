@@ -83,7 +83,7 @@ impl Hub {
         let name = body["manifest"].as_str().context("Select a manifest")?;
         ensure!(manifest(name), "Invalid manifest");
         let (snap,index_size):(i64,u64)=self.db().query_row("SELECT s.id,json_extract(j.data,'$.size') FROM ready_snapshots s JOIN members m ON m.snap=s.id JOIN jobs j ON j.id=m.job
-            WHERE s.source=? AND s.dest=? AND json_extract(j.data,'$.path')=? ORDER BY s.id DESC LIMIT 1",params![channel,dest,format!("{channel}/{name}")],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            WHERE s.source=? AND s.dest=? AND j.j_path=? ORDER BY s.id DESC LIMIT 1",params![channel,dest,format!("{channel}/{name}")],|r|Ok((r.get(0)?,r.get(1)?)))?;
         catalog::space(&self.dir, index_size.max(4 * 1024 * 1024 * 3))?;
         self.step_up("baper_restore")?;
         let ticket = hex::encode(auth::random::<32>()?);
@@ -131,7 +131,7 @@ impl Hub {
             .try_read()
             .map_err(|_| anyhow::anyhow!("Another restore is active"))?;
         let data:String=self.db().query_row("SELECT j.data FROM ready_snapshots s JOIN members m ON m.snap=s.id JOIN jobs j ON j.id=m.job
-         WHERE s.id=? AND s.source=? AND json_extract(j.data,'$.path')=? AND json_extract(j.data,'$.dest')=s.dest", params![snap,channel,format!("{channel}/{path}")],|r|r.get(0))?;
+         WHERE s.id=? AND s.source=? AND j.j_path=? AND j.j_dest=s.dest", params![snap,channel,format!("{channel}/{path}")],|r|r.get(0))?;
         let job: transfer::Job = serde_json::from_str(&data)?;
         catalog::space(&self.dir, job.size)?;
         ensure!(
@@ -164,6 +164,16 @@ impl Hub {
         let secret = zeroize::Zeroizing::new(hex::encode(raw.as_slice()));
         drop(raw);
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        // Restrict file permissions BEFORE writing the secret so inherited ACLs
+        // never briefly expose the bridge secret on disk.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(windows)]
+        crate::service::restrict_windows_acl(tmp.path())?;
         serde_json::to_writer(
             &mut tmp,
             &Published {
@@ -179,7 +189,8 @@ impl Hub {
             .secret
             .set(secret)
             .map_err(|_| anyhow::anyhow!("Bridge already running"))?;
-        catalog::persist_durable(tmp, &self.dir.join("baper-agent.json"))?;
+        let dest = self.dir.join("baper-agent.json");
+        catalog::persist_durable(tmp, &dest)?;
         Ok(())
     }
     fn drive_health(&self, force: bool) -> &'static str {
@@ -273,7 +284,10 @@ impl Hub {
                 )?,
                 "Finish pending cleanup first"
             );
-            self.set(&name, "")?;
+            self.db().execute("DELETE FROM meta WHERE k=?", [&name])?;
+            self.db()
+                .execute("DELETE FROM baper_gate WHERE source=?", [channel])?;
+            let _ = fs::remove_file(self.dir.join("baper").join(format!("{channel}.json")));
             self.runtime
                 .bridge
                 .recovery
@@ -470,10 +484,12 @@ impl Hub {
         result["snapshot"] = json!(snap);
         result["scan_error"] = json!(scan_error);
         drop(db);
-        // Age and outcome of the last end-to-end restore (health canary).
+        // Age and pass/fail of the last end-to-end restore (health canary) — never
+        // expose global user file paths (`path`/`detail`) to a project bridge.
         result["proven"] = self
             .config("proven")?
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .map(|p| json!({"at": p["at"], "ok": p["ok"]}))
             .unwrap_or(Value::Null);
         Ok(result)
     }

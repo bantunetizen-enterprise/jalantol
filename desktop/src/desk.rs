@@ -272,23 +272,6 @@ pub fn open_shared_folder(state: tauri::State<Shared>) -> Result<()> {
     Ok(())
 }
 
-/// A QR code as an SVG path on a square of `size` modules, quiet zone included.
-#[tauri::command]
-pub fn qr(text: String) -> Result<Value> {
-    let text = Zeroizing::new(text);
-    let code = qrcode::QrCode::new(text.as_bytes()).map_err(error)?;
-    let width = code.width();
-    let mut path = String::new();
-    for y in 0..width {
-        for x in 0..width {
-            if code[(x, y)] == qrcode::Color::Dark {
-                path.push_str(&format!("M{} {}h1v1h-1z", x + 4, y + 4));
-            }
-        }
-    }
-    Ok(json!({"size": width + 8, "path": path}))
-}
-
 /// The clipboard, kept open: on Linux its owner has to stay to serve a paste.
 static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
 /// Counts copies, so only the newest one's timer clears.
@@ -390,12 +373,5 @@ mod tests {
         assert_eq!(shown["received"].as_array().unwrap().len(), KEPT);
         desk.offers[0].at = Instant::now().checked_sub(OFFER_LIFE);
         assert_eq!(desk.show()["offers"].as_array().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn a_qr_code_has_a_quiet_zone() {
-        let code = qr("http://127.0.0.1:7433/".into()).unwrap();
-        assert_eq!(code["size"], 33);
-        assert!(code["path"].as_str().unwrap().starts_with("M4 4h1v1h-1z"));
     }
 }

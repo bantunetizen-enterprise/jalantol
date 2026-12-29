@@ -1,87 +1,247 @@
-// The share page in a real browser: a folder, a one-file link, an inbox and the
-// Indonesian texts. Usage: node scripts/share-ui.cjs target/release/jalantol
-const assert = require("node:assert/strict"),
+const crypto = require("node:crypto"),
   fs = require("node:fs"),
   os = require("node:os"),
-  path = require("node:path");
-const { spawn, execFileSync } = require("node:child_process");
+  path = require("node:path"),
+  assert = require("node:assert/strict");
 const { chromium } = require(process.env.PLAYWRIGHT_CORE || "playwright-core");
-const bin = path.resolve(process.argv[2]);
+const { spawn } = require("node:child_process");
+const { createInterface } = require("node:readline");
+
+// Minimal 1x1 PNG and 0.05s silent PCM WAV fixtures for browser media tests.
+const PNG_1X1 = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+function tinyWav() {
+  const samples = 400; // 0.05s @ 8kHz mono 8-bit PCM
+  const buf = Buffer.alloc(44 + samples);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + samples, 4);
+  buf.write("WAVEfmt ", 8);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(8000, 24);
+  buf.writeUInt32LE(8000, 28);
+  buf.writeUInt16LE(1, 32);
+  buf.writeUInt16LE(8, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(samples, 40);
+  buf.fill(128, 44);
+  return buf;
+}
+
 (async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "jalantol-page-")), dir = path.join(root, "share");
-  fs.mkdirSync(dir);
-  fs.writeFileSync(path.join(dir, "hello.txt"), "hello");
-  // Named like a text of the page: a translation must leave it alone.
-  fs.mkdirSync(path.join(dir, "Read"));
-  const env = { ...process.env, JALANTOL_STATE_DIR: path.join(root, "state"), JALANTOL_CACHE_DIR: path.join(root, "cache") };
-  delete env.JALANTOL_TOKEN;
-  const kids = [], errors = [];
-  const start = (...args) => new Promise((ok, no) => {
-    const p = spawn(bin, ["serve", dir, "--port", "0", ...args], { env });
-    kids.push(p);
-    let out = "";
-    p.stdout.on("data", (d) => {
-      out += d;
-      if (/Press Ctrl/.test(out)) ok({ p, url: out.match(/Open: (\S+)/)[1], key: out.match(/Access key: (\S+)/)[1] });
-    });
-    p.stderr.on("data", (d) => (out += d));
-    p.on("exit", () => no(Error(out)));
+  const bin = process.argv[2];
+  assert(bin, "Usage: node scripts/share-ui.cjs <path-to-jalantol>");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jalantol-share-ui-"));
+  const key = crypto.randomBytes(24).toString("hex");
+  fs.writeFileSync(path.join(dir, "readme.txt"), "hello from share ui");
+  fs.writeFileSync(
+    path.join(dir, "notes.md"),
+    "# Release Notes\n\n- **Fast** local transfer\n- Check `jalantol verify` works\n",
+  );
+  fs.writeFileSync(path.join(dir, "config.json"), '{"mode":"fast","port":7433}');
+  fs.writeFileSync(path.join(dir, "metrics.csv"), "name,score\nalpha,98\nbeta,87\n");
+  fs.writeFileSync(path.join(dir, "pixel.png"), PNG_1X1);
+  fs.writeFileSync(
+    path.join(dir, "icon.svg"),
+    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="green"/></svg>',
+  );
+  fs.writeFileSync(path.join(dir, "a-tone.wav"), tinyWav());
+  fs.writeFileSync(path.join(dir, "b-tone.wav"), tinyWav());
+  fs.mkdirSync(path.join(dir, "sub"));
+  fs.writeFileSync(path.join(dir, "sub", "nested.txt"), "inside subfolder");
+
+  const server = spawn(bin, ["serve", dir, "--port", "0", "--write"], {
+    windowsHide: true,
+    env: { ...process.env, JALANTOL_TOKEN: key },
+    stdio: ["ignore", "pipe", "inherit"],
   });
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
-  const open = async (url, locale = "en-US") => {
-    const page = await (await browser.newContext({ locale })).newPage();
-    page.on("pageerror", (e) => errors.push(e.message));
-    page.setDefaultTimeout(8000);
-    await page.goto(url);
-    return page;
-  };
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.CHROMIUM_PATH,
+  });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   try {
-    const share = await start("--write");
-    const folder = await open(share.url + "#k=" + share.key);
-    await folder.getByText("hello.txt").first().waitFor();
-    assert(!folder.url().includes(share.key), "the key stays in the address");
+    let url;
+    for await (const line of createInterface({ input: server.stdout })) {
+      if (line.startsWith("Open: http://")) {
+        url = line.slice("Open: ".length).trim();
+        break;
+      }
+    }
+    assert(url, "jalantol serve did not print an Open: URL");
+    server.stdout.resume();
 
-    // Indonesian by the browser's language; names stay as they are.
-    const local = await open(share.url, "id-ID");
-    await local.getByText("Buka folder bersama").waitFor();
-    await local.fill("#key", share.key);
-    await local.keyboard.press("Enter");
-    await local.locator(".row", { hasText: "hello.txt" }).waitFor();
-    assert.equal(await local.locator(".row span", { hasText: "Read" }).textContent(), "Read");
-    await local.getByText("2 item", { exact: true }).waitFor();
-    assert.equal(await local.getAttribute("#filter", "placeholder"), "Cari di folder ini");
-    await local.click("#lang");
-    await local.getByText("Upload files").waitFor();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.setDefaultTimeout(12000);
 
-    const made = execFileSync(bin, ["link", dir, "hello.txt", "--once"], { env }).toString();
-    const link = await open(made.match(/http:\S+/)[0]);
-    await link.waitForSelector("#link:not([hidden])");
-    assert.equal(await link.textContent("#linkName"), "hello.txt");
-    const [file] = await Promise.all([link.waitForEvent("download"), link.click("#linkGet")]);
-    assert.equal(fs.readFileSync(await file.path(), "utf8"), "hello");
-    const again = await open(made.match(/http:\S+/)[0]);
-    await again.waitForSelector("#gate:not([hidden]) #error:not(:empty)");
-    share.p.kill();
-    await new Promise((r) => share.p.on("exit", r));
+    await page.goto(url);
+    await page.fill("#key", "wrong-key");
+    await page.click("#connect button.primary");
+    await page.waitForSelector("#error:not(:empty)");
 
-    const inbox = await start("--inbox");
-    const drop = await open(inbox.url + "#k=" + inbox.key);
-    await drop.waitForSelector("#inboxNote:not([hidden])");
-    assert(await drop.locator("#files").isHidden());
-    const upload = { name: "hello.txt", mimeType: "text/plain", buffer: Buffer.from("second") };
-    await drop.setInputFiles("input[type=file]", upload);
-    await drop.getByText(/Uploaded 1 of 1/).waitFor();
-    // The name was taken: both files are kept.
-    assert.equal(fs.readFileSync(path.join(dir, "hello.txt"), "utf8"), "hello");
-    assert.equal(fs.readFileSync(path.join(dir, "hello (2).txt"), "utf8"), "second");
+    await page.fill("#key", key);
+    await page.click("#connect button.primary");
+    await page.waitForSelector("#browser:not([hidden])");
+    await page.getByText("readme.txt").waitFor();
+
+    // Theme & Compact toggles update DOM attributes cleanly.
+    await page.click("#themeBtn");
+    assert.equal(
+      await page.evaluate(() => document.documentElement.dataset.theme),
+      "dark",
+    );
+    await page.click("#compactBtn");
+    assert(await page.evaluate(() => document.body.classList.contains("compact")));
+    await page.click("#compactBtn");
+
+    // Category filter pills & clickable Folder Composition bar filter cleanly.
+    await page.waitForSelector("#catBar:not([hidden])");
+    await page.waitForSelector("#compBar:not([hidden])");
+    await page.click("#catBar button:has-text('Media')");
+    assert.equal(await page.locator("#rows .item").count(), 2);
+    await page.click("#compBar button.seg-doc");
+    assert.equal(await page.locator("#rows .item").count(), 4);
+    await page.click("#compBar button.seg-doc");
+    assert.equal(await page.locator("#rows .item").count(), 9);
+
+    // Keyboard J + Enter opens focused folder, and Backspace returns to parent even with row focused.
+    await page.keyboard.press("j");
+    await page.keyboard.press("Enter");
+    await page.locator("#rows .item").getByText("nested.txt").waitFor();
+    await page.keyboard.press("j");
+    await page.keyboard.press("Backspace");
+    await page.locator("#rows .item").getByText("readme.txt").waitFor();
+
+    // Navigating A -> B -> A -> B must always render B (never get stuck on A via ETag 304).
+    await page.locator('#rows .item:has-text("sub") .row').click();
+    await page.locator("#rows .item").getByText("nested.txt").waitFor();
+    await page.click('#crumbs button:has-text("Home")');
+    await page.locator("#rows .item").getByText("readme.txt").waitFor();
+    await page.locator('#rows .item:has-text("sub") .row').click();
+    await page.locator("#rows .item").getByText("nested.txt").waitFor();
+    await page.click('#crumbs button:has-text("Home")');
+    await page.locator("#rows .item").getByText("readme.txt").waitFor();
+
+    // Grid view lazy-loads raster images via /stream/{ticket} and keeps SVG as badge tile.
+    await page.click("#viewMode");
+    await page.waitForSelector("#rows.grid-view");
+    await page.waitForSelector('#rows.grid-view img[src^="/stream/"]');
+    assert.equal(await page.locator('#rows.grid-view img[alt="icon.svg"]').count(), 0);
+    await page.click("#viewMode");
+    await page.waitForSelector("#rows:not(.grid-view)");
+
+    // Text preview opens directly on row click (consistent with Grid view), with Download on .row-action.
+    await page.locator('#rows .item:has-text("readme.txt") .row').click();
+    await page.waitForSelector("#previewModal[open]");
+    await page.locator("#previewBody pre").getByText("hello from share ui").waitFor();
+    assert(await page.locator("#previewCopy").isVisible());
+    assert(await page.locator("#previewGuest").isVisible());
+    await page.click("#previewGuest");
+    await page.waitForSelector("#guestQrBox:not([hidden])");
+    await page.waitForSelector("#guestQrBox .qr-svg svg");
+    await page.click('#guestQrBox button:has-text("Revoke")');
+    await page.waitForSelector("#guestQrBox[hidden]", { state: "attached" });
+    await page.click("#previewClose");
+    await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
+
+    // Markdown preview renders Formatted view by default, toggles to Raw, and highlights Find-in-file matches.
+    await page.locator('#rows .item:has-text("notes.md") .row').click();
+    await page.waitForSelector("#previewModal[open]");
+    await page.locator("#previewBody .md-view h1").getByText("Release Notes").waitFor();
+    await page.click('#previewBody button:has-text("Formatted")');
+    await page.locator("#previewBody pre").getByText("# Release Notes").waitFor();
+    await page.fill("#previewBody .find-bar input", "verify");
+    await page.waitForSelector("#previewBody mark.hit");
+    await page.click("#previewClose");
+    await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
+
+    // JSON preview starts Pretty, toggles to Raw, and Find-in-file searches the active Raw text.
+    await page.locator('#rows .item:has-text("config.json") .row').click();
+    await page.waitForSelector("#previewModal[open]");
+    await page.click('#previewBody button:has-text("Pretty JSON")');
+    await page.fill("#previewBody .find-bar input", "7433");
+    await page.waitForSelector("#previewBody mark.hit");
+    assert.equal(
+      await page.locator("#previewBody pre").textContent(),
+      '{"mode":"fast","port":7433}',
+    );
+    await page.click("#previewClose");
+    await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
+
+    // CSV preview renders a sortable HTML table and toggles cleanly to raw text.
+    await page.locator('#rows .item:has-text("metrics.csv") .row').click();
+    await page.waitForSelector("#previewModal[open]");
+    await page.waitForSelector("#previewBody table.csv-table");
+    await page.locator("#previewBody table.csv-table td").getByText("alpha").waitFor();
+    await page.click('#previewBody table.csv-table th:has-text("score")');
+    assert.equal(
+      await page.locator("#previewBody table.csv-table tbody tr:first-child td:first-child").textContent(),
+      "beta",
+    );
+    await page.click('#previewBody button:has-text("Table view")');
+    await page.waitForSelector("#previewBody pre");
+    await page.click("#previewClose");
+    await page.waitForSelector("#previewModal:not([open])", { state: "attached" });
+
+    // SVG preview safely falls back to a Blob URL rather than /stream/{ticket}.
+    await page.locator('#rows .item:has-text("icon.svg") .row').click();
+    await page.waitForSelector("#previewModal[open]");
+    await page.waitForSelector('#previewBody img[src^="blob:"]');
+    await page.click("#previewClose");
+
+    // Audio streaming via /stream/{ticket}, visualizer, Voice Boost, Timestamp, and Mini-Player playlist skipping.
+    await page.locator('#rows .item:has-text("a-tone.wav") .row').click();
+    await page.waitForSelector("#previewModal[open]");
+    await page.waitForSelector('#previewBody audio[src^="/stream/"]');
+    await page.waitForSelector("#previewBody canvas.audio-viz");
+    await page.waitForSelector('#previewBody button:has-text("Voice boost")');
+    await page.waitForSelector('#previewBody button:has-text("A–B")');
+    await page.click('#previewBody button:has-text("Voice boost")');
+    assert(await page.locator('#previewBody button:has-text("Voice boost").active').isVisible());
+    await page.waitForSelector('#previewBody button:has-text("@ 00:00")');
+    await page.click('#previewBody button:has-text("Play in bar")');
+    await page.waitForSelector("#miniPlayer:not([hidden])");
+    assert.equal(await page.textContent("#miniTitle"), "a-tone.wav");
+    assert(await page.locator("#miniNext").isVisible());
+    await page.click("#miniNext");
+    await page.waitForFunction(
+      () => document.getElementById("miniTitle")?.textContent === "b-tone.wav",
+    );
+    await page.click("#miniClose");
+    await page.waitForSelector("#miniPlayer[hidden]", { state: "attached" });
+
+    // Quick text note upload writes verified file to the share.
+    await page.click("#sendNote");
+    await page.waitForSelector("#noteModal[open]");
+    await page.fill("#noteName", "e2e-note.txt");
+    await page.fill("#noteText", "uploaded from playwright");
+    await page.click('#noteForm button[type="submit"]');
+    await page.locator("#rows .item").getByText("e2e-note.txt").waitFor();
+    assert.equal(
+      fs.readFileSync(path.join(dir, "e2e-note.txt"), "utf8"),
+      "uploaded from playwright",
+    );
+
+    // Disconnect clears session, reloads, and returns to access-key gate.
+    await Promise.all([
+      page.waitForEvent("load"),
+      page.click("#leave"),
+    ]);
+    await page.waitForSelector("#gate:not([hidden])");
     assert.deepEqual(errors, []);
-    console.log("Share page flow passed");
+    console.log("Web share UI flow passed");
   } catch (e) {
-    console.error("Share page flow failed: " + (e?.stack || e), errors);
+    console.error("Web share UI flow failed: " + (e?.stack || e));
     process.exitCode = 1;
   } finally {
-    kids.forEach((k) => k.kill());
+    const exited = new Promise((r) => server.once("exit", r));
+    server.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
     await browser.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 })();

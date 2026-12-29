@@ -29,10 +29,13 @@ const { createInterface } = require("node:readline");
     await page.goto(url + '/#source=Baper-0123456789abcdef01234567-0123456789abcdef');
     const click = async (s) => page.locator(s).first().click();
     await page.fill("#owner", "wrong");
-    await click("#login button");
+    await click("#toggleOwner");
+    assert.equal(await page.locator("#owner").getAttribute("type"), "text");
+    await click("#login button.primary");
     await page.getByText(/Invalid key/).waitFor();
+    assert.equal(await page.locator("#owner").getAttribute("type"), "password");
     await page.fill("#owner", "demo");
-    await click("#login button");
+    await click("#login button.primary");
     await page.getByText("Baper project queue").waitFor();
     await click("#allProjects");
     await click("#pause");
@@ -203,10 +206,15 @@ const { createInterface } = require("node:readline");
     desktop.on("pageerror",e=>errors.push(e.message));
     await desktop.route("**/*", async route => {
       const name = new URL(route.request().url()).pathname.slice(1);
-      if (!/^((setup|share|send)\.(html|js|css)|index\.html|(drive|workspace)\.(js|css)|(tokens|components)\.css|(storage|lang)\.js)$/.test(name)) return route.abort();
+      if (!/^((setup|share|sync|send)\.(html|js|css)|index\.html|(drive|workspace)\.(js|css)|(tokens|components)\.css|(storage|qr|sound|theme|lang|lang-drive)\.js)$/.test(name)) return route.abort();
       await route.fulfill({path:"web/drive/"+name});
     });
-    let signedIn=false, port=0, locked=false, startup=false, sharing=null, opened=false, picked=[], sent=null, sends=[], answered=null, copied=[], page2="", menuOn=false, desk={offers:[],received:[],alerts:[]}, grants=[], saved=null, stored=false, restores=0, stopRestore=null;
+    let signedIn=false, picked=[], sent=null, sends=[], answered=null, synced=[{host:"spark",folder:"/home/me/Read",interval:"1 hour",every_seconds:3600,state:"",last_sync:"ok"}], copied=[], page2="", menuOn=false, desk={offers:[],received:[],alerts:[]}, grants=[], port=0, locked=false, startup=false, sharing=null, opened=false, openedUrl="", saved=null, stored=false, pairStored=false, restores=0, stopRestore=null, cliServices=[], stoppedCli="";
+    // The sync page: its settings, the running sync and its last result.
+    let syncSaved=null, syncing=false, progress="", lastSync=null, stopSync=null, syncRuns=0, scheduled=false, keySaved=false;
+    const syncOptions={host:"100.64.0.10",folder:"/project",mode:"two-way",delete:true,replace:false,max_change:30,interval:"1h"};
+    const conflictRun={ok:false,out:"[2026-12-25 10:00:00] Sync started\nCONFLICT  notes.md  (both versions kept)\nSync: 0 sent, 0 received, 1 conflict\n",
+      err:"Error: 1 conflict to resolve: make both versions the same, keep both under different names, or choose one with --keep-local PATH or --keep-remote PATH, then sync again\n",conflicts:["notes.md"],dry:false};
     const paths=["/source","/restore","/shared"];
     await desktop.exposeFunction("invoke",async (cmd,args={})=>{
       switch(cmd) {
@@ -215,13 +223,29 @@ const { createInterface } = require("node:readline");
         case "pick":
           if(args.purpose==="kit")return "/lost-laptop.jtkit";
           if(args.purpose==="kit_out")return "/recovered";
+          if(args.purpose==="sync")return "/project";
           assert.equal(args.purpose,["source","restore","share"][3-paths.length]); return paths.shift();
         case "connect_google": assert.equal(args.path,"/test.json"); signedIn=true; return {first:true};
         case "recovery_code": return "0000aaaa-1111bbbb-2222cccc-3333dddd-4444eeee-5555ffff-66667777-88889999";
-        case "keys_status": return "Backup key: "+(stored?"stored on this computer · fingerprint 0123456789ab":"not set")+"\nRecovery key: not set";
+        case "keys_status": return "Backup key: "+(stored?"stored on this computer · fingerprint 0123456789ab":"not set")+"\nRecovery key: not set\nPairing key: not set"+(pairStored?"\nPairing key (spark): stored on this computer · fingerprint 89abcdef0123":"");
         case "store_key":
+          if(args.name==="pair"){
+            assert.deepEqual(args,{name:"pair",value:"cd".repeat(32),replace:false,peer:"spark"});
+            pairStored=true;
+            return "Pairing key for spark stored on this computer (fingerprint 89abcdef0123).";
+          }
           assert.deepEqual(args,{name:"backup",value:"ab".repeat(32),replace:false});
           stored=true; return "Backup key stored on this computer (fingerprint 0123456789ab).";
+        case "forget_key":
+          assert.deepEqual(args,{name:"pair",peer:"spark"});
+          pairStored=false;
+          return "Pairing key for spark removed from this computer.";
+        case "tailscale_devices":
+          return locked ? [] : [
+            {name:"spark",ip:"100.64.0.10",online:true},
+            {name:"lab",ip:"100.64.0.11",online:true},
+            {name:"lab",ip:"100.64.1.2",online:false},
+          ];
         case "kit_summary":
           assert.deepEqual(args,{kit:"/lost-laptop.jtkit",recovery:""});
           return {device:"studio",exported:1798119907,versions:14,flagged:0,snapshots:[
@@ -240,32 +264,91 @@ const { createInterface } = require("node:readline");
           }
           return {folder:"/recovered/Restored snapshot 1 (2)",summary:"Restored and verified 11 files"};
         case "start_drive":
-          assert.deepEqual(args.config,{device:"studio",source:"/source",restore:"/restore",encrypt:false,hide_names:false,peers:[]});
+          assert.deepEqual(args.config,{device:"studio",source:"/source",restore:"/restore",encrypt:false,hide_names:false,peers:[],tls_dir:null,individual_keys:false});
           port=7543;return;
         case "unlock":locked=false;return;
         case "share_status": {
           const running=sharing&&(locked?{folder:sharing.folder,write:sharing.write,tailscale:sharing.tailscale}:{...sharing,desk});
-          return {running,starting:false,notice:"",saved:locked?null:saved,locked,windows:true,available:true};
+          return {running,starting:false,notice:"",startup,saved:locked?null:saved,locked,windows:true,available:true};
         }
+        case "share_stats": return sharing && !locked ? {downloads:2,uploads:1,bytes_sent:4096,bytes_received:1024} : null;
+        case "check_folder": return args.path;
+        case "reveal_path": return;
+        case "cli_services": return locked ? [] : cliServices;
+        case "stop_cli_service": assert(!locked); stoppedCli=args.name; cliServices=[]; return "Removed.";
         case "share_activity": return;
         case "start_share":
           assert(!locked);
-          assert.deepEqual(args.options,{folder:"/shared",write:true,tailscale:false,keep:true,inbox:false,ask:false});
+          assert.deepEqual(args.options,{folder:"/shared",write:true,tailscale:false,keep:true,resume:false});
           assert(!sharing);
           saved=args.options;
           sharing={...args.options,url:"http://127.0.0.1:7433/",key:"ab".repeat(24)};
           return sharing;
         case "stop_share": sharing=null; return;
+        case "sync_status": return {saved:locked?null:syncSaved,locked,available:true,running:syncing,progress,last:locked?null:lastSync};
+        case "sync_key_status": return keySaved?"Key for 100.64.0.10:7433 stored in the macOS Keychain (fingerprint 0123456789ab)":"No key stored for 100.64.0.10:7433";
+        case "save_sync_key":
+          assert(!locked);
+          assert.deepEqual(args,{host:"100.64.0.10",key:"cd".repeat(24)});
+          keySaved=true; return "Saved the key for 100.64.0.10:7433 in the macOS Keychain (fingerprint 0123456789ab).";
+        case "sync_schedule":
+          assert(!locked);
+          if(args.action==="status"){
+            if(!scheduled||args.options.host!==syncOptions.host||args.options.folder!==syncOptions.folder)throw Error("No scheduled sync");
+            return "org.jalantol.sync\nLast sync: ok at 10:00";
+          }
+          assert.deepEqual(args.options,syncOptions);
+          scheduled=args.action==="on";
+          return scheduled?"Scheduled org.jalantol.sync: every 60 min, first run now.\nIt runs while you are logged in.":"Removed.";
+        case "sync_log":
+          assert(!locked);
+          return "[2026-12-25 10:00:00] Sync started\n[2026-12-25 10:00:01] Finished: ok";
+        case "sync_trash_list":
+          assert(!locked);
+          return "2026-12-25  Desain/logo-lama.png  (150.0 kB)\n1 file in /project/.jalantol-trash.";
+        case "sync_trash_restore":
+          assert(!locked);
+          if(args.day){
+            assert.equal(args.day,"2026-12-25");
+            return "Restored 1 file from the trash of 2026-12-25.";
+          }
+          assert.equal(args.path,"Desain/logo-lama.png");
+          return "Restored Desain/logo-lama.png from the trash of 2026-12-25.";
+        case "cancel_sync": assert(stopSync); stopSync(); return;
+        case "run_sync": {
+          assert(!locked);
+          assert.deepEqual(args.options,syncOptions);
+          syncSaved=args.options;
+          if(args.dry){
+            lastSync={ok:true,out:"[2026-12-25 10:00:00] Sync started\nGET  big.iso\nPlan: 0 to send, 1 to receive, 0 conflicts\n",err:"",conflicts:[],dry:true};
+            return lastSync;
+          }
+          if(args.keep){
+            assert.deepEqual([args.keep,args.path],["local","notes.md"]);
+            lastSync={ok:true,out:"SEND  notes.md  (conflict: keeping this computer's version)\nSync: 1 sent, 0 received, 0 conflicts\n",err:"",conflicts:[],dry:false};
+            return lastSync;
+          }
+          // The first real run is long and stopped from the page; the next
+          // one stops at a conflict.
+          if(++syncRuns===1){
+            syncing=true; progress="GET  big.iso";
+            await new Promise(r=>{stopSync=r;});
+            syncing=false; progress="";
+            throw Error("Sync stopped. What it finished is kept; the next sync goes on from there.");
+          }
+          lastSync=conflictRun;
+          return lastSync;
+        }
         case "open_share": assert(sharing); opened=true; return;
-        case "send_selection": return {paths:picked,folder:picked[0]==="/source/Trip",backup:picked.length===1&&picked[0].startsWith("/source/")?picked[0].slice(8):null,drive:true,recent:["phone"]};
+        case "send_selection": return {paths:picked,folder:picked[0]==="/source/Trip",backup:picked.length===1&&picked[0].startsWith("/source/")?picked[0].slice(8):null,drive:true,recent:["phone","127.0.0.1"]};
         case "send_choose": picked=args.paths; return;
         case "send_browse": return args.folder?["/source/Trip"]:["/source/photo.jpg","/elsewhere/id_rsa"];
         case "send_survey": return {files:args.paths.length,bytes:3e6,secrets:args.paths.includes("/elsewhere/id_rsa")?[["id_rsa","private key"]]:[],photos:1,uncleanable:[],skipped:0,unreadable:[]};
-        case "send_devices": return [{name:"laptop",address:"127.0.0.1",online:true,ports:[7433]},{name:"phone",address:"127.0.0.1",online:false,ports:[7433]},{name:"tv",address:"127.0.0.1",online:true,ports:[]}];
-        case "send_start": sent=args.options; picked=[]; sends=[{id:"0123456789ab",host:sent.host,name:"photo.jpg and 1 more",files:2,bytes:3e6,state:"sending",done:1e6,speed:5e5,sent:0}]; return;
+        case "send_devices": return [{name:"laptop",ip:"127.0.0.1",online:true,ports:[7433]},{name:"phone",ip:"100.64.0.11",online:false,ports:[7433]},{name:"tv",ip:"100.64.1.2",online:true,ports:[]}];
+        case "send_start": sent=args.options; picked=[]; sends=[{id:"0123456789ab",host:sent.host,name:"photo.jpg and 1 more",files:2,bytes:3e6,state:"soon",left:5,sent:0}]; return "0123456789ab";
         case "send_jobs": return sends;
         case "send_pause": sends[0].state="paused"; return;
-        case "send_retry": sends[0].state="done"; sends[0].shown=true; return;
+        case "send_retry": if (sends[0].state==="soon") Object.assign(sends[0],{state:"sending",done:1e6,speed:5e5}); else { sends[0].state="done"; sends[0].shown=true; } return;
         case "send_remove": sends=[]; return;
         case "send_hash": return "ab".repeat(32)+"  /source/photo.jpg\n";
         case "menu_status": return menuOn?"installed":"missing";
@@ -277,8 +360,25 @@ const { createInterface } = require("node:readline");
         case "access_revoke": grants=grants.filter(g=>g.name!==args.name); return;
         case "pick_file": return "/shared/a.pdf";
         case "make_link": assert.deepEqual(args,{file:"/shared/a.pdf",expires:"1d",once:true}); return "http://127.0.0.1:7433/#k="+"ef".repeat(24);
-        case "qr": return {size:29,path:"M4 4h1v1h-1z"};
         case "copy_secret": copied.push(args.text); return;
+        case "synced_folders": return synced;
+        case "stop_synced": synced=synced.filter(s=>s.host!==args.host||s.folder!==args.folder); return;
+        case "open_external": assert(args.url.startsWith("https://")); openedUrl=args.url; return;
+        case "desktop_summary": return {locked,sharing:!!sharing,share_name:sharing?"shared":null,syncing,sync_progress:progress,drive_running:port>0,drive_port:port||null};
+        case "share_presets": return [];
+        case "delete_share_preset": return [];
+        case "sync_presets": return [];
+        case "delete_sync_preset": return [];
+        case "keep_both_conflict": assert(!locked); return "notes (local copy 1).md";
+        case "test_sync_link":
+          assert(!locked);
+          assert.equal(args.host,"100.64.0.10");
+          return {host:"100.64.0.10:7433",rtt_ms:4.2,throughput_mb_s:95.0,bytes:4194304,relay_suspected:false};
+        case "compare_conflict":
+          assert(!locked);
+          assert.equal(args.path,"notes.md");
+          return {path:"notes.md",local_size:18,local_modified:1766656800,remote_size:22,text_preview:true,local_text:"local version line",remote_text:"remote version line"};
+        case "disk_free": return 50 * 1024 * 1024 * 1024;
         case "drive_request":
           if(args.body.op==="login")return {session:"desktop"};
           if(args.body.op==="lock"){locked=true;return {};}
@@ -302,15 +402,40 @@ const { createInterface } = require("node:readline");
     assert.equal(await desktop.textContent("#code"), "");
     await desktop.click("#revealCode");
     await desktop.getByText(/0000aaaa-1111bbbb/).waitFor();
+    assert(await desktop.locator("#copyCode").isVisible());
     await desktop.click("#codeSaved");
     await desktop.waitForSelector("#vault[hidden]", { state: "attached" });
     assert.equal(await desktop.textContent("#code"), "");
+    assert(await desktop.locator("#copyCode").isHidden());
+    // The 4-step OAuth guide is collapsible and opens Google Cloud via open_external.
+    assert(await desktop.locator("#oauthHelp").isVisible());
+    await desktop.evaluate(() => (document.querySelector("#oauthHelp").open = true));
+    await desktop.click('#oauthHelp a[href^="https://console.cloud.google.com"]');
+    assert(openedUrl.startsWith("https://console.cloud.google.com"));
     // A backup key is stored through the agent and cleared from the form.
-    await desktop.evaluate(() => (document.querySelector("#setup details").open = true));
+    await desktop.evaluate(() => (document.querySelector("#advancedOptions").open = true));
+    // Generate populates a 64-hex key and masks it again on window blur.
+    await desktop.click("#genBackup");
+    assert.match(await desktop.inputValue("#backupKey"), /^[0-9a-f]{64}$/);
+    assert.equal(await desktop.getAttribute("#backupKey", "type"), "text");
+    await desktop.evaluate(() => dispatchEvent(new Event("blur")));
+    assert.equal(await desktop.getAttribute("#backupKey", "type"), "password");
     await desktop.fill("#backupKey", "ab".repeat(32));
     await desktop.click("#storeBackup");
     await desktop.getByText(/Backup key: stored on this computer/).waitFor();
     assert.equal(await desktop.inputValue("#backupKey"), "");
+    // A per-peer pairing key can be stored and forgotten from the desktop setup form.
+    await desktop.fill("#pairPeer", "spark");
+    await desktop.fill("#pairKey", "cd".repeat(32));
+    await desktop.click("#storePair");
+    await desktop.getByText(/Pairing key \(spark\): stored on this computer/).waitFor();
+    assert.equal(await desktop.inputValue("#pairKey"), "");
+    assert.equal(await desktop.inputValue("#pairPeer"), "");
+    await desktop.fill("#pairPeer", "spark");
+    desktop.once("dialog", d => d.accept());
+    await desktop.click("#forgetPair");
+    await desktop.waitForFunction(() => !document.getElementById("keyStatus").textContent.includes("Pairing key (spark)"));
+    assert.equal(await desktop.inputValue("#pairPeer"), "");
     // A recovery kit restores a chosen snapshot into a new folder.
     await desktop.evaluate(() => (document.querySelector("#fromKit").open = true));
     // Kits kept on Drive: with two computers, the person picks one.
@@ -332,13 +457,15 @@ const { createInterface } = require("node:readline");
     await desktop.waitForSelector("#cancelKit[hidden]", { state: "attached" });
     await desktop.click("#runKit");
     await desktop.getByText(/Restored and verified 11 files/).waitFor();
-    await desktop.evaluate(() => (document.querySelector("#setup details").open = false));
+    await desktop.evaluate(() => (document.querySelector("#advancedOptions").open = false));
     for(const selector of ["#chooseSource","#chooseRestore","#startup","#start"]) await desktop.click(selector);
     await desktop.waitForSelector("#main");
     assert(startup);
-    // The desktop dashboard links to folder sharing; a browser one does not.
+    // The desktop dashboard links to folder sharing and syncing; a browser one does not.
     assert(await desktop.locator("#shareFolder").isVisible());
+    assert(await desktop.locator("#syncFolder").isVisible());
     assert(!(await page.locator("#shareFolder").isVisible()));
+    assert(!(await page.locator("#syncFolder").isVisible()));
     await desktop.click("#reset");
     await desktop.getByText(/Dashboard locked/).waitFor();
     assert(locked);
@@ -362,10 +489,20 @@ const { createInterface } = require("node:readline");
     assert(await desktop.locator("#firewall").isVisible());
     await desktop.uncheck("#tailscale");
     await desktop.click("#choose");
+    // Drop-only inbox forces write on and disables the checkbox, then restores it when unchecked.
+    await desktop.check("#dropOnly");
+    assert(await desktop.isDisabled("#write"));
+    await desktop.uncheck("#dropOnly");
+    assert(!(await desktop.isDisabled("#write")));
     await desktop.check("#write");
+    // Sharing again at startup needs the same key, so it waits for "keep".
+    assert(await desktop.locator("#resume").isDisabled());
     await desktop.check("#keep");
+    assert(await desktop.locator("#resume").isEnabled());
     await desktop.click("#start");
     await desktop.waitForSelector("#running:not([hidden])");
+    await desktop.waitForSelector("#shareStats:not([hidden])");
+    assert.match(await desktop.textContent("#shareStats"), /2 downloads/);
     assert.match(await desktop.textContent("#keyHint"), /keeps its key when it restarts/);
     assert.equal(await desktop.inputValue("#url"), "http://127.0.0.1:7433/");
     assert.equal(await desktop.getAttribute("#key", "type"), "password");
@@ -373,6 +510,9 @@ const { createInterface } = require("node:readline");
     assert.equal(await desktop.getAttribute("#key", "type"), "text");
     await desktop.click("#open");
     assert(opened);
+    await desktop.click("#toggleQr");
+    await desktop.waitForSelector("#qrBox:not([hidden])");
+    assert((await desktop.innerHTML("#qr")).startsWith("<svg"));
     // The key is copied through the app, which clears the clipboard later.
     await desktop.click("#copyKey");
     await desktop.getByText(/cleared after a minute/).waitFor();
@@ -400,8 +540,6 @@ const { createInterface } = require("node:readline");
     assert.equal(await desktop.inputValue("#newKey"), "cd".repeat(24));
     await desktop.click('[aria-label="Turn off Tablet"]');
     await desktop.getByText(/No device keys yet/).waitFor();
-    await desktop.click("#showQr");
-    await desktop.waitForSelector("#qr path", {state:"attached"});
     await desktop.screenshot({path:"target/readme/share.png",fullPage:true});
     // Leaving the window hides the key; coming back to a locked desktop hides
     // the address and key at once, without waiting for the next poll, but
@@ -412,8 +550,8 @@ const { createInterface } = require("node:readline");
     await desktop.evaluate(() => dispatchEvent(new Event("focus")));
     await desktop.waitForSelector("#lockedStop:not([hidden])", {timeout:2000});
     assert.equal(await desktop.inputValue("#key"), "");
+    assert(await desktop.locator("#qrBox").isHidden());
     assert.equal(await desktop.inputValue("#link"), "");
-    assert.equal(await desktop.locator("#qr path").count(), 0);
     assert(!(await desktop.content()).includes("ab".repeat(24)));
     await desktop.click("#lockedStop");
     await desktop.waitForSelector("#lockedStop[hidden]", {state:"attached"});
@@ -421,13 +559,122 @@ const { createInterface } = require("node:readline");
     await desktop.click("#unlock");
     await desktop.waitForSelector("#setup:not([hidden])");
     // The last folder and options are offered again, also after an unlock.
+    // A CLI share service stays hidden while locked, appears after unlock,
+    // and asks for confirmation before uninstalling.
+    cliServices=[{name:"share",port:7433,folder:"/old"}];
     locked=true;
     await desktop.reload();
     await desktop.waitForSelector("#locked:not([hidden])");
+    assert(await desktop.locator("#serviceNotice").isHidden());
     await desktop.click("#unlock");
     await desktop.waitForSelector("#start:enabled");
     assert.equal(await desktop.inputValue("#folder"), "/shared");
     assert(await desktop.isChecked("#write"));
+    await desktop.waitForSelector("#serviceNotice:not([hidden])");
+    desktop.once("dialog", d => d.dismiss());
+    await desktop.click("#stopCliService");
+    assert.equal(stoppedCli, "");
+    desktop.once("dialog", d => d.accept());
+    await desktop.click("#stopCliService");
+    await desktop.waitForSelector("#serviceNotice[hidden]", {state:"attached"});
+    assert.equal(stoppedCli, "share");
+    // Sync a folder: save the key, preview, a long sync stopped from the
+    // page, a conflict settled with "Keep mine", the hourly schedule, the lock.
+    await desktop.goto("http://desktop.test/sync.html");
+    await desktop.waitForSelector("#setup:not([hidden])");
+    await desktop.waitForFunction(() => document.querySelectorAll("#tailscaleHosts option").length === 3);
+    assert.deepEqual(
+      await desktop.evaluate(() => Array.from(document.querySelectorAll("#tailscaleHosts option"), o => o.value)),
+      ["spark", "100.64.0.11", "100.64.1.2"],
+    );
+    assert(await desktop.locator("#result").isHidden());
+    assert(await desktop.locator("#run").isDisabled());
+    await desktop.fill("#host", "100.64.0.10");
+    await desktop.dispatchEvent("#host", "change");
+    await desktop.getByText(/No key stored/).waitFor();
+    await desktop.click("#testLink");
+    await desktop.getByText(/4\.2 ms · 95 MB\/s/).waitFor();
+    await desktop.fill("#key", "cd".repeat(24));
+    await desktop.click("#toggleSyncKey");
+    assert.equal(await desktop.getAttribute("#key", "type"), "text");
+    await desktop.evaluate(() => dispatchEvent(new Event("blur")));
+    assert.equal(await desktop.getAttribute("#key", "type"), "password");
+    await desktop.click("#saveKey");
+    await desktop.getByText(/Saved the key/).waitFor();
+    assert.equal(await desktop.inputValue("#key"), "");
+    await desktop.click("#choose");
+    assert(await desktop.locator("#replaceRow").isHidden());
+    await desktop.check("#delete");
+    await desktop.click("#preview");
+    await desktop.getByText("What a sync would do").waitFor();
+    assert(await desktop.locator("#working").isHidden());
+    await desktop.click("#run");
+    await desktop.getByText("GET  big.iso").first().waitFor();
+    assert(await desktop.locator("#stop").isEnabled());
+    assert(await desktop.locator("#preview").isDisabled());
+    await desktop.click("#stop");
+    await desktop.getByText(/Sync stopped/).waitFor();
+    await desktop.waitForSelector("#working[hidden]", { state: "attached" });
+    await desktop.click("#run");
+    await desktop.getByText("1 conflict to choose").waitFor();
+    assert.equal(await desktop.locator("#conflicts li").count(), 1);
+    assert(await desktop.locator("#working").isHidden(), "Stop is gone once the sync ends");
+    await desktop.click("#conflicts button:has-text('Compare')");
+    await desktop.waitForSelector("#compareModal[open]");
+    await desktop.getByText("local version line").waitFor();
+    await desktop.getByText("remote version line").waitFor();
+    assert(await desktop.locator("#compareKeepBoth").isVisible());
+    await desktop.check("#compareOnlyDiff");
+    await desktop.getByText("local version line").waitFor();
+    // Locking while the compare modal is open closes and scrubs it immediately.
+    locked = true;
+    await desktop.evaluate(() => dispatchEvent(new Event("focus")));
+    await desktop.waitForSelector("#locked:not([hidden])");
+    assert(await desktop.evaluate(() => !document.getElementById("compareModal").open));
+    assert.equal(await desktop.textContent("#compareLocal"), "");
+    assert.equal(await desktop.textContent("#linkState"), "");
+    await desktop.click("#unlock");
+    await desktop.waitForSelector("#setup:not([hidden])");
+    await desktop.click("#conflicts button:has-text('Keep mine')");
+    await desktop.getByText("Synced", { exact: true }).waitFor();
+    assert.equal(await desktop.locator("#conflicts li").count(), 0);
+    await desktop.check("#hourly");
+    for (let i = 0; i < 50 && !scheduled; i++) await desktop.waitForTimeout(100);
+    assert(scheduled);
+    await desktop.waitForSelector("#hourly:enabled");
+    await desktop.click("#viewLog");
+    await desktop.getByText(/Finished: ok/).waitFor();
+    await desktop.click("#trashBox summary");
+    await desktop.click("#checkTrash");
+    await desktop.waitForSelector("#trashActions button");
+    desktop.once("dialog", d => d.accept());
+    await desktop.click("#trashActions button");
+    await desktop.getByText(/Restored 1 file from the trash of 2026-12-25/).waitFor();
+    await desktop.waitForSelector("#trashList li button");
+    await desktop.click("#trashList li button");
+    await desktop.getByText(/Restored Desain\/logo-lama\.png/).waitFor();
+    // Switching to another host clears the previous target's schedule state and stale results.
+    await desktop.fill("#host", "other-host");
+    await desktop.dispatchEvent("#host", "change");
+    await desktop.waitForSelector("#viewLog[hidden]", { state: "attached" });
+    assert(await desktop.locator("#result").isHidden());
+    assert(!(await desktop.isChecked("#hourly")));
+    await desktop.fill("#host", "100.64.0.10");
+    await desktop.dispatchEvent("#host", "change");
+    await desktop.waitForSelector("#viewLog:not([hidden])");
+    assert(await desktop.isChecked("#hourly"));
+    await desktop.uncheck("#hourly");
+    for (let i = 0; i < 50 && scheduled; i++) await desktop.waitForTimeout(100);
+    assert(!scheduled);
+    // Locked, the page offers only Unlock; after it, the saved sync is back.
+    locked=true;
+    await desktop.reload();
+    await desktop.waitForSelector("#locked:not([hidden])");
+    assert(await desktop.locator("#setup").isHidden());
+    await desktop.click("#unlock");
+    await desktop.waitForSelector("#setup:not([hidden])");
+    assert.equal(await desktop.inputValue("#host"), "100.64.0.10");
+    assert.equal(await desktop.inputValue("#folder"), "/project");
     // The send window: a selection with a likely secret is held back until it
     // is confirmed, then sent, paused, resumed and cleared.
     await desktop.goto("http://desktop.test/send.html");
@@ -441,6 +688,17 @@ const { createInterface } = require("node:readline");
     // A recent device is offered even when offline; it waits in the outbox.
     assert.match(await desktop.textContent("#devices"), /Offline · sends when it is back/);
     await desktop.click(".device:has-text('laptop')");
+    // Five seconds to take it back; then the selection is as it was.
+    await desktop.getByText("Sends in 5 seconds").waitFor();
+    assert.equal(await desktop.locator(".device:has-text('laptop')").count(), 1);
+    await desktop.click("#jobs >> text=Undo");
+    await desktop.getByText("Taken back. Nothing was sent.").waitFor();
+    await desktop.getByText(/id_rsa \(private key\)/).waitFor();
+    await desktop.check("#allowSecrets");
+    await desktop.check("#cleanPhotos");
+    await desktop.waitForSelector(".device:enabled");
+    await desktop.click(".device:has-text('laptop')");
+    await desktop.click("#jobs >> text=Send now");
     await desktop.getByText(/1\.0 MB of 3\.0 MB/).waitFor();
     assert.deepEqual(sent,{host:"laptop",paths:["/source/photo.jpg","/elsewhere/id_rsa"],clean:true,secrets:true});
     await desktop.click("#jobs >> text=Pause");
@@ -491,7 +749,62 @@ const { createInterface } = require("node:readline");
     await desktop.getByText("1 file, 3.0 MB").waitFor();
     assert.equal(await desktop.textContent("#title"), "Pause");
     await desktop.getByText("Kirim ke").waitFor();
+    // Every page fits the smallest window in both languages, and the way to stop
+    // a share stays in view.
+    const wide = [], english = [];
+    const look = (p, name) => p.evaluate(() => {
+      // Words that Indonesian does not use. Code and names stay as they are.
+      const words = /\b(the|your|of|to|and|with|from|is|are|this|files|folders|uploads|choose|select|when|after|not|ago|left|share|folder's)\b/i;
+      const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), found = [];
+      while (walk.nextNode()) {
+        const n = walk.currentNode, e = n.parentElement;
+        if (!e.closest("[translate=no],script,style,code,pre") && e.getClientRects().length && words.test(n.data.replace("Send to Jalantol", ""))) found.push(n.data.trim());
+      }
+      const doc = document.documentElement;
+      return { over: doc.scrollWidth - doc.clientWidth, lang: doc.lang, found: [...new Set(found)] };
+    }).then((r) => {
+      if (r.over > 0) wide.push(`${name} ${r.lang}: ${r.over} px too wide`);
+      if (r.lang === "id") english.push(...r.found.map((t) => `${name}: ${t}`));
+    });
+    for (const lang of ["en", "id"]) {
+      await desktop.evaluate((l) => localStorage.setItem("jtLang", l), lang);
+      await desktop.setViewportSize({ width: 620, height: 560 });
+      for (const name of ["setup", "share", "sync", "send"]) {
+        await desktop.goto(`http://desktop.test/${name}.html`);
+        await desktop.waitForTimeout(400);
+        await desktop.evaluate(() => document.querySelectorAll("details").forEach((d) => (d.open = true)));
+        if (name === "share") {
+          assert(await desktop.evaluate(() => { const b = document.querySelector("#stop").getBoundingClientRect(); return b.top >= 0 && b.bottom <= innerHeight; }), "Stop sharing is out of view");
+          await desktop.screenshot({ path: `target/readme/share-620-${lang}.png` });
+        }
+        await look(desktop, name);
+      }
+    }
+    // Folders that sync by themselves are listed where syncs are set up.
+    await desktop.evaluate(() => localStorage.setItem("jtLang", "en"));
+    await desktop.goto("http://desktop.test/sync.html");
+    await desktop.click("#synced >> text=Stop syncing");
+    await desktop.waitForSelector("#syncedBox[hidden]", { state: "attached" });
     await desktop.close();
+    await page.evaluate(() => localStorage.setItem("jtLang", "id"));
+    await page.reload();
+    await page.fill("#owner", "demo");
+    await click("#login button.primary");
+    await page.waitForSelector("#main:not([hidden])");
+    for (const name of ["Overview", "Files", "Transfers", "History", "Backups", "Devices", "Schedules", "Storage", "Analytics", "Recovery"]) {
+      await click(`[data-tab="${name}"]`);
+      await page.waitForTimeout(250);
+      await look(page, name);
+    }
+    await page.screenshot({ path: "target/readme/recovery-id.png" });
+    for (const button of ["#prefs", "#new"]) {
+      await click(button);
+      await page.waitForTimeout(400);
+      await look(page, "dialog " + button);
+      await click("#close");
+    }
+    assert.deepEqual([...new Set(wide)], []);
+    assert.deepEqual([...new Set(english)], []);
     assert.deepEqual(errors, []);
     console.log("Browser flow passed");
   } catch (e) {

@@ -15,21 +15,25 @@ Release notes for each tagged version. Older releases are described on the
   versions, share the folder, make a link, keep a folder synced or show a
   SHA-256. Files can also be dropped on the desktop app.
 - Transfers can be paused, resumed and retried. One for a device that is
-  offline waits and is sent when the device is back, also after a restart.
+  offline waits and is sent within seconds of the device being back, also
+  after a restart. **Undo** takes a transfer back in its first five seconds.
+- A notification says when a transfer failed, not only when it finished, and
+  this computer stays awake while it sends.
+- The sync page lists every synced folder, with a button to stop each one.
 - `jalantol send` takes folders and several files, with `--keep-both`,
   `--strip-location`, `--later` and `--paths-from`; `jalantol outbox` lists,
   runs and removes what waits. `jalantol hash` prints SHA-256.
 
 ### Who may do what
 
-- `serve --inbox` only receives: its key cannot list, open or replace files,
+- `serve --drop-only` (also `--inbox`) only receives: its key cannot list, open or replace files,
   and a taken name keeps both. `--ask` asks before taking files from a new
   device, in the terminal or the desktop app.
 - `jalantol access add` gives each device its own key, with a role, an expiry
   and optionally one Tailscale device it works from; `access revoke` turns off
   one key at once, `access log` shows who opened, downloaded or sent what.
 - `jalantol link` makes a link to one file that expires, optionally after one
-  download. `--qr` shows a share or link as a QR code.
+  download. `guest` links stay for people without the page. `--qr` shows a share or link as a QR code.
 
 ### Fewer leaks
 
@@ -51,20 +55,478 @@ Release notes for each tagged version. Older releases are described on the
   3000 files of 4 KB from about 13.5 to 2.7 seconds (medians of 5 and 6 runs
   on a machine doing other work). Small files travel in batches,
   and a file is read once while it is sent. Older hosts still work.
+- `send` moves up to four large files at once, the browser page three.
 
 ### Also
 
-- The share page and the desktop app's sending, sharing and setup pages are
-  available in Indonesian. The Drive dashboard is still in English.
+- Every page is available in Indonesian: the browser share page, the desktop
+  app and the Drive dashboard.
 - Right-clicking a row in the dashboard opens a menu.
+- **Key QR** in the desktop app now opens the share with its key in one scan.
+- Device keys and links cannot make guest links, and a preview link stops
+  with the key that made it.
 - `key save` accepts inbox keys.
 - CI fuzzes a running share, audits dependencies weekly and requires a reason
   on every `unsafe` block.
 
+### Security, leaks & reliability
+
+- Fixed Web Share logout (`forget()`) re-writing private audio paths into
+  `sessionStorage`, added wall-clock sleep-safe auto-lock in Desktop
+  (`Supervisor::lock_now`) and Drive OAuth (`Google::request` with automatic
+  `401` token refresh + retry), switched SSE `/events` to non-blocking
+  `try_send()` with a 32-tab permit cap, clamped `RateLimiter` negative debt,
+  protected active `.jalantol-sync.lock` via `files::Live`, prevented `prepare()`
+  from creating empty parent directories on rejected uploads, hardened
+  `keystore::forget`, `peer_tls` Windows ACL ordering, kit temp DB staging,
+  Desktop shutdown process/mutex races, `tailscale_devices` pipe draining,
+  `awake::Keeper` overlap, and lock-screen DOM/closure cleanup.
+- Hardened `POST /archive` with path deduplication, ancestor-folder folding, a
+  `10,000`-path / `200,000`-entry cap, and non-blocking error reporting so
+  stalled ZIP clients can never wedge server archive slots or blocking threads.
+- Hardened Windows `write_private()` and Drive `publish_bridge()` to restrict
+  temp-file ACLs (`0o600` / owner-only) **before** writing secret bytes,
+  swept stale `hashes-*.json` caches (>60 days) and unlocked `.jalantol-sync.lock`
+  files, and purged stale `baper_gate` rows on satellite unpair.
+- Hardened Desktop IPC (`share_stats`, `open_share`) with explicit lock-screen
+  guards, bounded `sync_log` reads to the final 64 KiB + secret redaction,
+  moved `child.kill()` / `wait()` off the global `Supervisor` mutex, and wired
+  full timer/Tauri-listener/SSE/storage-abort cleanup across `setup.js`,
+  `share.js`, `sync.js`, `drive.js`, `workspace.js`, `storage.js`, and Web
+  Share `app.js` (including wall-clock sleep-safe idle lock and `sessionStorage`
+  audio resume positions).
+- Hardened `drop_only` shares to reject conditional overwrites (`PUT /file?old=`)
+  and delta patches (`POST /delta`) with `403 Forbidden`, enforced `--once` and
+  `max_downloads` on inline guest downloads, and restricted `?inline=1` to safe
+  preview MIME types.
+- Added absolute 4-hour lifetime caps (`MEDIA_TICKET_MAX_LIFE`) on sliding
+  `/media-ticket` sessions, plus `GET /guest-links`, `DELETE /guest-link/{ticket}`
+  revocation, and `max_downloads` limits on guest links.
+- Added graceful shutdown wakeup (`Notify`) and instant client-disconnect
+  detection (`tx.closed()`) to SSE `GET /events` so `jalantol serve` shuts down
+  immediately even with open browser tabs.
+- Fixed Web Share `401` login error reporting (`#error`), wiped all session DOM
+  state, hash URLs, and timers on `forget()`, bounded ETag caching, guarded
+  `getUserMedia` cancellation races, and added 30s idle Web Worker termination.
+- Hardened Desktop lock-screen isolation (`desktop/src/main.rs`, `share.js`,
+  `sync.js`, `setup.js`, `drive.js`): scrubbed local paths, notice text, ports,
+  and `/g/` / `/stream/` secret segments from redacted output and locked IPC
+  responses, cleared secret inputs & cached sync results on lock, cancelled
+  speech synthesis on lock/unload, and moved `Sharing` drop off the Supervisor
+  mutex.
+- Hardened Drive agent reliability (`src/drive/`): redacted `proven`, `kit`,
+  `info.health`, and `next` in read-only views, released idempotency slots on
+  cancelled requests via an RAII guard, cleaned up stale `restore-test-*` trees
+  and deduplicated `.jtref` markers on retention/prune, prevented `cloud_plan`
+  wedging on externally modified files, added transient accept-error backoff on
+  mTLS listeners, normalized Windows environment variable lookups, removed
+  synchronous `flush_log()` from read-only `insights()`, and switched remaining
+  Drive hash paths to 1 MiB buffered reads and streaming kit fetches.
+
+### Performance & system design
+
+- Eliminated `pump_limited()`'s 512 KiB `Vec` realloc per chunk, buffered CLI
+  uploads with `256 KiB` `BufReader`s, made `sync` temp sweeping respect
+  `.jalantolignore`/`--exclude-junk`, removed per-file heap allocations in
+  `merkle()`, offloaded `HashCache::save()` serialization off the mutex,
+  bounded `devices::probe_shares` to 32 workers, skipped healthy
+  `ready_snapshots` in Drive `compact()` `discard_scans`, deduplicated Drive
+  `audit()` metadata fetches + batched DB writes, read `backlog` directly in
+  `tray_summary`, and cached `Intl.DateTimeFormat` + memoized `storagePanel()`
+  in the Drive dashboard.
+- Added `jalantol get --replace`, true end-to-end `jalantol verify` (`?fresh=true`),
+  rich `(local · remote)` size/timestamp details on `--two-way` conflicts,
+  `jalantol ls --sort name|size|modified` + totals, `trash list` total size,
+  trimmed `JALANTOL_TOKEN` whitespace, `doctor --check`, `--json` on
+  `key list` / `service status`, and active flags in the `serve` banner.
+- Eliminated intermediate 512 KiB `memcpy` allocations in `pump_limited()`,
+  parallelized TCP port probes in `service::installed()`, added Drive SQLite
+  schema v6 (`j_marker` partial index, dropped redundant `remote` index),
+  moved read-only Drive queries (`accounting`, `diff`, `alarms`, `monitor`,
+  `usage`, `unreferenced`, `next_due`, `snapshot_manifest`) off the writer
+  mutex onto `self.reader()`, batched `scan.rs` hash-cache flushes, and
+  eliminated O(N²) thumbnail lookups, synthetic checkbox storms, and full-object
+  `JSON.stringify` polling signatures in the Drive dashboard.
+- Added `jalantol serve --max-downloads N` (with shutdown transfer summary),
+  `jalantol send --replace` (atomic CAS + FastCDC delta),
+  `jalantol guest {create,list,revoke}`, `jalantol verify HOST FOLDER`, and
+  `jalantol drive snapshots --device NAME`.
+- Reused per-worker `256 KiB` hashing buffers in `files::hash_jobs()`, a
+  reusable chunk buffer in `client::download_delta()`, and a single frame buffer
+  in `drive::transfer::recover()`, eliminating repeated multi-MiB heap
+  allocations on large scans, delta downloads, and restores.
+- Added `jalantol ls --recursive --json`, `jalantol get/send --limit RATE`,
+  `jalantol doctor --json`, `jalantol schedules --json`,
+  `jalantol trash list --json`, `jalantol drive vacuum --device NAME`, and
+  schedule ID listings in `jalantol drive status`.
+- Added an ASCII fast path to natural filename sorting and weak `ETag` /
+  `304 Not Modified` revalidation on paged `GET /list` responses.
+- Added authenticated real-time Server-Sent Events (`GET /events`) on
+  `jalantol serve` to notify connected browser tabs when new files arrive or
+  change (while keeping `drop_only` filenames private).
+- Added token-bucket bandwidth throttling (`--limit 10M` / `500K` / `25`) to
+  `jalantol serve` (downloads, uploads, and ZIP streams) and `jalantol sync`
+  (including scheduled syncs and Desktop Share/Sync speed limit selectors).
+- Added single-file expiring guest links (`POST /guest-link` → `GET /g/{ticket}`)
+  so users can share one file for 1 hour without giving out the folder's master
+  access key.
+- Enhanced multi-file `sync` stderr progress lines with total bytes and live
+  ETA telemetry (`... X of Y files done, Z / T transferred (R/s, ~ETA left)`).
+
+### Web share UI, voice & audio
+
+- Hardened Voice Note recording (`AudioContext.resume()`, final Opus packet
+  flush, and 3s silent-mic detector), added **Audio A–B Loop**, **Video Grab
+  Frame (PNG)**, **clickable CSV column sorting**, **bulk "Upload all N as
+  numbered copies"** for multi-file conflicts, `Ctrl/Cmd+F` auto-routing to
+  `Find in file…`, click-to-expand `#miniTitle`, live upload `%` in tab title,
+  mobile Mini-Player wrapping + Sleep active highlight, dark-mode badge/warning
+  variants, Desktop Sync inline word-diff highlights + preserved "Keep both"
+  toast, Drive Activity log **"Warnings only"** filter, real error surfacing in
+  `connect_google`/`unlock`, and smarter Desktop tray status + **"Lock Jalantol"**.
+- Added pure DOM **Markdown preview** (`Formatted / Raw` for `.md`), **Pretty
+  JSON** formatting for `.json`, **Find in file…** text search with match
+  highlighting, **Photo Slideshow** (`4s`) + `R` / `+` / `-` / `0` preview
+  shortcuts, **Mini-Player** position resume + **Sleep timer** (`15m / 30m /
+  End`), **Into subfolder…** write-share upload target, monotonic batch upload
+  speed/ETA, and Dark Mode active-button contrast fixes.
+- Added **2-step Key QR** handoff (30s auto-hide + blur/lock wipe) to Desktop
+  Share, **lockstep conflict diff scroll + `↑ Prev / ↓ Next diff` jump** to
+  Desktop Sync, and built-in **quick actions + keyboard arrow navigation** to
+  the Drive Dashboard `Ctrl+K` command palette.
+- Added inline **QR code**, **1-time link**, and **Revoke** controls to the
+  Preview **Share link** popover (powered by offline `/qr.js`).
+- Made **Folder Composition Bar** segments clickable filters, added per-category
+  byte totals to category pills, added **smart empty states** ("Search
+  subfolders too →" and inline "Upload files"), made the drop zone clickable,
+  and fixed `Enter` on keyboard-focused folders to open folders instead of
+  downloading ZIPs.
+- Enhanced **Image** previews with pixel dimensions, **Rotate 90°**, and **Copy
+  image**, and enhanced **Text / CSV** previews with line counts and a
+  **Table view / Raw text** toggle for `.csv` files.
+- Improved accessibility and layout: added keyboard seeking (`Left`/`Right`/
+  `Home`/`End`) on the audio waveform scrubber, bottom padding when the
+  Mini-Player is visible, mobile header wrapping, and proper `aria-pressed` /
+  `aria-expanded` / `:focus-visible` states across Web Share and Desktop UI.
+- Added **Auto / Dark / Light** theme switcher and **Compact** layout toggle in
+  the Web Share header, `Shift+Click` range checkbox selection, drag-and-drop
+  directly onto subfolder rows and breadcrumbs, a proportional **Folder
+  Composition Bar**, and `J`/`K`/`Enter` keyboard row navigation.
+- Added parallel small-file browser uploads (up to 4 concurrent for `< 256 KB`)
+  and pipelined Web Worker SHA-256 hashing (`N+1` hashed while `N` uploads).
+- Upgraded the **Voice note** recorder with a real-time Web Audio conditioning
+  chain (`80 Hz` high-pass rumble filter + `DynamicsCompressorNode`), **Pause /
+  Resume**, editable filename, and **Listen back / Re-record** review before
+  sending.
+- Upgraded the Web Share audio player with a **Voice boost** speech-clarity EQ
+  toggle (`110 Hz` cut + `+4.5 dB` @ `2.8 kHz` + compressor), clickable
+  **Waveform Scrubber** (`<= 8 MB`), automatic **Playback Resume** memory for
+  long tracks (`> 2 min`), and one-click **Copy timestamp** / **Note @ time**.
+- Added one-click **Share link** (1-hour single-file guest link) in the Preview
+  modal and live SSE arrival notifications.
+
+### Desktop app
+
+- Added a collapsed **"Can't connect from your phone?"** 3-step self-check on
+  the Share screen, a Show/Hide toggle + key sanitization on the Drive owner
+  login field, and platform-aware shortcut hints (`⌘K` on macOS, `Ctrl K` on
+  Windows/Linux).
+- Added **Speed limit** selectors (`Unlimited`, `5`, `15`, `50 MB/s`) on both
+  Share and Sync pages (persisted in saved settings and presets).
+- Added lightweight inline SVG **throughput sparklines** on Share and Sync, a
+  determinate **Sync progress bar**, and shared click-free singleton audio
+  chimes (`sound.js`) on incoming Share uploads and Sync completion/conflicts.
+
+## 0.8.7
+
+### CLI & background services
+
+- Added `jalantol doctor` for one-command health checks (Tailscale status,
+  port 7433 availability, stored keys, installed services, and scheduled syncs).
+- Added `jalantol ping HOST [--json]` (backed by zero-allocation `GET /ping`)
+  to measure median RTT, download throughput (MB/s), and flag slow Tailscale
+  DERP relays under 3 MB/s.
+- Added `jalantol devices --scan` to probe port 7433 on online Tailscale peers
+  and highlight active shares.
+- Added `serve --for DURATION` (auto-stop timer), `--once` (stop after one
+  completed download), `--drop-only` (upload-only inbox that hides existing
+  files and blocks downloads), and `--qr` (compact terminal QR code).
+- Added stdin/stdout streaming with SHA-256 verification via
+  `jalantol send HOST - remote.txt` and `jalantol get HOST remote.txt -`, plus
+  `jalantol ls --human` and directory destination support in `jalantol get`.
+- Added `jalantol sync --json` (for both `--dry-run --json` plans and live
+  `--json` runs) so scripts and dashboards can parse sync counts, items,
+  conflicts, and failures with strict stdout JSON purity.
+- Added scoped single-file media streaming (`POST /media-ticket` →
+  `GET /stream/{ticket}`, 256-entry LRU sliding TTL) with inline `Range`
+  seeking and zero synchronous SHA-256 blocking on uncached Range reads, plus a
+  reusable transfer buffer (`256 KiB` / `512 KiB`) in `server::pump()`.
+- Added `.jalantolignore` support (UTF-8 BOM safe, glob and folder prefix
+  patterns) plus `sync --exclude PATTERN` and `--exclude-junk` (`Thumbs.db`,
+  `desktop.ini`, `node_modules/`, `target/`, `__pycache__/`, `*.tmp`, `*.part`,
+  `*.swp`), pruning ignored subtrees locally and during remote Merkle traversal.
+- `--every` now accepts human durations (`1h`, `30m`, `90s`) alongside raw
+  seconds, matching `--schedule` and `--max-time`.
+- `jalantol service list [--json]` lists all installed background share
+  services, their ports and whether each is listening.
+- `jalantol service status` now probes the share's bound address
+  (`Listening: yes/no`) and prints the last error line from the service log
+  when unreachable.
+- `jalantol update` checks GitHub Releases and prints the download and
+  `.sha256` URLs for the current platform.
+- Windows: `write_private` restricts service key files to the current user's
+  NTFS SID (`icacls`); stopping/reinstalling a service signals a named Win32
+  stop event so open transfers finish cleanly before exit; scheduled syncs
+  prefer `jalantol-desktop.exe --run-hidden` when present so Task Scheduler
+  receives the real sync exit code with zero console flash.
+- Google Drive: `invalid_grant` token errors explain Google Cloud Testing
+  mode's 7-day expiry and how to reconnect; ransomware guard now flags slow
+  rename-encrypt attacks (`doc.pdf` → `doc.pdf.locked` with encrypted bytes);
+  `drive status` gained `--json` and `--max-age DURATION` (for silent-failure
+  monitoring), `drive holds` gained `--json`, and `restore-drive --before` now
+  accepts local wall-clock timestamps (`YYYY-MM-DD HH:MM[:SS]`).
+- `jalantol trash list` strips the Windows `\\?\` verbatim prefix, and
+  `jalantol trash restore` gained `--day YYYY-MM-DD` and `--all` for
+  conflict-safe bulk recovery.
+
+### Web share UI
+
+- Added **List / Grid** view toggle with concurrency-limited lazy image
+  thumbnails and color-coded file-type badges, full-viewport drag-and-drop
+  overlay, and touch swipe left/right inside the preview lightbox.
+- Added native `Range`-streamed **Preview** modal for audio, video (no browser
+  RAM ceiling), PDFs, text (with copy button), and images (1:1 zoom + next-image
+  prefetch), with `−10s`/`+10s`, `0.75×–2×` speed, `MediaSession` controls,
+  live Canvas audio visualizer, and persistent bottom **Mini-Player** bar with
+  playlist controls (`‹` / `›`) and continuous auto-advance.
+- Added one-tap private **Voice note** recorder (`MediaRecorder` Opus/WebM or
+  MP4 with live mic level meter), resumable browser uploads for files
+  `>= 4 MB` (`GET /resume` + `PUT /file?size=&offset=`), **Upload folder**,
+  **Send note**, clipboard **paste-to-upload** (`Ctrl+V`/`Cmd+V` for
+  screenshots or text notes), touch-device **Take photo** capture, live
+  `--for`/`--once` countdowns, drop-only session receipts with optional sender
+  subfolder prefix, one-click per-folder **ZIP** downloads, category filter
+  pills (**Images**, **Docs**, **Media**, **Other**), keyboard shortcuts
+  (`/` search, `Backspace` up, `Space` play/pause, `Esc` close), and 409
+  conflict rename-and-retry.
+
+### Desktop app
+
+- **Share a folder:** added multi-profile **Recent** share presets (up to 8
+  saved profiles), **Drop-only inbox**, **Auto-stop** timers
+  (`30m`/`2h`/`6h`/`once`), live transfer stats & countdown pill, an offline
+  URL-only **QR** code viewer (cleared on lock, with a local-preview hint when
+  Tailscale is off), one-click **Invite** (key-free message) and **Sync cmd**
+  copy buttons, drag-and-drop folder picking, synced **Launch Jalantol when I
+  sign in**, and conflicting CLI share service detection on port 7433.
+- **Sync a folder:** added multi-profile **Recent** sync presets, Tailscale
+  device autocomplete, **Test link** speed checks, side-by-side **Compare**
+  conflict diff modal with LCS line-by-line highlighting, **Show only
+  differences** toggle, and **Keep both** (saves a confined local copy before
+  accepting the share's version), single and bulk **Keep mine** / **Keep
+  theirs**, **Skip OS & build junk**, configurable **Safety limit
+  (`--max-change`)** with a warning banner on exit code 5, selectable schedule
+  intervals (`15m`, `30m`, `1h`, `6h`, `1d`), **View log**, and a collapsible
+  **Trash (`.jalantol-trash`)** viewer with per-file and per-day bulk
+  **Restore**.
+- **Setup & Dashboard:** added real-time Tauri push events (`jalantol:status`)
+  with live cross-page nav badges, click-free singleton `AudioContext` chimes
+  with **Test sound** and optional local `speechSynthesis` **Spoken status
+  announcements**, collapsible 4-step Google OAuth guide with allowlisted OS
+  browser opening (`open_external`), in-app 256-bit key **Generate** buttons
+  (masked on blur), per-peer pairing key management, and silent tray launch on
+  `--startup`.
+- **System tray:** surfaces active Drive alert counts (held uploads, Drive
+  health/OAuth errors, damaged copies, failing schedules) in the tray menu
+  without needing to open the dashboard first, with native left-click open on
+  Windows/Linux.
+
+### Security, reliability & performance
+
+- Validated untrusted remote delta chunk metadata before allocation, enforced
+  consistent inactivity `lock_now()` checks across all Desktop commands, added
+  `form-action 'none'` to Desktop CSP, scrubbed inherited `JALANTOL_*` secrets
+  from OS helper child processes, and made keystore/schedule/service writes
+  atomic and durable.
+- Eliminated storage and resource leaks across `.jalantol-sync.lock` on
+  `--max-time`, permanent-error `.part` files, empty `.jalantol-trash`, macOS
+  `caffeinate` reaping, Baper unpair metadata/receipts, expired guard state,
+  and Drive `retired` cleanup.
+- Improved transfer and scan throughput with in-place AEAD frame encryption
+  (`encrypt_in_place_detached`), shared OAuth HTTP client, 1 MiB buffered
+  hashing, 8 MiB download buffer reuse, WAL reader pool expansion, indexed
+  SQLite virtual-column queries, zero-clone `HashCache::save()`, and
+  lock-free `fsync` snapshots during parallel syncs.
+
+### Packaging, licensing & docs
+
+- Added MIT `LICENSE` and declared `license = "MIT"` in `Cargo.toml` and
+  `desktop/Cargo.toml`.
+- Added Scoop (`packaging/scoop/jalantol.json`) and Homebrew Cask
+  (`packaging/homebrew/jalantol.rb`) manifests, updated automatically on
+  release via `scripts/update-manifests.py`, plus `scripts/build-windows.ps1`.
+- Extended `scripts/check-links.py` to validate `#heading` anchors, added
+  `scripts/check-blog-versions.py` to CI and pre-commit, and updated the
+  Windows install, DGX Spark sync, and always-on share guides to 0.8.6.
+
+## 0.8.6
+
+A small release on top of 0.8.5.
+
+- Windows: `jalantol service uninstall` left the share running, and
+  installing a service again kept the old share alive beside the new task:
+  ending the task stopped only its console host. Both now stop the share
+  itself. Found by the new Windows end-to-end test.
+- A share on battery stays awake only for requests that carry the access
+  key: loading the share's page without it no longer counts as use.
+- Desktop: two syncs started at the same moment could both start, and the
+  first could then no longer be stopped; the sync page also hides **Stop**
+  as soon as a sync ends.
+- The Mac `START-HERE.txt` names 0.8.2 as the last release with the old
+  folder layout (0.8.5's said 0.8.4, which was never published).
+- The Mac install and two-way sync guides now follow 0.8.5, with new
+  screenshots; posts no longer point readers at 0.8.4.
+- CI now runs the desktop **Sync a folder** page in the browser test, and
+  installs, reinstalls and removes a share as a Task Scheduler task on
+  Windows (`scripts/windows-e2e.ps1`).
+
+## 0.8.5
+
+### Two-way sync you can steer
+
+- **`--delete`**: a file deleted on one side since the last sync, and
+  unchanged on the other, is moved to the other side's `.jalantol-trash/DATE/`
+  folder instead of coming back. An edit still wins over a deletion, and
+  deletions count toward `--max-change`. The host needs this version too.
+- **`--keep-local PATH`** and **`--keep-remote PATH`** settle conflicts with
+  one side's version, for a file, a folder or (`.`) all of them. Before, the
+  only way to choose was `--push --replace` or `--replace`, which replaces
+  every differing file, not just the conflicted one.
+- A conflict ends the run with its own exit code, `7`, and `--schedule-status`
+  says `conflicts to resolve` instead of a plain failure.
+- History follows the share, not the address: the same share reached as
+  `kantor-pc` one day and `100.64.0.10` the next keeps one history instead of
+  turning every difference into a conflict. The host now sends an ID made
+  from a random ID of that computer and the shared folder, so two computers
+  sharing the same path are still told apart.
+- `jalantol trash list|restore|empty FOLDER` looks after the trash, which
+  Finder hides; days older than 30 empty on their own, on the share during
+  its hourly sweep and on the client after a `--delete` run. A dry run
+  against a host too old for `--delete` says so.
+- `--keep-local` and `--keep-remote` take a path as Tab completion types it
+  from the current folder (`Proyek/notes.md`) as well as one inside the
+  synced folder.
+- A restored file says why: `GET  logo.png  (deleted here; deletions are not
+  synced without --delete)`.
+- The history, the hash cache and the lock live in Jalantol's data folder
+  instead of the synced folder, so a cloud drive or backup no longer copies
+  them, and a copied folder does not bring someone else's history. The files
+  of older versions are moved on the first run. While a sync runs it also
+  holds the old in-folder lock, so a 0.8.4 sync of the same folder waits.
+
+### Clearer sync output
+
+- A run that `--max-change` stops lists no transfers before saying it
+  stopped, so nothing looks done that was not; `--dry-run` still shows the
+  plan. Its message now says it counts deletions too.
+- Summaries read the same in both modes: `Sync: 1 sent, 6 received,
+  1 conflict` and `Sync: 1 copied, 6 identical, 0 skipped`, with `Plan: …`
+  for a dry run. Sizes in `ADD`/`UPDATE` lines read like the transfer line
+  (`318.0 kB`, not `318000 bytes`).
+- A downloaded file gets this computer's usual permissions (umask), and a
+  replaced one keeps its own. Received files used to be readable by you only.
+
+### Shares that run on their own, on every system
+
+- `jalantol service install` also works on **macOS** (a launchd agent that
+  starts at login and again after errors) and **Windows** (a Task Scheduler
+  task that starts at sign-in and again within 5 minutes if it stopped), with
+  a fixed key in a private file. `service status` and `service uninstall`
+  work there too, and the warning about running Jalantol from Downloads names
+  the right place for each system.
+- `jalantol serve --key-file FILE` reads a fixed key from a file, and
+  `serve --log FILE` writes its output to a file, cut back hourly past 1 MiB
+  so a share that runs for months keeps a small log.
+
+### Desktop app
+
+- A **Sync a folder** page: a share's address and key (checked, then kept in
+  the credential store; the page says whether one is saved), a folder, and
+  two-way, copy or send. **Preview**, **Sync now** with its progress and a
+  **Stop** button, **Sync deletions**, **Keep mine** / **Keep theirs** for
+  each conflict, and **Sync every hour in the background**. A sync runs apart
+  from other tasks, so **Unlock** never waits for it, and its result is still
+  there when you come back to the page.
+- **Share this folder again when Jalantol starts**, with a kept key: with
+  *Launch at sign-in*, a share comes back after a restart, with its key
+  hidden until someone unlocks with this computer's sign-in.
+- Fixed: starting the Drive agent from the setup page cleared the desktop
+  lock, so after the inactivity lock anyone at the computer could open the
+  dashboard or a share's key without signing in. Only **Unlock** clears it
+  now. Saving a sync key and changing a sync schedule also need it unlocked.
+- A new setup suggests this computer's name as the device name (for example
+  `budis-macbook-air`) instead of `mac`, `windows` or `linux`, so two
+  computers of the same kind do not start with the same name. Existing
+  setups keep theirs.
+
+### A better Mac release
+
+- The Mac archive holds **Jalantol.app**, with the agent inside, so the
+  desktop app opens from Finder, Launchpad and Spotlight like any app instead
+  of through a Terminal window that closed it when closed. A `jalantol` link
+  beside it is the agent for Terminal and PATH.
+- One archive for every Mac, `Jalantol-VERSION-macos-universal.tar.gz`:
+  both programs are universal binaries for Apple silicon and Intel. It
+  replaces `macos-arm64`, and Intel Macs no longer build from source.
+- Upgrading from the old folder layout: delete the old `jalantol-desktop`
+  from the folder and open Jalantol.app once. A *Launch Jalantol when I sign
+  in* login item then starts the new app; it kept the old program's path
+  before, so it would have kept starting the old desktop app.
+- The app icon is drawn at every size up to 1024 px (`desktop/icons/icon.svg`,
+  rendered by `scripts/render-icons.cjs`), so it is sharp in the Dock and in
+  Finder. The Windows programs get a 16 to 256 px icon too.
+- With a Developer ID certificate in the repository secrets, the release
+  signs and notarizes the app (`scripts/notarize-macos.sh`), so Gatekeeper
+  opens it and the Keychain stops asking again after each update. Without
+  one, the build ships unsigned as before. A partial set of the six Apple
+  secrets stops the release with the names of the missing ones, and a
+  rejected notarization prints Apple's log.
+- `START-HERE.txt` for the Mac has its own text: it clears the quarantine
+  flag of both programs (`xattr -dr`), not only `jalantol`, and no longer shows
+  the Linux polkit step.
+- Sensitive Drive actions on a Mac ask for **Touch ID or your account
+  password** through LocalAuthentication, which also works for standard
+  accounts. The administrator prompt is left only for where that cannot ask.
+- Every local approval names the action it approves, such as "export the
+  recovery kit" or "revoke a device's access", in the Touch ID dialog,
+  Windows Hello and the administrator prompt. Some of these are requested
+  from another device over the dashboard.
+
+### Fixes on macOS
+
+- A scheduled sync (`--schedule`) to a host given by its Tailscale name, and a
+  desktop app started at login, failed to find the `tailscale` CLI: launchd
+  starts them with only `/usr/bin:/bin:/usr/sbin:/sbin` on PATH. Jalantol now
+  also looks in `/usr/local/bin`, `/opt/homebrew/bin` and inside
+  `Tailscale.app`.
+- `jalantol serve` keeps the computer awake on macOS, Windows and Linux
+  laptops (`systemd-inhibit`): the whole
+  time while it is plugged in, so other devices can reach it, and on battery
+  only while someone uses the share and for 5 minutes after, so a share left
+  running does not drain a laptop. The display may still sleep.
+
 ## 0.8.4
 
-0.8.3 was tagged but never released: its build stopped on a test that only
-failed on Linux. Everything it had is in 0.8.4.
+0.8.4 was built but never published: everything below first reached a
+release in 0.8.5. 0.8.3 was tagged but never released either: its build
+stopped on a test that only failed on Linux. Everything it had is in 0.8.4.
+
+### Faster and safer transfers
+
+- Sending many small files to a host is faster: up to 32 at once instead of 4,
+  when the host is also 0.8.4 or later.
+- The browser now checks uploads of any size against their SHA-256.
+- The Drive dashboard uses one set of text sizes.
 
 ### Shares that run unattended
 

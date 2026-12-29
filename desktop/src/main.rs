@@ -17,8 +17,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{
-    Manager,
+    Emitter, Manager,
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
 };
@@ -95,6 +97,58 @@ struct Config {
     /// Hide file and folder names from Drive; only with `encrypt`.
     #[serde(default)]
     hide_names: bool,
+    #[serde(default)]
+    tls_dir: Option<PathBuf>,
+    #[serde(default)]
+    individual_keys: bool,
+}
+fn valid_device_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+fn validate_peer(peer: &str, own_device: &str) -> Result<String> {
+    if peer.is_empty()
+        || peer.len() > 320
+        || peer.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Enter a device and address for each peer, such as spark=spark:7440.".into());
+    }
+    let Some((name, addr)) = peer.split_once('=') else {
+        return Err("Enter a device and address for each peer, such as spark=spark:7440.".into());
+    };
+    if addr.contains('=') || !valid_device_name(name) {
+        return Err(format!(
+            "Invalid peer name in '{peer}'. Use letters, digits, underscores or dashes (not starting with '-')."
+        ));
+    }
+    if name == own_device {
+        return Err(format!(
+            "Peer '{name}' cannot have the same name as this device."
+        ));
+    }
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return Err(format!(
+            "Include a host and port for peer '{name}', such as {name}=100.64.0.10:7440."
+        ));
+    };
+    let port: u16 = port_str.parse().map_err(|_| {
+        format!("Peer '{name}' has an invalid port '{port_str}'. Use a port between 1 and 65535.")
+    })?;
+    if port == 0 {
+        return Err(format!(
+            "Peer '{name}' has an invalid port '0'. Use a port between 1 and 65535."
+        ));
+    }
+    if host.is_empty() || host.starts_with('-') || host.contains(['/', '\\', '?', '#', '@']) {
+        return Err(format!(
+            "Peer '{name}' has an invalid host '{host}'. Use a hostname or Tailscale IP."
+        ));
+    }
+    Ok(name.to_owned())
 }
 impl Config {
     fn check(&self) -> Result<()> {
@@ -111,28 +165,51 @@ impl Config {
         {
             return Err("Use separate folders and avoid sharing an entire drive.".into());
         }
-        if self.device.is_empty()
-            || self.device.len() > 32
-            || !self
-                .device
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-        {
+        if !valid_device_name(&self.device) {
             return Err(
-                "Use a short device name with letters, digits, underscores or dashes.".into(),
+                "Use a short device name with letters, digits, underscores or dashes (not starting with '-').".into(),
             );
         }
-        if self.peers.len() > 32
-            || self.peers.iter().any(|peer| {
-                peer.len() > 320
-                    || peer.contains(char::is_whitespace)
-                    || !peer.contains('=')
-                    || !peer.contains(':')
-            })
-        {
+        if self.peers.len() > 32 {
+            return Err("Configure at most 32 paired agents.".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for peer in &self.peers {
+            let name = validate_peer(peer, &self.device)?;
+            if !seen.insert(name.clone()) {
+                return Err(format!("Duplicate peer name '{name}'."));
+            }
+        }
+        if self.individual_keys && self.peers.is_empty() {
             return Err(
-                "Enter a device and address for each peer, such as spark=spark:7440.".into(),
+                "Add at least one paired agent to require individual per-peer keys.".into(),
             );
+        }
+        if let Some(tls_dir) = &self.tls_dir {
+            if self.peers.is_empty() {
+                return Err(
+                    "Add at least one paired agent when using a mutual TLS identity folder.".into(),
+                );
+            }
+            if !tls_dir.is_absolute() || !tls_dir.is_dir() {
+                return Err("Choose an existing mutual TLS identity folder.".into());
+            }
+            let tls = tls_dir.canonicalize().map_err(error)?;
+            if tls.starts_with(&source)
+                || source.starts_with(&tls)
+                || tls.starts_with(&restore)
+                || restore.starts_with(&tls)
+            {
+                return Err(
+                    "Keep the mutual TLS identity folder outside backup and restore folders."
+                        .into(),
+                );
+            }
+            if !tls.join("public.pem").is_file() || !tls.join("key.pem").is_file() {
+                return Err(
+                    "The mutual TLS folder must contain public.pem and key.pem (created with `jalantol drive identity`).".into(),
+                );
+            }
         }
         Ok(())
     }
@@ -148,11 +225,25 @@ fn settings() -> Result<PathBuf> {
 /// Replaces a small settings file atomically, so a crash or full disk leaves
 /// either the old file or the new one, never a torn one.
 fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    let temp = path.with_extension("json.tmp");
-    let written = std::fs::File::create(&temp).and_then(|mut file| {
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts.open(&temp).and_then(|mut file| {
         file.write_all(bytes)?;
         file.sync_all()
     });
@@ -163,6 +254,119 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(e)
         }
     }
+}
+/// Spawns an OS helper (`explorer`, `open`, `xdg-open`, `rundll32`, `scutil`)
+/// without passing any inherited `JALANTOL_*` secret environment variables.
+fn clean_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("JALANTOL_")
+        {
+            cmd.env_remove(k);
+        }
+    }
+    cmd
+}
+/// Runs a short CLI helper with a timeout and returns raw stdout bytes (up to `cap`)
+/// without lossy UTF-8 conversion, for binary-safe inspection.
+fn run_bounded_bytes(
+    mut cmd: Command,
+    limit: Duration,
+    cap: u64,
+) -> Result<(bool, Vec<u8>, String)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(error)?;
+    job::assign(&child);
+    let out = child.stdout.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut limited = pipe.take(cap);
+            let _ = limited.read_to_end(&mut buf);
+            let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
+            buf
+        })
+    });
+    let err = child.stderr.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut limited = pipe.take(64 * 1024);
+            let _ = limited.read_to_end(&mut buf);
+            let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait().map_err(error)? {
+            Some(status) => break status,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("The operation timed out.".into());
+            }
+        }
+    };
+    Ok((
+        status.success(),
+        out.and_then(|h| h.join().ok()).unwrap_or_default(),
+        err.and_then(|h| h.join().ok()).unwrap_or_default(),
+    ))
+}
+/// Runs a short CLI helper with a timeout, Windows Job Object ownership, and
+/// bounded concurrent stdout/stderr draining so it can never deadlock or leak.
+fn run_bounded(mut cmd: Command, limit: Duration) -> Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(error)?;
+    job::assign(&child);
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let Some(pipe) = pipe else {
+                return String::new();
+            };
+            let mut buf = Vec::new();
+            let mut limited = pipe.take(1 << 20);
+            let _ = limited.read_to_end(&mut buf);
+            let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait().map_err(error)? {
+            Some(status) => break status,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("The operation timed out.".into());
+            }
+        }
+    };
+    Ok(Output {
+        ok: status.success(),
+        code: status.code(),
+        out: out.join().unwrap_or_default(),
+        err: err.join().unwrap_or_default(),
+    })
 }
 /// The `jalantol` executable next to the desktop app, with no window.
 fn executable() -> Result<Command> {
@@ -315,7 +519,7 @@ mod awake {
 }
 #[cfg(not(windows))]
 mod awake {
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Stdio};
     use std::time::{Duration, Instant};
     /// An inhibitor process that also ends on its own when the share exits.
     pub struct Awake(Child);
@@ -338,11 +542,11 @@ mod awake {
     pub fn hold(pid: u32) -> Option<Awake> {
         let pid = pid.to_string();
         let mut cmd = if cfg!(target_os = "macos") {
-            let mut c = Command::new("caffeinate");
+            let mut c = super::clean_command("caffeinate");
             c.args(["-i", "-w", &pid]);
             c
         } else {
-            let mut c = Command::new("systemd-inhibit");
+            let mut c = super::clean_command("systemd-inhibit");
             c.args([
                 "--what=sleep:idle",
                 "--who=Jalantol",
@@ -385,27 +589,86 @@ fn each_line(source: impl Read, mut f: impl FnMut(String)) {
         }
     }
 }
-/// Hides long hexadecimal runs, such as keys or tokens, from diagnostics.
+/// Hides keys, OAuth tokens, and grouped vault recovery codes from diagnostics.
 fn redact(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut String| {
-        if run.len() >= 32 {
-            out.push_str("[redacted]");
-        } else {
-            out.push_str(run);
+    let mut tok = String::new();
+    let flush = |tok: &mut String, out: &mut String| {
+        if tok.is_empty() {
+            return;
         }
-        run.clear();
+        // Preserve trailing sentence punctuation (e.g. a period after a 64-hex key)
+        // while redacting the token itself.
+        let core = tok.trim_end_matches(['.', ',', ';', ':']);
+        let suffix = &tok[core.len()..];
+        let hex_only: usize = core.chars().filter(|c| c.is_ascii_hexdigit()).count();
+        let dash_grouped_hex =
+            hex_only >= 32 && core.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        let oauth_prefix =
+            core.starts_with("ya29.") || core.starts_with("1//") || core.starts_with("GOCSPX-");
+        let jwt_like = core.starts_with("eyJ")
+            && core.len() >= 36
+            && core.bytes().filter(|&b| b == b'.').count() == 2;
+        let long_secret = core.len() >= 32
+            && core
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && core.bytes().any(|b| b.is_ascii_uppercase())
+            && core.bytes().any(|b| b.is_ascii_lowercase())
+            && core.bytes().any(|b| b.is_ascii_digit());
+        if dash_grouped_hex || oauth_prefix || jwt_like || long_secret {
+            out.push_str("[redacted]");
+            out.push_str(suffix);
+        } else if tok.contains('/') {
+            // Also catch path-embedded tickets like /g/<48hex>, /stream/<48hex>,
+            // or embedded OAuth tokens without mangling standard 32-hex UUID folders.
+            let mut prev = "";
+            let mut first = true;
+            for seg in tok.split('/') {
+                if !first {
+                    out.push('/');
+                }
+                first = false;
+                let seg_core = seg.trim_end_matches(['.', ',', ';', ':']);
+                let seg_suffix = &seg[seg_core.len()..];
+                let ticket_ctx = matches!(prev, "g" | "stream");
+                let seg_hex = seg_core.chars().filter(|c| c.is_ascii_hexdigit()).count();
+                let seg_secret = ((seg_hex >= if ticket_ctx { 32 } else { 40 })
+                    && seg_core.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+                    || seg_core.starts_with("ya29.")
+                    || seg_core.starts_with("GOCSPX-")
+                    || (seg_core.starts_with("eyJ")
+                        && seg_core.len() >= 36
+                        && seg_core.bytes().filter(|&b| b == b'.').count() == 2)
+                    || (seg_core.len() >= 32
+                        && seg_core
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        && seg_core.bytes().any(|b| b.is_ascii_uppercase())
+                        && seg_core.bytes().any(|b| b.is_ascii_lowercase())
+                        && seg_core.bytes().any(|b| b.is_ascii_digit()));
+                if seg_secret {
+                    out.push_str("[redacted]");
+                    out.push_str(seg_suffix);
+                } else {
+                    out.push_str(seg);
+                }
+                prev = seg_core;
+            }
+        } else {
+            out.push_str(tok);
+        }
+        tok.clear();
     };
     for c in line.chars() {
-        if c.is_ascii_hexdigit() {
-            run.push(c);
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/') {
+            tok.push(c);
         } else {
-            flush(&mut run, &mut out);
+            flush(&mut tok, &mut out);
             out.push(c);
         }
     }
-    flush(&mut run, &mut out);
+    flush(&mut tok, &mut out);
     out
 }
 fn record(log: &Log, line: &str) {
@@ -451,22 +714,32 @@ impl Drop for Running {
 }
 
 /// A folder shared with `jalantol serve`, started from the desktop app.
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Default)]
 struct ShareOptions {
     folder: PathBuf,
     #[serde(default)]
     write: bool,
     #[serde(default)]
+    drop_only: bool,
+    #[serde(default)]
+    once: bool,
+    #[serde(default)]
+    auto_stop: Option<String>,
+    #[serde(default)]
     tailscale: bool,
     /// Keep the same access key across restarts, for scheduled syncs.
     #[serde(default)]
     keep: bool,
-    /// Receive only: the key can add files but not see any.
-    #[serde(default)]
-    inbox: bool,
     /// Ask before an unknown device may send files to the inbox.
     #[serde(default)]
     ask: bool,
+    /// Share the folder again when the app starts (with a kept key only):
+    /// with "Launch at sign-in", the desktop's way to keep a share running.
+    #[serde(default)]
+    resume: bool,
+    /// Optional transfer speed limit in MB/s (None/0 = unlimited).
+    #[serde(default)]
+    limit_mb_s: Option<u32>,
 }
 /// The credential-store entry for a folder's kept share key.
 fn kept_entry(folder: &Path) -> Result<keyring::Entry> {
@@ -514,6 +787,72 @@ impl ShareOptions {
 fn share_settings() -> Result<PathBuf> {
     Ok(base()?.join("share.json"))
 }
+fn share_presets_path() -> Result<PathBuf> {
+    Ok(base()?.join("share-presets.json"))
+}
+fn sync_presets_path() -> Result<PathBuf> {
+    Ok(base()?.join("sync-presets.json"))
+}
+const MAX_PRESETS: usize = 8;
+
+fn load_share_presets() -> Vec<ShareOptions> {
+    share_presets_path()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+fn record_share_preset(opt: &ShareOptions) {
+    let Ok(path) = share_presets_path() else {
+        return;
+    };
+    let mut list = load_share_presets();
+    list.retain(|x| x.folder != opt.folder);
+    list.insert(0, opt.clone());
+    list.truncate(MAX_PRESETS);
+    let _ = save(&path, &serde_json::to_vec(&list).unwrap_or_default());
+}
+fn load_sync_presets() -> Vec<SyncOptions> {
+    sync_presets_path()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+fn record_sync_preset(opt: &SyncOptions) {
+    let Ok(path) = sync_presets_path() else {
+        return;
+    };
+    let mut list = load_sync_presets();
+    list.retain(|x| !(x.host == opt.host && x.folder == opt.folder));
+    list.insert(0, opt.clone());
+    list.truncate(MAX_PRESETS);
+    let _ = save(&path, &serde_json::to_vec(&list).unwrap_or_default());
+}
+fn summary_json(s: &mut Supervisor) -> Value {
+    s.reap_share();
+    let locked = s.lock_now();
+    let share_name = (!locked && !s.key_hidden)
+        .then(|| s.share.as_ref().map(Sharing::name))
+        .flatten();
+    let syncing = s.sync_starting
+        || s.sync
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+    json!({
+        "locked": locked,
+        "sharing": s.share.is_some(),
+        "share_name": share_name,
+        "syncing": syncing,
+        "sync_progress": if locked { "" } else { &s.sync_progress },
+        "drive_running": s.running.is_some(),
+        "drive_port": if locked { None } else { s.running.as_ref().map(|r| r.port) },
+    })
+}
+fn emit_status(app: &tauri::AppHandle, state: &Shared) {
+    let payload = summary_json(&mut state.lock().unwrap());
+    let _ = app.emit("jalantol:status", payload);
+}
 
 struct Sharing {
     child: Child,
@@ -545,17 +884,25 @@ impl Sharing {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-    /// What the share page shows. A locked desktop hides the address and key.
+    /// What the share page shows. A locked desktop hides the address, key, and full local path.
     fn info(&self, locked: bool) -> Value {
-        let mut info = json!({"folder":self.options.folder,"write":self.options.write,
-            "tailscale":self.options.tailscale,"keep":self.options.keep,
-            "inbox":self.options.inbox,"ask":self.options.ask});
-        if !locked {
-            info["url"] = json!(self.url);
-            info["key"] = json!(*self.key);
-            info["desk"] = self.desk.lock().unwrap().show();
+        if locked {
+            return json!({"folder": self.name()});
         }
-        info
+        json!({
+            "folder": self.options.folder,
+            "write": self.options.write,
+            "drop_only": self.options.drop_only,
+            "once": self.options.once,
+            "auto_stop": self.options.auto_stop,
+            "limit_mb_s": self.options.limit_mb_s,
+            "tailscale": self.options.tailscale,
+            "keep": self.options.keep,
+            "url": self.url,
+            "key": *self.key,
+            "ask": self.options.ask,
+            "desk": self.desk.lock().unwrap().show(),
+        })
     }
     /// The shared folder's name, short enough for a menu or a question.
     fn name(&self) -> String {
@@ -570,8 +917,8 @@ impl Sharing {
     /// The tray item that stops this share.
     fn label(&self) -> String {
         let name = self.name();
-        let access = if self.options.inbox {
-            "inbox"
+        let access = if self.options.drop_only {
+            "drop-only inbox"
         } else if self.options.write {
             "read + write"
         } else {
@@ -681,16 +1028,33 @@ fn serve(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if options.inbox {
-        cmd.arg("--inbox");
+    if options.drop_only {
+        cmd.arg("--drop-only");
         if options.ask {
             cmd.arg("--ask");
         }
     } else if options.write {
         cmd.arg("--write");
     }
+    if options.once && !options.drop_only {
+        cmd.arg("--once");
+    }
+    if let Some(dur) = options
+        .auto_stop
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        if !matches!(dur, "15m" | "30m" | "1h" | "2h" | "6h" | "24h") {
+            return Err("Choose a valid auto-stop timer.".into());
+        }
+        cmd.args(["--for", dur]);
+    }
     if options.tailscale {
         cmd.arg("--tailscale");
+    }
+    if let Some(mb) = options.limit_mb_s.filter(|&n| (1..=10000).contains(&n)) {
+        cmd.args(["--limit", &format!("{mb}M")]);
     }
     let mut child = cmd.spawn().map_err(error)?;
     job::assign(&child);
@@ -714,7 +1078,7 @@ fn serve(
         thread::spawn(move || {
             each_line(stderr, |line| {
                 if line.starts_with("Error:") {
-                    *detail.lock().unwrap() = line.chars().take(230).collect();
+                    *detail.lock().unwrap() = redact(&line).chars().take(230).collect();
                 }
                 record(&log, &format!("share: {line}"));
             });
@@ -773,6 +1137,7 @@ struct Supervisor {
     notice: String,
     locked: bool,
     last_input: Option<Instant>,
+    last_input_wall: Option<std::time::SystemTime>,
     idle_seconds: u64,
     config: Option<Config>,
     healthy_since: Option<Instant>,
@@ -789,38 +1154,74 @@ struct Supervisor {
     /// Why the last share stopped on its own, shown until the next start.
     share_notice: String,
     share_starting: bool,
+    /// A share started again at startup keeps its key hidden until someone
+    /// unlocks with this computer's sign-in; the rest of the app stays open.
+    key_hidden: bool,
+    /// The running `jalantol sync` of the sync page, its last output line and
+    /// its last result. Apart from `helper`, so a long sync never blocks Unlock.
+    sync: Option<Child>,
+    /// Set from the check until the process is recorded in `sync`, so two
+    /// syncs started at once cannot both pass the check.
+    sync_starting: bool,
+    sync_progress: String,
+    sync_last: Option<Value>,
 }
 
 impl Supervisor {
+    fn touch_input(&mut self) {
+        self.last_input = Some(Instant::now());
+        self.last_input_wall = Some(std::time::SystemTime::now());
+    }
     /// Locks after the dashboard's inactivity limit, then reports the lock.
-    /// The limit is unknown (0) until the dashboard has read its preferences.
+    /// Checks both monotonic and wall-clock time so OS suspend/sleep cannot
+    /// bypass the inactivity lock on macOS/Linux.
     fn lock_now(&mut self) -> bool {
-        if self.idle_seconds > 0
-            && self
+        if self.idle_seconds > 0 {
+            let mono_expired = self
                 .last_input
-                .is_some_and(|t| t.elapsed().as_secs() >= self.idle_seconds)
-        {
-            self.locked = true;
+                .is_some_and(|t| t.elapsed().as_secs() >= self.idle_seconds);
+            let wall_expired = self
+                .last_input_wall
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d.as_secs() >= self.idle_seconds);
+            if mono_expired || wall_expired {
+                self.locked = true;
+            }
         }
         self.locked
     }
     /// A started share is input too. Without Drive the dashboard never set a
     /// limit, so the share brings its own: the key must not stay on screen.
     fn share_started(&mut self) {
-        self.last_input = Some(Instant::now());
+        self.touch_input();
         if self.idle_seconds == 0 {
             self.idle_seconds = SHARE_IDLE_SECONDS;
         }
     }
-    /// Notices a share that stopped on its own.
+    /// Notices a share that stopped on its own, dropping its handle off-mutex.
     fn reap_share(&mut self) {
-        if self
+        let exited = self
             .share
             .as_mut()
-            .is_some_and(|r| r.child.try_wait().ok().flatten().is_some())
-        {
-            self.share.take();
-            self.share_notice = "The share stopped. See diagnostics, then start it again.".into();
+            .and_then(|r| r.child.try_wait().ok().flatten());
+        if let Some(status) = exited {
+            let ended = self.share.take();
+            self.share_notice = match ended.as_ref() {
+                Some(r) if status.success() && r.options.once => {
+                    "Share finished after 1 completed download.".into()
+                }
+                Some(r) if status.success() && r.options.auto_stop.is_some() => format!(
+                    "Share stopped after its {} timer.",
+                    r.options.auto_stop.as_deref().unwrap_or("")
+                ),
+                _ => "The share stopped. See diagnostics, then start it again.".into(),
+            };
+            if let Some(sharing) = ended {
+                // Avoid blocking the Supervisor mutex inside Unix Awake::drop.
+                let _ = thread::Builder::new()
+                    .name("drop-share".into())
+                    .spawn(move || drop(sharing));
+            }
         }
     }
 }
@@ -847,14 +1248,10 @@ fn claim(state: &Shared, kind: &'static str, stopped: bool) -> Result<Busy> {
     drop(s);
     Ok(Busy(state.clone()))
 }
-/// Runs a short-lived agent command, tracked so quitting kills it.
-fn run_helper(state: &Shared, mut cmd: Command, limit: Duration) -> Result<ExitStatus> {
-    let child = cmd.spawn().map_err(error)?;
-    wait_helper(state, child, limit)
-}
 /// What a helper printed, and whether it succeeded.
 struct Output {
     ok: bool,
+    code: Option<i32>,
     out: String,
     err: String,
 }
@@ -872,7 +1269,7 @@ impl Output {
         if line.is_empty() {
             fallback.into()
         } else {
-            line.into()
+            redact(line)
         }
     }
 }
@@ -892,23 +1289,32 @@ fn run_capture(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(error)?;
+    job::assign(&child);
     if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
         let _ = pipe.write_all(text.as_bytes());
         let _ = pipe.write_all(b"\n");
     }
     // Keeps the first MiB of each stream and drains the rest, so a chatty
-    // helper never blocks on a full pipe. Each stderr line becomes progress.
+    // helper never blocks on a full pipe. Uses a bounded post-exit wait so a
+    // spawned browser inheriting pipes (e.g. `drive login`) never hangs us.
     let read = |pipe: Option<Box<dyn Read + Send>>, progress: Option<Shared>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let mut kept = Vec::new();
             let Some(pipe) = pipe else {
-                return String::new();
+                let _ = tx.send(String::new());
+                return;
             };
             let mut lines = std::io::BufReader::new(pipe);
             let mut line = Vec::new();
-            while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            while lines
+                .by_ref()
+                .take(MAX_LINE as u64)
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|n| n > 0)
+            {
                 if let Some(state) = &progress {
-                    let text = String::from_utf8_lossy(&line).trim().to_owned();
+                    let text = redact(String::from_utf8_lossy(&line).trim());
                     if !text.is_empty() {
                         state.lock().unwrap().progress = text;
                     }
@@ -918,8 +1324,9 @@ fn run_capture(
                 }
                 line.clear();
             }
-            String::from_utf8_lossy(&kept).into_owned()
-        })
+            let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+        });
+        rx
     };
     state.lock().unwrap().progress.clear();
     let out = read(
@@ -937,15 +1344,26 @@ fn run_capture(
         Some(state.clone()),
     );
     let status = wait_helper(state, child, limit)?;
+    let drain_wait = Duration::from_secs(2);
     Ok(Output {
         ok: status.success(),
-        out: out.join().unwrap_or_default(),
-        err: err.join().unwrap_or_default(),
+        code: status.code(),
+        out: out.recv_timeout(drain_wait).unwrap_or_default(),
+        err: err.recv_timeout(drain_wait).unwrap_or_default(),
     })
 }
-fn wait_helper(state: &Shared, child: Child, limit: Duration) -> Result<ExitStatus> {
+fn wait_helper(state: &Shared, mut child: Child, limit: Duration) -> Result<ExitStatus> {
     job::assign(&child);
-    state.lock().unwrap().helper = Some(child);
+    {
+        let mut s = state.lock().unwrap();
+        if s.quitting {
+            drop(s);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Cancelled because Jalantol is closing.".into());
+        }
+        s.helper = Some(child);
+    }
     let deadline = Instant::now() + limit;
     loop {
         {
@@ -958,7 +1376,9 @@ fn wait_helper(state: &Shared, child: Child, limit: Duration) -> Result<ExitStat
                 return Ok(status);
             }
             if Instant::now() >= deadline {
-                if let Some(mut child) = s.helper.take() {
+                let expired = s.helper.take();
+                drop(s);
+                if let Some(mut child) = expired {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
@@ -976,6 +1396,13 @@ fn start(config: &Config, log: &Log) -> Result<Running> {
     } else {
         "0"
     };
+    match start_on_port(config, log, port) {
+        Err(e) if port == "7440" && in_use(&e) => start_on_port(config, log, "0"),
+        other => other,
+    }
+}
+
+fn start_on_port(config: &Config, log: &Log, port: &str) -> Result<Running> {
     let mut cmd = agent()?;
     cmd.arg("run")
         .arg(&config.source)
@@ -993,6 +1420,12 @@ fn start(config: &Config, log: &Log) -> Result<Running> {
         if config.hide_names {
             cmd.arg("--hide-names");
         }
+    }
+    if let Some(tls_dir) = &config.tls_dir {
+        cmd.arg("--tls-dir").arg(tls_dir);
+    }
+    if config.individual_keys {
+        cmd.arg("--individual-keys");
     }
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -1017,7 +1450,7 @@ fn start(config: &Config, log: &Log) -> Result<Running> {
         thread::spawn(move || {
             each_line(stderr, |line| {
                 if line.starts_with("Error:") {
-                    *detail.lock().unwrap() = line.chars().take(230).collect();
+                    *detail.lock().unwrap() = redact(&line).chars().take(230).collect();
                 }
                 record(&log, &line);
             });
@@ -1105,10 +1538,14 @@ fn launch(state: &Shared, config: Config, manual: bool) -> Result<()> {
             s.running = Some(r);
             s.healthy_since = Some(Instant::now());
             s.config = Some(config.clone());
-            if manual {
-                s.locked = false;
-                s.last_input = Some(Instant::now());
-                s.idle_seconds = 900;
+            // Starting the agent never unlocks: only `unlock`, with this
+            // computer's sign-in, does. Always arm the inactivity timer when unlocked
+            // (including on auto-restart) so a restarted agent can never disable locking.
+            if !s.locked {
+                if manual || s.last_input.is_none() {
+                    s.touch_input();
+                }
+                s.idle_seconds = s.idle_seconds.max(900);
             }
             if manual && save(&settings()?, &serde_json::to_vec(&config).map_err(error)?).is_err() {
                 s.notice = "Running. Could not save folder preferences.".into();
@@ -1164,30 +1601,86 @@ fn request(port: u16, key: &str, body: &Value, timeout: Duration) -> Result<Valu
     }
     response.json().map_err(describe)
 }
+/// The device name a new setup starts with: this computer's name, so two Macs
+/// (or PCs) on one Drive do not both start as "mac". The OS name otherwise.
+fn default_device() -> String {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let os = if cfg!(windows) {
+                "windows"
+            } else if cfg!(target_os = "macos") {
+                "mac"
+            } else {
+                "linux"
+            };
+            let name = if cfg!(windows) {
+                std::env::var("COMPUTERNAME").ok()
+            } else if cfg!(target_os = "macos") {
+                // The Bonjour name, e.g. "Budis-MacBook-Air", not the hostname DHCP may set.
+                clean_command("/usr/sbin/scutil")
+                    .args(["--get", "LocalHostName"])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            } else {
+                std::fs::read_to_string("/proc/sys/kernel/hostname").ok()
+            };
+            device_name(name.as_deref().unwrap_or(""), os)
+        })
+        .clone()
+}
+/// `raw` as a device name the agent accepts: lowercase letters, digits, - and
+/// _, at most 32 characters (matching `valid_device_name`).
+fn device_name(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for c in raw.trim().trim_end_matches(".local").chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.truncate(32);
+    let out = out.trim_end_matches('-');
+    if out.is_empty() {
+        fallback.into()
+    } else {
+        out.into()
+    }
+}
 #[tauri::command]
 fn diagnostics(app: tauri::AppHandle, state: tauri::State<Shared>) -> Result<Value> {
-    let s = state.lock().unwrap();
+    let mut s = state.lock().unwrap();
+    let locked = s.lock_now();
     let configured = settings()?;
-    let config = std::fs::read(configured)
-        .ok()
-        .and_then(|v| serde_json::from_slice::<Config>(&v).ok());
-    let fallback = if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "mac"
+    let config = if locked {
+        None
     } else {
-        "linux"
+        std::fs::read(configured)
+            .ok()
+            .and_then(|v| serde_json::from_slice::<Config>(&v).ok())
     };
-    let log: Vec<String> = s.log.lock().unwrap().iter().cloned().collect();
+    let fallback = default_device();
+    let log: Vec<String> = if locked {
+        Vec::new()
+    } else {
+        s.log.lock().unwrap().iter().cloned().collect()
+    };
     Ok(
         json!({"config":config,"device":fallback,"signedIn":base()?.join("oauth.bin").is_file(),
-        "available":agent().is_ok(),"starting":s.starting,"notice":s.notice,"restarts":s.restarts,
-        "busy":s.busy,"port":s.running.as_ref().map(|r|r.port),"locked":s.locked,
+        "available":agent().is_ok(),"starting":s.starting,"notice":if locked { "" } else { &s.notice },"restarts":s.restarts,
+        "busy":s.busy,"port":if locked { None } else { s.running.as_ref().map(|r|r.port) },"locked":locked,
         "startup":app.autolaunch().is_enabled().unwrap_or(false),"log":log}),
     )
 }
 #[tauri::command]
-fn startup(app: tauri::AppHandle, enable: bool) -> Result<()> {
+fn startup(app: tauri::AppHandle, state: tauri::State<Shared>, enable: bool) -> Result<()> {
+    unlocked(state.inner(), "change launch at sign-in")?;
     if enable {
         app.autolaunch().enable()
     } else {
@@ -1196,20 +1689,30 @@ fn startup(app: tauri::AppHandle, enable: bool) -> Result<()> {
     .map_err(error)
 }
 #[tauri::command]
-async fn pick(app: tauri::AppHandle, client: bool, purpose: Option<String>) -> Option<PathBuf> {
+async fn pick(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    client: bool,
+    purpose: Option<String>,
+) -> Result<Option<PathBuf>> {
+    if state.lock().unwrap().lock_now() {
+        return Ok(None);
+    }
     let mut dialog = app.dialog().file();
     if let Some(title) = match purpose.as_deref() {
         Some("share") => Some("Choose the folder to share"),
+        Some("sync") => Some("Choose the folder to sync"),
         Some("source") => Some("Choose the folder to back up"),
         Some("restore") => Some("Choose where restored files go"),
         Some("kit") => Some("Choose a recovery kit (.jtkit)"),
         Some("kit_out") => Some("Choose where the recovered files go"),
+        Some("tls_dir") => Some("Choose your mutual TLS identity folder"),
         _ if client => Some("Choose your Desktop OAuth client JSON"),
         _ => None,
     } {
         dialog = dialog.set_title(title);
     }
-    let p = if client {
+    let Some(p) = (if client {
         dialog
             .add_filter("Google Desktop OAuth", &["json"])
             .blocking_pick_file()
@@ -1219,8 +1722,10 @@ async fn pick(app: tauri::AppHandle, client: bool, purpose: Option<String>) -> O
             .blocking_pick_file()
     } else {
         dialog.blocking_pick_folder()
-    }?;
-    p.into_path().ok()
+    }) else {
+        return Ok(None);
+    };
+    Ok(p.into_path().ok())
 }
 #[tauri::command]
 async fn connect_google(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<Value> {
@@ -1228,6 +1733,7 @@ async fn connect_google(state: tauri::State<'_, Shared>, path: PathBuf) -> Resul
     // offered right after, because the desktop never shows the agent's output.
     let first = !base()?.join("oauth.bin").is_file();
     let shared = state.inner().clone();
+    unlocked(&shared, "connect Google Drive")?;
     let busy = claim(&shared, "Google sign-in", true)?;
     if !path.is_absolute()
         || !path.is_file()
@@ -1247,26 +1753,71 @@ async fn connect_google(state: tauri::State<'_, Shared>, path: PathBuf) -> Resul
         return Err("Google Cloud must issue this client for a Desktop app.".into());
     }
     let mut cmd = agent()?;
-    cmd.arg("login")
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let ok = tauri::async_runtime::spawn_blocking(move || {
+    cmd.arg("login").arg(path);
+    let o = tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
-        run_helper(&shared, cmd, Duration::from_secs(600))
+        run_capture(&shared, cmd, None, Duration::from_secs(600))
     })
     .await
     .map_err(error)??;
-    if !ok.success() {
-        return Err("Google sign-in failed or timed out. Check the Drive API, test user and operating system keyring.".into());
+    if !o.ok {
+        return Err(o.failure(
+            "Google sign-in failed or timed out. Check the Drive API, test user and operating system keyring.",
+        ));
     }
     Ok(json!({"first":first}))
+}
+/// One-click Google Drive reconnection using the already-saved OAuth client
+/// inside `oauth.bin` (no need to re-pick the JSON file after 7-day Testing-mode expiry).
+#[tauri::command]
+async fn reconnect_google(state: tauri::State<'_, Shared>) -> Result<Value> {
+    if !base()?.join("oauth.bin").is_file() {
+        return Err("Sign in with your Google Desktop OAuth JSON file once first.".into());
+    }
+    let shared = state.inner().clone();
+    unlocked(&shared, "reconnect Google Drive")?;
+    let busy = claim(&shared, "Google sign-in", false)?;
+    let mut cmd = agent()?;
+    cmd.arg("login");
+    let task = shared.clone();
+    let o = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        run_capture(&task, cmd, None, Duration::from_secs(600))
+    })
+    .await
+    .map_err(error)??;
+    if !o.ok {
+        return Err(o.failure(
+            "Google sign-in failed or timed out. Check your browser and operating system keyring.",
+        ));
+    }
+    // Reload credentials in the running agent if one is active.
+    let running = {
+        let s = shared.lock().unwrap();
+        s.running
+            .as_ref()
+            .zip(s.config.as_ref())
+            .map(|(r, c)| (r.port, r.owner.clone(), c.device.clone()))
+    };
+    if let Some((port, owner, device)) = running {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            request(
+                port,
+                &owner,
+                &json!({"op": "reconnect", "device": device}),
+                Duration::from_secs(30),
+            )
+        })
+        .await;
+    }
+    Ok(json!({"reconnected": true}))
 }
 /// This computer's vault recovery code, after local sign-in (Windows Hello,
 /// Touch ID or polkit). It reopens the catalog and sign-in if the keyring is lost.
 #[tauri::command]
 async fn recovery_code(state: tauri::State<'_, Shared>) -> Result<String> {
     let shared = state.inner().clone();
+    unlocked(&shared, "show the recovery code")?;
     let busy = claim(&shared, "recovery code", false)?;
     let mut cmd = agent()?;
     cmd.args(["unlock", "--show-recovery-code"]);
@@ -1286,6 +1837,7 @@ fn key_name(name: &str) -> Result<&'static str> {
     match name {
         "backup" => Ok("backup"),
         "recovery" => Ok("recovery"),
+        "pair" => Ok("pair"),
         _ => Err("Unknown key".into()),
     }
 }
@@ -1293,6 +1845,7 @@ fn key_name(name: &str) -> Result<&'static str> {
 #[tauri::command]
 async fn keys_status(state: tauri::State<'_, Shared>) -> Result<String> {
     let shared = state.inner().clone();
+    unlocked(&shared, "inspect stored keys")?;
     // Every helper claims the one helper slot, so none can replace another's.
     let busy = claim(&shared, "key check", false)?;
     let mut cmd = agent()?;
@@ -1308,15 +1861,30 @@ async fn keys_status(state: tauri::State<'_, Shared>) -> Result<String> {
     }
     Ok(o.out.trim().to_owned())
 }
-/// Seals a backup or recovery key in this computer's vault, after local sign-in.
+/// Seals a backup, recovery or pairing key in this computer's vault, after local sign-in.
 #[tauri::command]
 async fn store_key(
     state: tauri::State<'_, Shared>,
     name: String,
     value: String,
     replace: bool,
+    peer: Option<String>,
 ) -> Result<String> {
     let name = key_name(&name)?;
+    let peer = match peer.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            if name != "pair" {
+                return Err("A peer name can only be given for a pairing key.".into());
+            }
+            if !valid_device_name(&p) {
+                return Err(
+                    "Use a short peer name with letters, digits, underscores or dashes (not starting with '-').".into(),
+                );
+            }
+            Some(p)
+        }
+        None => None,
+    };
     let clean: String = value
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
@@ -1325,9 +1893,13 @@ async fn store_key(
         return Err("A key is 64 hexadecimal characters, as drive keygen prints it.".into());
     }
     let shared = state.inner().clone();
+    unlocked(&shared, "store a key")?;
     let busy = claim(&shared, "key storage", false)?;
     let mut cmd = agent()?;
     cmd.args(["keys", "set", name]);
+    if let Some(p) = &peer {
+        cmd.args(["--peer", p]);
+    }
     if replace {
         cmd.arg("--replace");
     }
@@ -1339,6 +1911,96 @@ async fn store_key(
     .map_err(error)??;
     if !o.ok {
         return Err(o.failure("Authenticate locally to store the key."));
+    }
+    Ok(o.out.trim().to_owned())
+}
+/// Tailscale peers discovered via `jalantol devices --json` for autocomplete.
+/// Returns an empty list gracefully when locked or when Tailscale is unavailable.
+#[tauri::command]
+async fn tailscale_devices(state: tauri::State<'_, Shared>) -> Result<Vec<Value>> {
+    if state.lock().unwrap().lock_now() {
+        return Ok(vec![]);
+    }
+    Ok(tauri::async_runtime::spawn_blocking(|| {
+        let Ok(mut cmd) = executable() else {
+            return vec![];
+        };
+        cmd.args(["devices", "--json", "--scan"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = cmd.spawn() else {
+            return vec![];
+        };
+        job::assign(&child);
+        // Drain stdout concurrently on a reader thread so a large peer list
+        // never fills the OS pipe buffer and deadlocks `try_wait`.
+        let reader = child.stdout.take().map(|mut stdout| {
+            thread::spawn(move || {
+                let mut out = String::new();
+                let _ = stdout.by_ref().take(128 * 1024).read_to_string(&mut out);
+                let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+                out
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        let out = reader.and_then(|h| h.join().ok()).unwrap_or_default();
+        if !ok {
+            return vec![];
+        }
+        serde_json::from_str::<Vec<Value>>(&out).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default())
+}
+/// Removes a stored backup, recovery or pairing key from this computer.
+#[tauri::command]
+async fn forget_key(
+    state: tauri::State<'_, Shared>,
+    name: String,
+    peer: Option<String>,
+) -> Result<String> {
+    let name = key_name(&name)?;
+    let peer = match peer.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            if name != "pair" {
+                return Err("A peer name can only be given for a pairing key.".into());
+            }
+            if !valid_device_name(&p) {
+                return Err(
+                    "Use a short peer name with letters, digits, underscores or dashes (not starting with '-').".into(),
+                );
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    let shared = state.inner().clone();
+    unlocked(&shared, "remove a key")?;
+    let busy = claim(&shared, "key removal", false)?;
+    let mut cmd = agent()?;
+    cmd.args(["keys", "forget", name]);
+    if let Some(p) = &peer {
+        cmd.args(["--peer", p]);
+    }
+    let o = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        run_capture(&shared, cmd, None, Duration::from_secs(300))
+    })
+    .await
+    .map_err(error)??;
+    if !o.ok {
+        return Err(o.failure("Authenticate locally to remove the key."));
     }
     Ok(o.out.trim().to_owned())
 }
@@ -1364,6 +2026,7 @@ async fn save_kit(
     state: tauri::State<'_, Shared>,
     file: String,
 ) -> Result<Option<String>> {
+    unlocked(state.inner(), "export a recovery kit")?;
     kit_name(&file)?;
     let restore = state
         .lock()
@@ -1419,6 +2082,7 @@ async fn kit_summary(
     kit: PathBuf,
     recovery: String,
 ) -> Result<Value> {
+    unlocked(state.inner(), "inspect a recovery kit")?;
     if !kit.is_absolute() || !kit.is_file() {
         return Err("Choose a recovery kit file.".into());
     }
@@ -1440,6 +2104,7 @@ async fn kit_summary(
 }
 /// Restores one snapshot from a kit into a new folder inside `into`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn restore_from_kit(
     state: tauri::State<'_, Shared>,
     kit: PathBuf,
@@ -1447,24 +2112,45 @@ async fn restore_from_kit(
     snapshot: i64,
     recovery: String,
     backup: String,
+    path: Option<String>,
+    resume_folder: Option<PathBuf>,
 ) -> Result<Value> {
+    unlocked(state.inner(), "restore from a recovery kit")?;
     if !kit.is_absolute() || !kit.is_file() || !into.is_absolute() || !into.is_dir() {
         return Err("Choose a recovery kit and an existing folder.".into());
     }
     if snapshot <= 0 {
         return Err("Choose a snapshot.".into());
     }
-    // A new folder each time: restores never write into existing files.
-    let output = (1..1000)
-        .map(|n| {
-            into.join(if n == 1 {
-                format!("Restored snapshot {snapshot}")
-            } else {
-                format!("Restored snapshot {snapshot} ({n})")
+    let clean_path = path
+        .map(|p| p.trim().replace('\\', "/"))
+        .filter(|p| !p.is_empty());
+    if let Some(p) = &clean_path
+        && (p.starts_with('/')
+            || p.chars().any(char::is_control)
+            || p.split('/').any(|s| s.is_empty() || s == "." || s == ".."))
+    {
+        return Err("Enter a valid relative file path from the backup.".into());
+    }
+    let (output, resuming) = if let Some(prev) = resume_folder {
+        if !prev.is_absolute() || !prev.is_dir() || prev.parent() != Some(into.as_path()) {
+            return Err("Could not find the interrupted restore folder to resume.".into());
+        }
+        (prev, true)
+    } else {
+        // A new folder each time: restores never write into existing files.
+        let out = (1..1000)
+            .map(|n| {
+                into.join(if n == 1 {
+                    format!("Restored snapshot {snapshot}")
+                } else {
+                    format!("Restored snapshot {snapshot} ({n})")
+                })
             })
-        })
-        .find(|p| !p.exists())
-        .ok_or("Too many restored folders here")?;
+            .find(|p| !p.exists())
+            .ok_or("Too many restored folders here")?;
+        (out, false)
+    };
     let shared = state.inner().clone();
     let busy = claim(&shared, "restore", false)?;
     shared.lock().unwrap().cancelled = false;
@@ -1474,6 +2160,12 @@ async fn restore_from_kit(
         .arg(&output)
         .arg("--snapshot")
         .arg(snapshot.to_string());
+    if let Some(p) = &clean_path {
+        cmd.arg(format!("--path={p}"));
+    }
+    if resuming {
+        cmd.arg("--resume");
+    }
     with_keys(&mut cmd, &recovery, &backup);
     let o = tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
@@ -1482,7 +2174,9 @@ async fn restore_from_kit(
     .await
     .map_err(error)??;
     if std::mem::take(&mut state.lock().unwrap().cancelled) {
+        sweep_kit_staging(&into);
         if output.exists() {
+            sweep_staging(&output);
             reveal(&output);
         }
         return Err(format!(
@@ -1491,7 +2185,13 @@ async fn restore_from_kit(
         ));
     }
     if !o.ok {
-        return Err(o.failure("Restore failed. Check the keys and the Google account."));
+        sweep_kit_staging(&into);
+        let msg = o.failure("Restore failed. Check the keys and the Google account.");
+        if output.is_dir() {
+            sweep_staging(&output);
+            return Err(format!("{msg} Partial files are in {}.", output.display()));
+        }
+        return Err(msg);
     }
     reveal(&output);
     Ok(json!({"folder":output,"summary":o.out.trim()}))
@@ -1499,8 +2199,8 @@ async fn restore_from_kit(
 /// The last progress line of the running restore, or nothing.
 #[tauri::command]
 fn restore_progress(state: tauri::State<'_, Shared>) -> String {
-    let s = state.lock().unwrap();
-    if s.busy == Some("restore") {
+    let mut s = state.lock().unwrap();
+    if !s.lock_now() && s.busy == Some("restore") {
         s.progress.clone()
     } else {
         String::new()
@@ -1510,6 +2210,9 @@ fn restore_progress(state: tauri::State<'_, Shared>) -> String {
 #[tauri::command]
 fn cancel_restore(state: tauri::State<'_, Shared>) -> Result<()> {
     let mut s = state.lock().unwrap();
+    if s.lock_now() {
+        return Err("Jalantol is locked. Unlock it to stop the restore.".into());
+    }
     if s.busy != Some("restore") {
         return Err("No restore is running.".into());
     }
@@ -1523,6 +2226,7 @@ fn cancel_restore(state: tauri::State<'_, Shared>) -> Result<()> {
 #[tauri::command]
 async fn drive_kits(state: tauri::State<'_, Shared>) -> Result<Value> {
     let shared = state.inner().clone();
+    unlocked(&shared, "list Drive recovery kits")?;
     let busy = claim(&shared, "kit search", false)?;
     let mut cmd = agent()?;
     cmd.args(["fetch-kit", "--json"]);
@@ -1541,6 +2245,7 @@ async fn drive_kits(state: tauri::State<'_, Shared>) -> Result<Value> {
 /// and returns where it is, for the restore form.
 #[tauri::command]
 async fn fetch_drive_kit(state: tauri::State<'_, Shared>, device: String) -> Result<String> {
+    unlocked(state.inner(), "download a recovery kit")?;
     if device.is_empty()
         || device.len() > 50
         || !device
@@ -1567,12 +2272,260 @@ async fn fetch_drive_kit(state: tauri::State<'_, Shared>, device: String) -> Res
     .await
     .map_err(error)??;
     if !o.ok {
+        sweep_staging(&folder);
         return Err(o.failure("Could not download the recovery kit."));
+    }
+    sweep_staging(&folder);
+    // Keep only the newest 2 downloaded kits per device in `base()/kits/`.
+    let prefix = format!("jalantol-{device}-from-drive-");
+    let mut kits: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !name.starts_with(&prefix) || !name.ends_with(".jtkit") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            meta.is_file()
+                .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    kits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, old) in kits.into_iter().skip(2) {
+        if old != output {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    // Also enforce a global cap (10 newest kits across all devices) so removed
+    // or renamed devices never accumulate downloaded kits forever.
+    let mut all_kits: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !name.ends_with(".jtkit") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            meta.is_file()
+                .then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    all_kits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, old) in all_kits.into_iter().skip(10) {
+        if old != output {
+            let _ = std::fs::remove_file(old);
+        }
     }
     Ok(output.display().to_string())
 }
+fn is_kit_stage_name(name: &str) -> bool {
+    let base = name
+        .strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-shm"))
+        .or_else(|| name.strip_suffix("-journal"))
+        .unwrap_or(name);
+    base.strip_prefix(".jalantol-kit-")
+        .is_some_and(|tail| tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+/// Removes orphaned `.jalantol-kit-XXXXXX` SQLCipher temp DBs (and WAL/SHM sidecars)
+/// left in `into` when a recovery-kit restore is hard-cancelled or fails.
+fn sweep_kit_staging(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() && entry.file_name().to_str().is_some_and(is_kit_stage_name) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+/// Removes orphaned `.jalantol-XXXXXX` staging files inside `dir` after a hard-cancelled restore.
+fn sweep_staging(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            sweep_staging(&path);
+        } else if meta.is_file()
+            && entry.file_name().to_str().is_some_and(|n| {
+                n.strip_prefix(".jalantol-").is_some_and(|tail| {
+                    tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            })
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+/// Reaps a detached launcher child on Unix so `open`/`xdg-open` never leave zombies.
+fn reap(child: Child) {
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = thread::Builder::new()
+            .name("reap-helper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    drop(child);
+}
+/// Live transfer counters for the currently running share, or null when stopped/locked.
+#[tauri::command]
+async fn share_stats(state: tauri::State<'_, Shared>) -> Result<Value> {
+    let target = {
+        let mut s = state.lock().unwrap();
+        if s.lock_now() || s.key_hidden {
+            None
+        } else {
+            s.share.as_ref().map(|r| (r.url.clone(), r.key.clone()))
+        }
+    };
+    let Some((url, key)) = target else {
+        return Ok(Value::Null);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let stats_url = format!("{}/stats", url.trim_end_matches('/'));
+        client()
+            .ok()
+            .and_then(|c| {
+                c.get(&stats_url)
+                    .bearer_auth(key.as_str())
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .ok()
+            })
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.json::<Value>().ok())
+            .unwrap_or(Value::Null)
+    })
+    .await
+    .map_err(error)
+}
+/// Validates a dropped path is an existing local directory.
+#[tauri::command]
+fn check_folder(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<String> {
+    if state.lock().unwrap().lock_now() {
+        return Err("Unlock Jalantol first.".into());
+    }
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("Drop a folder, not a file.".into());
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+/// Reveals an existing local folder (or highlights a conflicted file inside it) in the OS file manager.
+#[tauri::command]
+fn reveal_path(state: tauri::State<'_, Shared>, path: PathBuf, rel: Option<String>) -> Result<()> {
+    if state.lock().unwrap().lock_now() {
+        return Err("Unlock Jalantol first.".into());
+    }
+    if !path.is_absolute() || !path.exists() {
+        return Err("Choose an existing folder or file.".into());
+    }
+    let target = if let Some(rel) = rel.filter(|r| !r.is_empty()) {
+        let base = path.canonicalize().map_err(error)?;
+        let candidate = base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        match candidate.canonicalize() {
+            Ok(real) if real.starts_with(&base) => real,
+            _ => base,
+        }
+    } else {
+        path
+    };
+    if target.is_file() {
+        reveal_file(&target);
+    } else {
+        reveal(&target);
+    }
+    Ok(())
+}
+/// Strips the Windows `\\?\` verbatim prefix from canonicalized paths so
+/// `explorer.exe` and `explorer /select,` resolve the target instead of Documents.
+fn plain_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+/// Formats the Windows `explorer.exe` `/select,"<path>"` raw argument so paths
+/// with spaces are highlighted instead of falling back to Documents.
+#[cfg(any(windows, test))]
+fn explorer_select_arg(file: &Path) -> Option<std::ffi::OsString> {
+    let clean = plain_path(file);
+    if clean.to_string_lossy().contains('"') {
+        return None;
+    }
+    let mut raw = std::ffi::OsString::from("/select,\"");
+    raw.push(clean.as_os_str());
+    raw.push("\"");
+    Some(raw)
+}
+/// Highlights a file in the OS file manager when supported, or opens its parent folder.
+fn reveal_file(file: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let Some(raw) = explorer_select_arg(file) else {
+            if let Some(parent) = file.parent() {
+                reveal(parent);
+            }
+            return;
+        };
+        if let Ok(child) = clean_command("explorer")
+            .raw_arg(raw)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            reap(child);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(child) = clean_command("open")
+            .arg("-R")
+            .arg(file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            reap(child);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = file.parent() {
+            reveal(parent);
+        }
+    }
+}
 /// Opens a folder in the file manager, best effort.
 fn reveal(folder: &Path) {
+    let target = if cfg!(windows) {
+        plain_path(folder)
+    } else {
+        folder.to_path_buf()
+    };
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -1580,34 +2533,50 @@ fn reveal(folder: &Path) {
     } else {
         "xdg-open"
     };
-    let _ = Command::new(program)
-        .arg(folder)
+    if let Ok(child) = clean_command(program)
+        .arg(&target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        reap(child);
+    }
 }
 #[tauri::command]
-async fn start_drive(state: tauri::State<'_, Shared>, config: Config) -> Result<()> {
+async fn start_drive(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    config: Config,
+) -> Result<()> {
     let shared = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || launch(&shared, config, true))
+    unlocked(&shared, "start Drive backup")?;
+    let res = tauri::async_runtime::spawn_blocking(move || launch(&shared, config, true))
         .await
-        .map_err(error)?
+        .map_err(error)?;
+    emit_status(&app, state.inner());
+    res
 }
 #[tauri::command]
-async fn drive_request(state: tauri::State<'_, Shared>, body: Value) -> Result<Value> {
+async fn drive_request(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    body: Value,
+) -> Result<Value> {
     let op = body["op"].as_str().ok_or("Invalid request")?.to_owned();
     let (port, owner) = {
         let mut s = state.lock().unwrap();
         if op == "lock" {
             s.locked = true;
+            drop(s);
+            emit_status(&app, state.inner());
             return Ok(json!({}));
         }
         if s.lock_now() {
             return Err("Desktop locked".into());
         }
         if op == "activity" {
-            s.last_input = Some(Instant::now());
+            s.touch_input();
             return Ok(json!({}));
         }
         let r = s
@@ -1638,52 +2607,152 @@ async fn drive_request(state: tauri::State<'_, Shared>, body: Value) -> Result<V
     Ok(result)
 }
 #[tauri::command]
-async fn unlock(state: tauri::State<'_, Shared>) -> Result<()> {
+async fn unlock(app: tauri::AppHandle, state: tauri::State<'_, Shared>) -> Result<()> {
     let shared = state.inner().clone();
     let busy = claim(&shared, "unlock", false)?;
     let mut cmd = agent()?;
-    cmd.arg("unlock")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg("unlock");
     let task = shared.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let o = tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
-        run_helper(&task, cmd, Duration::from_secs(300))
+        run_capture(&task, cmd, None, Duration::from_secs(300))
     })
     .await
     .map_err(error)??;
-    if !result.success() {
-        return Err(
-            "Authenticate locally with Windows Hello, macOS or polkit, and unlock the OS keyring."
-                .into(),
-        );
+    if !o.ok {
+        return Err(o.failure(
+            "Authenticate locally with Windows Hello, macOS or polkit, and unlock the OS keyring.",
+        ));
     }
-    let mut s = shared.lock().unwrap();
-    s.last_input = Some(Instant::now());
-    s.locked = false;
+    {
+        let mut s = shared.lock().unwrap();
+        s.touch_input();
+        s.locked = false;
+        s.key_hidden = false;
+    }
+    emit_status(&app, &shared);
     Ok(())
 }
 
 /// The running share, after noticing if it stopped on its own.
 fn share_state(s: &mut Supervisor) -> Value {
     s.reap_share();
-    let locked = s.lock_now();
+    let locked = s.lock_now() || s.key_hidden;
     let saved = share_settings()
         .ok()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|v| serde_json::from_slice::<ShareOptions>(&v).ok());
     json!({"running":s.share.as_ref().map(|r| r.info(locked)),"starting":s.share_starting,
-        "notice":s.share_notice,"saved":if locked { None } else { saved },"locked":locked,
+        "notice":if locked { "" } else { &s.share_notice },"saved":if locked { None } else { saved },"locked":locked,
         "windows":cfg!(windows),"available":executable().is_ok()})
 }
 #[tauri::command]
-fn share_status(state: tauri::State<Shared>) -> Value {
-    share_state(&mut state.lock().unwrap())
+fn share_status(app: tauri::AppHandle, state: tauri::State<Shared>) -> Value {
+    let mut v = share_state(&mut state.lock().unwrap());
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "startup".into(),
+            json!(app.autolaunch().is_enabled().unwrap_or(false)),
+        );
+    }
+    v
 }
+/// Lists CLI background share services (`jalantol service list --json`) so the
+/// Share page has a single source of truth without duplicating unit parsing.
 #[tauri::command]
-async fn start_share(state: tauri::State<'_, Shared>, options: ShareOptions) -> Result<Value> {
+async fn cli_services(state: tauri::State<'_, Shared>) -> Result<Value> {
     let shared = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if shared.lock().unwrap().lock_now() {
+            return Ok(json!([]));
+        }
+        let mut cmd = executable()?;
+        cmd.args(["service", "list", "--json"]);
+        let Ok(out) = run_bounded(cmd, Duration::from_secs(15)) else {
+            return Ok(json!([]));
+        };
+        if !out.ok {
+            return Ok(json!([]));
+        }
+        Ok(serde_json::from_str(&out.out).unwrap_or_else(|_| json!([])))
+    })
+    .await
+    .map_err(error)?
+}
+/// Uninstalls a named CLI background share service from the Share page.
+#[tauri::command]
+async fn stop_cli_service(state: tauri::State<'_, Shared>, name: String) -> Result<String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "remove a background share service")?;
+        if name.is_empty()
+            || name.len() > 32
+            || name.starts_with('-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("Invalid service name.".into());
+        }
+        let mut cmd = executable()?;
+        cmd.args(["service", "uninstall", "--name", &name]);
+        let out = run_bounded(cmd, Duration::from_secs(30))?;
+        if !out.ok {
+            return Err(out.failure("Could not remove the background service."));
+        }
+        Ok(out.out.trim().to_owned())
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+fn desktop_summary(state: tauri::State<Shared>) -> Value {
+    summary_json(&mut state.lock().unwrap())
+}
+#[tauri::command]
+fn share_presets(state: tauri::State<Shared>) -> Vec<ShareOptions> {
+    if state.lock().unwrap().lock_now() {
+        return Vec::new();
+    }
+    load_share_presets()
+}
+#[tauri::command]
+fn delete_share_preset(state: tauri::State<Shared>, folder: PathBuf) -> Result<Vec<ShareOptions>> {
+    unlocked(state.inner(), "remove a saved share preset")?;
+    let path = share_presets_path()?;
+    let mut list = load_share_presets();
+    list.retain(|x| x.folder != folder);
+    let _ = save(&path, &serde_json::to_vec(&list).unwrap_or_default());
+    Ok(list)
+}
+#[tauri::command]
+fn sync_presets(state: tauri::State<Shared>) -> Vec<SyncOptions> {
+    if state.lock().unwrap().lock_now() {
+        return Vec::new();
+    }
+    load_sync_presets()
+}
+#[tauri::command]
+fn delete_sync_preset(
+    state: tauri::State<Shared>,
+    host: String,
+    folder: PathBuf,
+) -> Result<Vec<SyncOptions>> {
+    unlocked(state.inner(), "remove a saved sync preset")?;
+    let path = sync_presets_path()?;
+    let mut list = load_sync_presets();
+    list.retain(|x| !(x.host == host && x.folder == folder));
+    let _ = save(&path, &serde_json::to_vec(&list).unwrap_or_default());
+    Ok(list)
+}
+#[tauri::command]
+async fn start_share(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    options: ShareOptions,
+) -> Result<Value> {
+    let shared = state.inner().clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let log = {
             let mut s = shared.lock().unwrap();
             if s.quitting {
@@ -1704,6 +2773,8 @@ async fn start_share(state: tauri::State<'_, Shared>, options: ShareOptions) -> 
         s.share_starting = false;
         let sharing = result.inspect_err(|e| s.share_notice = e.clone())?;
         if s.quitting {
+            drop(s);
+            drop(sharing);
             return Err("Jalantol is closing.".into());
         }
         let info = sharing.info(false);
@@ -1714,35 +2785,1283 @@ async fn start_share(state: tauri::State<'_, Shared>, options: ShareOptions) -> 
         if let Ok(path) = share_settings() {
             let _ = save(&path, &serde_json::to_vec(&options).unwrap_or_default());
         }
+        record_share_preset(&options);
         Ok(info)
     })
     .await
-    .map_err(error)?
+    .map_err(error)?;
+    emit_status(&app, state.inner());
+    res
 }
 /// Input on the share page keeps the desktop unlocked, as on the dashboard.
 #[tauri::command]
 fn share_activity(state: tauri::State<Shared>) {
     let mut s = state.lock().unwrap();
     if !s.lock_now() {
-        s.last_input = Some(Instant::now());
+        s.touch_input();
     }
 }
 /// Stopping is always allowed, even while locked: it only takes access away.
 #[tauri::command]
-async fn stop_share(state: tauri::State<'_, Shared>) -> Result<()> {
+async fn stop_share(app: tauri::AppHandle, state: tauri::State<'_, Shared>) -> Result<()> {
     let sharing = state.lock().unwrap().share.take();
+    emit_status(&app, state.inner());
     // Open transfers get a few seconds to finish; stopping blocks, so not here.
     tauri::async_runtime::spawn_blocking(move || drop(sharing))
         .await
         .map_err(error)
 }
+/// The share to start again when the app starts, if the person asked for it.
+fn resumed_share() -> Option<ShareOptions> {
+    let options: ShareOptions =
+        serde_json::from_slice(&std::fs::read(share_settings().ok()?).ok()?).ok()?;
+    (options.resume && options.keep).then_some(options)
+}
+
+/// Starts the remembered share in the background. Its key stays hidden until
+/// someone unlocks with this computer's sign-in.
+fn resume_share(app: tauri::AppHandle, shared: Shared) {
+    let Some(options) = resumed_share() else {
+        return;
+    };
+    let log = {
+        let mut s = shared.lock().unwrap();
+        s.key_hidden = true;
+        s.share_starting = true;
+        s.log.clone()
+    };
+    thread::spawn(move || {
+        let folder = options.folder.display().to_string();
+        let result = start_sharing(options, &log);
+        let mut unused_share = None;
+        {
+            let mut s = shared.lock().unwrap();
+            s.share_starting = false;
+            match result {
+                Ok(sharing) if !s.quitting => {
+                    s.share = Some(sharing);
+                    s.touch_input();
+                    if s.idle_seconds == 0 {
+                        s.idle_seconds = SHARE_IDLE_SECONDS;
+                    }
+                    record(&log, &format!("share: shared {folder} again at startup"));
+                }
+                Ok(sharing) => unused_share = Some(sharing),
+                Err(e) => s.share_notice = format!("Could not share {folder} again: {e}"),
+            }
+        }
+        drop(unused_share);
+        emit_status(&app, &shared);
+    });
+}
+
+fn default_max_change() -> Option<u8> {
+    Some(30)
+}
+fn default_interval() -> String {
+    "1h".into()
+}
+
+/// A sync the sync page runs: `jalantol sync HOST FOLDER …`, remembered for
+/// next time.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+struct SyncOptions {
+    host: String,
+    folder: PathBuf,
+    /// "two-way", "get" (copy from the share) or "push" (send to it).
+    mode: String,
+    /// Two-way: deletions go to the other side's trash.
+    #[serde(default)]
+    delete: bool,
+    /// One-way: replace files that differ.
+    #[serde(default)]
+    replace: bool,
+    /// Ransomware/corruption guard percent for two-way or --replace (1..=100; None/0 disables).
+    #[serde(default = "default_max_change")]
+    max_change: Option<u8>,
+    /// Background schedule interval: 15m, 30m, 1h, 6h or 1d.
+    #[serde(default = "default_interval")]
+    interval: String,
+    /// Skip common OS & build junk (Thumbs.db, node_modules/, target/, etc.).
+    #[serde(default)]
+    exclude_junk: bool,
+    /// Optional transfer speed limit in MB/s (None/0 = unlimited).
+    #[serde(default)]
+    limit_mb_s: Option<u32>,
+}
+impl SyncOptions {
+    fn schedule_interval(&self) -> Result<&'static str> {
+        match self.interval.trim() {
+            "" | "1h" => Ok("1h"),
+            "15m" => Ok("15m"),
+            "30m" => Ok("30m"),
+            "6h" => Ok("6h"),
+            "1d" => Ok("1d"),
+            _ => Err("Choose a schedule interval of 15m, 30m, 1h, 6h or 1d.".into()),
+        }
+    }
+    /// The share as `jalantol` takes it: a Tailscale name or address, and an
+    /// optional port. Nothing that could read as an option or a path.
+    fn host(&self) -> Result<String> {
+        let host = self.host.trim();
+        let (name, port) = match host.rsplit_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        };
+        let name_ok = !name.is_empty()
+            && name.len() <= 253
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c));
+        let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p > 0));
+        if !(name_ok && port_ok) {
+            return Err(
+                "Enter the share's Tailscale name or 100.x address, with :port if it is not 7433."
+                    .into(),
+            );
+        }
+        Ok(host.to_owned())
+    }
+    fn args(&self) -> Result<Vec<std::ffi::OsString>> {
+        if !self.folder.is_absolute() {
+            return Err("Choose a local folder.".into());
+        }
+        if self.mode == "push" && !self.folder.is_dir() {
+            return Err("Choose an existing folder to send.".into());
+        }
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "sync".into(),
+            self.host()?.into(),
+            self.folder.clone().into(),
+        ];
+        match self.mode.as_str() {
+            "two-way" => {
+                args.push("--two-way".into());
+                if self.delete {
+                    args.push("--delete".into());
+                }
+            }
+            "get" | "push" => {
+                if self.mode == "push" {
+                    args.push("--push".into());
+                }
+                if self.replace {
+                    args.push("--replace".into());
+                }
+            }
+            _ => return Err("Choose how to sync.".into()),
+        }
+        // A changed folder that looks like ransomware is not spread unless turned off.
+        if (self.mode == "two-way" || self.replace)
+            && let Some(limit) = self.max_change.filter(|&n| (1..=100).contains(&n))
+        {
+            args.push(format!("--max-change={limit}").into());
+        }
+        if self.exclude_junk {
+            args.push("--exclude-junk".into());
+        }
+        if let Some(mb) = self.limit_mb_s.filter(|&n| (1..=10000).contains(&n)) {
+            args.push(format!("--limit={mb}M").into());
+        }
+        Ok(args)
+    }
+}
+fn sync_settings() -> Result<PathBuf> {
+    Ok(base()?.join("sync.json"))
+}
+/// The paths a two-way run left in conflict, from its `CONFLICT  path  (…)` lines.
+fn conflicts(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.strip_prefix("CONFLICT  "))
+        .filter(|rest| rest.ends_with("both versions kept)"))
+        .filter_map(|rest| rest.rsplit_once("  (").map(|(path, _)| path.to_owned()))
+        .collect()
+}
+#[tauri::command]
+fn sync_status(state: tauri::State<Shared>) -> Value {
+    let mut s = state.lock().unwrap();
+    let locked = s.lock_now();
+    let saved: Option<SyncOptions> = sync_settings()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let running = s.sync_starting
+        || s.sync
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+    json!({"saved": if locked { None } else { saved }, "locked": locked,
+        "available": executable().is_ok(), "running": running,
+        "progress": if locked { "" } else { &s.sync_progress },
+        "last": if locked { None } else { s.sync_last.clone() }})
+}
+fn unlocked(shared: &Shared, what: &str) -> Result<()> {
+    let mut s = shared.lock().unwrap();
+    if s.lock_now() {
+        return Err(format!("Jalantol is locked. Unlock it to {what}."));
+    }
+    s.touch_input();
+    if s.idle_seconds == 0 {
+        s.idle_seconds = SHARE_IDLE_SECONDS;
+    }
+    Ok(())
+}
+/// Runs `cmd` as the sync page's sync: one at a time, apart from the other
+/// helpers, with each output line as progress, stopped by `cancel_sync` or
+/// by quitting. Keeps the first MiB of each stream.
+fn run_tracked_sync(shared: &Shared, mut cmd: Command) -> Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    {
+        let mut s = shared.lock().unwrap();
+        if s.quitting {
+            return Err("Jalantol is closing.".into());
+        }
+        if s.sync_starting
+            || s.sync
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        {
+            return Err("A sync is already running.".into());
+        }
+        s.sync_starting = true;
+        s.sync_progress.clear();
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            shared.lock().unwrap().sync_starting = false;
+            return Err(error(e));
+        }
+    };
+    job::assign(&child);
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let shared = shared.clone();
+        thread::spawn(move || {
+            let mut kept = Vec::new();
+            let Some(pipe) = pipe else {
+                return String::new();
+            };
+            let mut lines = std::io::BufReader::new(pipe);
+            let mut line = Vec::new();
+            while lines
+                .by_ref()
+                .take(MAX_LINE as u64)
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|n| n > 0)
+            {
+                let text = redact(String::from_utf8_lossy(&line).trim());
+                if !text.is_empty() {
+                    shared.lock().unwrap().sync_progress = text.chars().take(300).collect();
+                }
+                if kept.len() < 1 << 20 {
+                    kept.extend_from_slice(&line[..line.len().min((1 << 20) - kept.len())]);
+                }
+                line.clear();
+            }
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+    };
+    let out = read(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = read(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    {
+        let mut s = shared.lock().unwrap();
+        if s.quitting {
+            s.sync_starting = false;
+            drop(s);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Sync stopped because Jalantol is closing.".into());
+        }
+        s.sync = Some(child);
+        s.sync_starting = false;
+    }
+    let status = loop {
+        {
+            let mut s = shared.lock().unwrap();
+            let Some(child) = s.sync.as_mut() else {
+                break None;
+            };
+            if let Some(status) = child.try_wait().map_err(error)? {
+                s.sync = None;
+                break Some(status);
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    let (out, err) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    match status {
+        Some(status) => Ok(Output {
+            ok: status.success(),
+            code: status.code(),
+            out,
+            err,
+        }),
+        None => {
+            Err("Sync stopped. What it finished is kept; the next sync goes on from there.".into())
+        }
+    }
+}
+fn keep_args(
+    mode: &str,
+    keep: Option<&str>,
+    path: Option<String>,
+    paths: Option<Vec<String>>,
+) -> Result<Vec<String>> {
+    let list: Vec<String> = match paths {
+        Some(v) if !v.is_empty() => v,
+        _ => path.into_iter().collect(),
+    };
+    match (keep, list.is_empty()) {
+        (None, true) => Ok(Vec::new()),
+        (Some(side @ ("local" | "remote")), false)
+            if mode == "two-way"
+                && list
+                    .iter()
+                    .all(|p| !p.is_empty() && !p.chars().any(char::is_control)) =>
+        {
+            let mut out = Vec::with_capacity(list.len());
+            for p in list {
+                out.push(format!("--keep-{side}={p}"));
+            }
+            Ok(out)
+        }
+        _ => Err("Choose a version to keep.".into()),
+    }
+}
+/// Runs one sync, or its plan with `dry`. `keep` ("local" or "remote") with
+/// `path` (or `paths` for bulk resolution) settles conflicts with one side's version.
+#[tauri::command]
+async fn run_sync(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Shared>,
+    options: SyncOptions,
+    dry: bool,
+    keep: Option<String>,
+    path: Option<String>,
+    paths: Option<Vec<String>>,
+) -> Result<Value> {
+    let shared = state.inner().clone();
+    let app_clone = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "sync")?;
+        let mut cmd = executable()?;
+        cmd.args(options.args()?);
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        cmd.args(keep_args(&options.mode, keep.as_deref(), path, paths)?);
+        if let Ok(path) = sync_settings() {
+            let _ = save(&path, &serde_json::to_vec(&options).unwrap_or_default());
+        }
+        record_sync_preset(&options);
+        emit_status(&app_clone, &shared);
+        let result = run_tracked_sync(&shared, cmd)?;
+        let out_clean = result
+            .out
+            .lines()
+            .map(redact)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let err_clean = result
+            .err
+            .lines()
+            .map(redact)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let value = json!({"ok": result.ok, "code": result.code, "out": out_clean, "err": err_clean,
+            "conflicts": conflicts(&out_clean), "dry": dry});
+        shared.lock().unwrap().sync_last = Some(value.clone());
+        Ok(value)
+    })
+    .await
+    .map_err(error)?;
+    emit_status(&app, state.inner());
+    res
+}
+/// Copies a conflicted local file to a non-clobbering sibling `(local copy ...)`
+/// so the user can accept the remote version without losing local edits.
+#[tauri::command]
+async fn keep_both_conflict(
+    state: tauri::State<'_, Shared>,
+    options: SyncOptions,
+    path: String,
+) -> Result<String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "keep both versions of a conflicted file")?;
+        if !options.folder.is_absolute() || !options.folder.is_dir() {
+            return Err("Choose an existing local folder.".into());
+        }
+        let rel = path.trim().replace('\\', "/");
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err("Invalid file path.".into());
+        }
+        let base = options.folder.canonicalize().map_err(error)?;
+        let candidate = base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let local_real = candidate
+            .canonicalize()
+            .map_err(|_| "Local file not found.".to_owned())?;
+        if !local_real.starts_with(&base) || !local_real.is_file() {
+            return Err("Local file is outside the synced folder.".into());
+        }
+        let parent = local_real.parent().ok_or("Invalid file parent.")?;
+        let fname = local_real
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Invalid file name.")?;
+        let (stem, ext) = match fname.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+            _ => (fname, String::new()),
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut dest_path = None;
+        for n in 0..100u32 {
+            let suffix = if n == 0 {
+                format!(" (local copy {stamp})")
+            } else {
+                format!(" (local copy {stamp}-{n})")
+            };
+            let try_path = parent.join(format!("{stem}{suffix}{ext}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&try_path)
+            {
+                Ok(mut out) => {
+                    let mut src = std::fs::File::open(&local_real).map_err(error)?;
+                    if let Err(e) = std::io::copy(&mut src, &mut out).and_then(|_| out.sync_all()) {
+                        drop(out);
+                        let _ = std::fs::remove_file(&try_path);
+                        return Err(error(e));
+                    }
+                    dest_path = Some(try_path);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(error(e)),
+            }
+        }
+        let saved = dest_path.ok_or("Could not choose a copy name.")?;
+        let rel_saved = saved
+            .strip_prefix(&base)
+            .unwrap_or(&saved)
+            .to_string_lossy()
+            .replace('\\', "/");
+        Ok(rel_saved)
+    })
+    .await
+    .map_err(error)?
+}
+/// Stops the running sync. Finished files stay; the next sync continues.
+#[tauri::command]
+async fn cancel_sync(app: tauri::AppHandle, state: tauri::State<'_, Shared>) -> Result<()> {
+    let child = {
+        let mut s = state.lock().unwrap();
+        if s.lock_now() {
+            return Ok(());
+        }
+        s.sync.take()
+    };
+    if let Some(mut child) = child {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .await;
+    }
+    emit_status(&app, state.inner());
+    Ok(())
+}
+/// Tests latency and throughput to a Jalantol share (`jalantol ping HOST --json`).
+#[tauri::command]
+async fn test_sync_link(state: tauri::State<'_, Shared>, host: String) -> Result<Value> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "test the share connection")?;
+        let options = SyncOptions {
+            host,
+            folder: PathBuf::new(),
+            mode: String::new(),
+            delete: false,
+            replace: false,
+            max_change: default_max_change(),
+            interval: default_interval(),
+            exclude_junk: false,
+            limit_mb_s: None,
+        };
+        let host = options.host()?;
+        let mut cmd = executable()?;
+        cmd.args(["ping", &host, "--json"]);
+        let out = run_bounded(cmd, Duration::from_secs(20))?;
+        if !out.ok {
+            return Err(
+                out.failure("Could not reach the share. Check the host address and access key.")
+            );
+        }
+        serde_json::from_str(out.out.trim()).map_err(|_| "Unexpected speed test response.".into())
+    })
+    .await
+    .map_err(error)?
+}
+/// Compares the local and remote versions of a conflicted file (metadata + up to 32 KiB UTF-8 text).
+#[tauri::command]
+async fn compare_conflict(
+    state: tauri::State<'_, Shared>,
+    options: SyncOptions,
+    path: String,
+) -> Result<Value> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "compare conflicted files")?;
+        let host = options.host()?;
+        if !options.folder.is_absolute() || !options.folder.is_dir() {
+            return Err("Choose an existing local folder.".into());
+        }
+        let rel = path.trim().replace('\\', "/");
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err("Invalid file path.".into());
+        }
+        let base = options.folder.canonicalize().map_err(error)?;
+        let candidate = base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let local_real = candidate
+            .canonicalize()
+            .map_err(|_| "Local file not found.".to_owned())?;
+        if !local_real.starts_with(&base) || !local_real.is_file() {
+            return Err("Local file is outside the synced folder.".into());
+        }
+        let meta = std::fs::metadata(&local_real).map_err(error)?;
+        let local_size = meta.len();
+        let local_modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+
+        // Inspect remote size and mtime via `jalantol ls --json` before fetching any content.
+        let parent_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+        let mut ls_cmd = executable()?;
+        ls_cmd.args(["ls", &host, "--json"]);
+        if !parent_dir.is_empty() {
+            ls_cmd.arg("--").arg(parent_dir);
+        }
+        let (ls_ok, ls_bytes, ls_err) =
+            run_bounded_bytes(ls_cmd, Duration::from_secs(15), 16 * 1024 * 1024)?;
+        if !ls_ok {
+            let line = ls_err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+                .trim()
+                .trim_start_matches("Error: ");
+            return Err(if line.is_empty() {
+                "Could not inspect the remote file. Check the share address and access key.".into()
+            } else {
+                redact(line)
+            });
+        }
+        let (remote_size, remote_modified): (Option<u64>, Option<u64>) =
+            serde_json::from_slice::<Value>(&ls_bytes)
+                .ok()
+                .and_then(|v| {
+                    v["entries"].as_array().and_then(|list| {
+                        list.iter()
+                            .find(|e| e["path"].as_str() == Some(rel.as_str()))
+                            .map(|e| (e["size"].as_u64(), e["modified"].as_u64()))
+                    })
+                })
+                .unwrap_or((None, None));
+
+        const MAX_PREVIEW: u64 = 256 * 1024;
+        const TEXT_CAP: usize = 32 * 1024;
+        let to_text = |bytes: &[u8]| -> Option<String> {
+            if bytes.contains(&0) {
+                return None;
+            }
+            let s = std::str::from_utf8(bytes).ok()?;
+            if s.len() > TEXT_CAP {
+                let mut end = TEXT_CAP;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Some(format!("{}\n… (truncated)", &s[..end]))
+            } else {
+                Some(s.to_owned())
+            }
+        };
+
+        let local_text = if local_size <= MAX_PREVIEW {
+            std::fs::File::open(&local_real).ok().and_then(|f| {
+                let mut buf = Vec::new();
+                f.take(MAX_PREVIEW + 1).read_to_end(&mut buf).ok()?;
+                (buf.len() as u64 <= MAX_PREVIEW)
+                    .then(|| to_text(&buf))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let remote_text = if local_text.is_some() && remote_size.is_some_and(|s| s <= MAX_PREVIEW) {
+            let mut get_cmd = executable()?;
+            get_cmd.args(["get", &host, "--", &rel, "-"]);
+            let (ok, raw, err_out) =
+                run_bounded_bytes(get_cmd, Duration::from_secs(15), MAX_PREVIEW + 1)?;
+            if !ok {
+                let line = err_out
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_start_matches("Error: ");
+                return Err(if line.is_empty() {
+                    "Could not fetch the remote file for comparison.".into()
+                } else {
+                    redact(line)
+                });
+            }
+            if raw.len() as u64 <= MAX_PREVIEW {
+                to_text(&raw)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let text_preview = local_text.is_some() && remote_text.is_some();
+        const MAX_IMG: u64 = 512 * 1024;
+        let img_mime = match rel
+            .rsplit('.')
+            .next()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("png") => Some("image/png"),
+            Some("jpg" | "jpeg") => Some("image/jpeg"),
+            Some("webp") => Some("image/webp"),
+            Some("gif") => Some("image/gif"),
+            _ => None,
+        };
+        let to_b64_url = |mime: &str, data: &[u8]| -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(mime.len() + 14 + data.len().div_ceil(3) * 4);
+            out.push_str("data:");
+            out.push_str(mime);
+            out.push_str(";base64,");
+            for chunk in data.chunks(3) {
+                let n = ((chunk[0] as u32) << 16)
+                    | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+                    | (*chunk.get(2).unwrap_or(&0) as u32);
+                out.push(TBL[((n >> 18) & 63) as usize] as char);
+                out.push(TBL[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TBL[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TBL[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let (local_image, remote_image) = if let Some(mime) = img_mime
+            && !text_preview
+            && local_size <= MAX_IMG
+            && remote_size.is_some_and(|s| s <= MAX_IMG)
+        {
+            let loc = std::fs::File::open(&local_real).ok().and_then(|f| {
+                let mut buf = Vec::new();
+                f.take(MAX_IMG + 1).read_to_end(&mut buf).ok()?;
+                (buf.len() as u64 <= MAX_IMG).then(|| to_b64_url(mime, &buf))
+            });
+            let rem = if loc.is_some() {
+                let mut get_cmd = executable()?;
+                get_cmd.args(["get", &host, "--", &rel, "-"]);
+                run_bounded_bytes(get_cmd, Duration::from_secs(15), MAX_IMG + 1)
+                    .ok()
+                    .and_then(|(ok, raw, _)| {
+                        (ok && raw.len() as u64 <= MAX_IMG).then(|| to_b64_url(mime, &raw))
+                    })
+            } else {
+                None
+            };
+            if loc.is_some() && rem.is_some() {
+                (loc, rem)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let image_preview = local_image.is_some() && remote_image.is_some();
+        Ok(json!({
+            "path": rel,
+            "local_size": local_size,
+            "local_modified": local_modified,
+            "remote_size": remote_size,
+            "remote_modified": remote_modified,
+            "text_preview": text_preview,
+            "local_text": if text_preview { local_text } else { None },
+            "remote_text": if text_preview { remote_text } else { None },
+            "image_preview": image_preview,
+            "local_image": local_image,
+            "remote_image": remote_image,
+        }))
+    })
+    .await
+    .map_err(error)?
+}
+/// Whether this computer has a key for the share, as `jalantol key status`
+/// says it (with its fingerprint, never the key).
+#[tauri::command]
+async fn sync_key_status(state: tauri::State<'_, Shared>, host: String) -> Result<String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "check a stored key")?;
+        let options = SyncOptions {
+            host,
+            folder: PathBuf::new(),
+            mode: String::new(),
+            delete: false,
+            replace: false,
+            max_change: default_max_change(),
+            interval: default_interval(),
+            exclude_junk: false,
+            limit_mb_s: None,
+        };
+        let host = options.host()?;
+        let mut cmd = executable()?;
+        cmd.args(["key", "status", &host]);
+        let out = run_bounded(cmd, Duration::from_secs(15))?;
+        let text = if out.ok { &out.out } else { &out.err };
+        Ok(redact(
+            text.lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("Error: "),
+        ))
+    })
+    .await
+    .map_err(error)?
+}
+/// Checks a share's key against it and keeps it in this computer's
+/// credential store, for this page and for scheduled syncs.
+#[tauri::command]
+async fn save_sync_key(
+    state: tauri::State<'_, Shared>,
+    host: String,
+    key: String,
+) -> Result<String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "save a key")?;
+        let options = SyncOptions {
+            host,
+            folder: PathBuf::new(),
+            mode: String::new(),
+            delete: false,
+            replace: false,
+            max_change: default_max_change(),
+            interval: default_interval(),
+            exclude_junk: false,
+            limit_mb_s: None,
+        };
+        let host = options.host()?;
+        let key = key.trim().to_owned();
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            return Err("Paste the access key the share shows.".into());
+        }
+        let mut cmd = executable()?;
+        cmd.args(["key", "save", &host]);
+        let _busy = claim(&shared, "key check", false)?;
+        let result = run_capture(&shared, cmd, Some(key), Duration::from_secs(60))?;
+        if !result.ok {
+            return Err(result.failure("The key could not be checked or saved."));
+        }
+        Ok(result.out.lines().next().unwrap_or("Key saved.").to_owned())
+    })
+    .await
+    .map_err(error)?
+}
+/// Turns the hourly background sync of these options on or off, or reads
+/// its state (`action` "on", "off" or "status").
+#[tauri::command]
+async fn sync_schedule(
+    state: tauri::State<'_, Shared>,
+    options: SyncOptions,
+    action: String,
+) -> Result<String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "change the schedule")?;
+        let mut cmd = executable()?;
+        // The scheduled run adds its own logging and time limit.
+        cmd.args(options.args()?);
+        match action.as_str() {
+            "on" => cmd.args(["--schedule", options.schedule_interval()?]),
+            "off" => cmd.arg("--unschedule"),
+            "status" => cmd.arg("--schedule-status"),
+            _ => return Err("Unknown schedule action.".into()),
+        };
+        let out = run_bounded(cmd, Duration::from_secs(30))?;
+        if !out.ok {
+            return Err(out.failure("The schedule could not be changed."));
+        }
+        if action != "status"
+            && let Ok(path) = sync_settings()
+        {
+            let _ = save(&path, &serde_json::to_vec(&options).unwrap_or_default());
+        }
+        Ok(out.out.trim().to_owned())
+    })
+    .await
+    .map_err(error)?
+}
+
+/// The folders this computer syncs on a schedule, however they were set up.
+#[tauri::command]
+async fn synced_folders(state: tauri::State<'_, Shared>) -> Result<Value> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "see the synced folders")?;
+        let mut cmd = executable()?;
+        cmd.args(["schedules", "--json"]);
+        let out = run_bounded(cmd, Duration::from_secs(30))?;
+        if !out.ok {
+            return Err(out.failure("The synced folders could not be read."));
+        }
+        serde_json::from_str(&out.out).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+
+/// Ends one of them. The files on both sides stay as they are.
+#[tauri::command]
+async fn stop_synced(state: tauri::State<'_, Shared>, host: String, folder: String) -> Result<()> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "change the schedule")?;
+        let mut cmd = executable()?;
+        cmd.args(["sync", "--unschedule", "--", &host, &folder]);
+        let out = run_bounded(cmd, Duration::from_secs(30))?;
+        if !out.ok {
+            return Err(out.failure("The schedule could not be changed."));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(error)?
+}
+
+/// Reads the last lines of the scheduled sync's log file for these options.
+#[tauri::command]
+async fn sync_log(state: tauri::State<'_, Shared>, options: SyncOptions) -> Result<String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "view the sync log")?;
+        let mut cmd = executable()?;
+        cmd.args(options.args()?).arg("--schedule-status");
+        let out = run_bounded(cmd, Duration::from_secs(15))?;
+        let log_path = out
+            .out
+            .lines()
+            .find_map(|l| l.strip_prefix("Log: "))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or("No scheduled sync log found for this share and folder.")?;
+        let mut f = std::fs::File::open(log_path)
+            .map_err(|_| "No sync log entries yet. Wait for the first scheduled run.")?;
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let skip = len.saturating_sub(65_536);
+        if skip > 0 {
+            use std::io::{Seek, SeekFrom};
+            let _ = f.seek(SeekFrom::Start(skip));
+        }
+        let mut raw = Vec::with_capacity((len - skip).min(65_536) as usize);
+        let _ = f.take(65_536).read_to_end(&mut raw);
+        let content = String::from_utf8_lossy(&raw);
+        let lines: Vec<String> = content.lines().map(redact).collect();
+        let start = lines.len().saturating_sub(100);
+        Ok(lines[start..].join("\n"))
+    })
+    .await
+    .map_err(error)?
+}
+
+/// Lists files currently in FOLDER's `.jalantol-trash`.
+#[tauri::command]
+async fn sync_trash_list(state: tauri::State<'_, Shared>, folder: PathBuf) -> Result<String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "check trash")?;
+        if !folder.is_absolute() || !folder.is_dir() {
+            return Err("Choose an existing local folder.".into());
+        }
+        let mut cmd = executable()?;
+        cmd.args(["trash", "list"]).arg(&folder);
+        let out = run_bounded(cmd, Duration::from_secs(30))?;
+        if !out.ok {
+            return Err(out.failure("Could not list .jalantol-trash."));
+        }
+        Ok(out.out.trim().to_owned())
+    })
+    .await
+    .map_err(error)?
+}
+
+/// Restores one deleted file or an entire day (`day = YYYY-MM-DD`) from
+/// FOLDER's `.jalantol-trash`.
+#[tauri::command]
+async fn sync_trash_restore(
+    state: tauri::State<'_, Shared>,
+    folder: PathBuf,
+    path: Option<String>,
+    day: Option<String>,
+) -> Result<String> {
+    let shared = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        unlocked(&shared, "restore from trash")?;
+        if !folder.is_absolute() || !folder.is_dir() {
+            return Err("Choose an existing local folder.".into());
+        }
+        let mut cmd = executable()?;
+        cmd.args(["trash", "restore"]).arg(&folder);
+        if let Some(d) = day {
+            let d = d.trim();
+            let b = d.as_bytes();
+            if b.len() != 10
+                || b[4] != b'-'
+                || b[7] != b'-'
+                || !b
+                    .iter()
+                    .enumerate()
+                    .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+            {
+                return Err("Choose a valid trash day (YYYY-MM-DD).".into());
+            }
+            cmd.args(["--day", d]);
+        } else if let Some(p) = path {
+            let p = p.trim();
+            if p.is_empty() || p.chars().any(char::is_control) {
+                return Err("Choose a file path to restore.".into());
+            }
+            cmd.arg("--").arg(p);
+        } else {
+            return Err("Choose a file path or trash day to restore.".into());
+        }
+        let out = run_bounded(cmd, Duration::from_secs(60))?;
+        if !out.ok {
+            return Err(out.failure("Could not restore from .jalantol-trash."));
+        }
+        Ok(out.out.trim().to_owned())
+    })
+    .await
+    .map_err(error)?
+}
+
+/// Pauses supervision, compacts & verifies the device catalog offline, and restarts the agent.
+#[tauri::command]
+async fn compact_catalog(state: tauri::State<'_, Shared>, device: String) -> Result<String> {
+    unlocked(state.inner(), "compact the Drive catalog")?;
+    let dev = device.trim().to_owned();
+    if dev.is_empty() || !valid_device_name(&dev) {
+        return Err("Invalid device name.".into());
+    }
+    let shared = state.inner().clone();
+    let busy = claim(&shared, "catalog compaction", false)?;
+    let was_running = {
+        let mut s = shared.lock().unwrap();
+        let cfg = s.config.clone();
+        let running = s.running.take();
+        (running, cfg)
+    };
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        let (running, cfg) = was_running;
+        if let Some(mut r) = running {
+            r.stop(STOP_GRACE);
+        }
+        let mut cmd = agent()?;
+        cmd.args(["vacuum", "--device", &dev]);
+        let res = run_capture(&shared, cmd, None, Duration::from_secs(1800));
+        if let Some(cfg) = cfg {
+            let _ = launch(&shared, cfg, false);
+        }
+        res
+    })
+    .await
+    .map_err(error)??;
+    if !out.ok {
+        return Err(out.failure("Could not compact the catalog."));
+    }
+    Ok(out.out.trim().to_owned())
+}
+
+/// Returns free disk space (bytes) on the volume containing `path`, or None if unavailable.
+#[tauri::command]
+async fn disk_free(state: tauri::State<'_, Shared>, path: PathBuf) -> Result<Option<u64>> {
+    unlocked(state.inner(), "check disk space")?;
+    if !path.is_absolute() || !path.is_dir() {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            let mut cmd = clean_command("powershell.exe");
+            cmd.env("JT_PATH", &path)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$r=[IO.Path]::GetPathRoot($env:JT_PATH);if($r){[IO.DriveInfo]::new($r).AvailableFreeSpace}",
+                ]);
+            run_bounded(cmd, Duration::from_secs(4))
+                .ok()
+                .filter(|o| o.ok)
+                .and_then(|o| o.out.trim().parse::<u64>().ok())
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = clean_command("df");
+            cmd.args(["-Pk", "--"]).arg(&path);
+            run_bounded(cmd, Duration::from_secs(4))
+                .ok()
+                .filter(|o| o.ok)
+                .and_then(|o| {
+                    o.out
+                        .lines()
+                        .nth(1)
+                        .and_then(|l| l.split_whitespace().nth(3))
+                        .and_then(|kb| kb.parse::<u64>().ok())
+                        .map(|kb| kb.saturating_mul(1024))
+                })
+        }
+    })
+    .await
+    .map_err(error)
+}
+
+/// Lists Drive backup runs for a device directly from Google Drive (no recovery kit needed).
+#[tauri::command]
+async fn drive_timeline(state: tauri::State<'_, Shared>, device: String) -> Result<String> {
+    unlocked(state.inner(), "inspect Drive backup timeline")?;
+    let dev = device.trim().to_owned();
+    if dev.is_empty() || !valid_device_name(&dev) {
+        return Err("Enter a valid device name.".into());
+    }
+    let shared = state.inner().clone();
+    let busy = claim(&shared, "Drive timeline", false)?;
+    let mut cmd = agent()?;
+    cmd.args(["restore-drive", "--device", &dev, "--timeline"]);
+    let o = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        run_capture(&shared, cmd, None, Duration::from_secs(600))
+    })
+    .await
+    .map_err(error)??;
+    if !o.ok {
+        return Err(o.failure("Could not read backup runs from Google Drive."));
+    }
+    Ok(o.out.trim().to_owned())
+}
+
+/// Restores backups directly from Google Drive without a `.jtkit` file.
+#[tauri::command]
+async fn restore_from_drive(
+    state: tauri::State<'_, Shared>,
+    device: String,
+    into: PathBuf,
+    before: Option<String>,
+    backup: String,
+    resume_folder: Option<PathBuf>,
+) -> Result<Value> {
+    unlocked(state.inner(), "restore directly from Google Drive")?;
+    let dev = device.trim().to_owned();
+    if dev.is_empty() || !valid_device_name(&dev) {
+        return Err("Enter a valid device name.".into());
+    }
+    if !into.is_absolute() || !into.is_dir() {
+        return Err("Choose an existing destination folder.".into());
+    }
+    let clean_before = before
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(b) = &clean_before
+        && (b.starts_with('-') || b.chars().any(char::is_control))
+    {
+        return Err(
+            "Enter a valid timestamp for --before (e.g. 2026-12-28T10:00:00+07:00).".into(),
+        );
+    }
+    let (output, resuming) = if let Some(prev) = resume_folder {
+        if !prev.is_absolute() || !prev.is_dir() || prev.parent() != Some(into.as_path()) {
+            return Err("Could not find the interrupted restore folder to resume.".into());
+        }
+        (prev, true)
+    } else {
+        let out = (1..1000)
+            .map(|n| {
+                into.join(if n == 1 {
+                    format!("Restored from Drive ({dev})")
+                } else {
+                    format!("Restored from Drive ({dev}) ({n})")
+                })
+            })
+            .find(|p| !p.exists())
+            .ok_or("Too many restored folders here")?;
+        (out, false)
+    };
+    let shared = state.inner().clone();
+    let busy = claim(&shared, "restore", false)?;
+    shared.lock().unwrap().cancelled = false;
+    let mut cmd = agent()?;
+    cmd.args(["restore-drive", "--device", &dev]).arg(&output);
+    if let Some(b) = &clean_before {
+        cmd.arg(format!("--before={b}"));
+    }
+    if resuming {
+        cmd.arg("--resume");
+    }
+    if !backup.trim().is_empty() {
+        cmd.env("JALANTOL_BACKUP_KEY", backup.trim());
+    }
+    let o = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        run_capture(&shared, cmd, None, Duration::from_secs(48 * 3600))
+    })
+    .await
+    .map_err(error)??;
+    if std::mem::take(&mut state.lock().unwrap().cancelled) {
+        if output.is_dir() {
+            sweep_staging(&output);
+            reveal(&output);
+        }
+        return Err(format!(
+            "Restore stopped. Files restored so far are in {}.",
+            output.display()
+        ));
+    }
+    if !o.ok {
+        let msg = o.failure(
+            "Direct Drive restore failed. Check the device name, key, and Google sign-in.",
+        );
+        if output.is_dir() {
+            sweep_staging(&output);
+            return Err(format!("{msg} Partial files are in {}.", output.display()));
+        }
+        return Err(msg);
+    }
+    reveal(&output);
+    Ok(json!({"folder": output, "summary": o.out.trim()}))
+}
+
+/// Verifies whether a pasted (or stored) backup key matches this computer's encrypted backups.
+#[tauri::command]
+async fn test_backup_key(state: tauri::State<'_, Shared>, key: String) -> Result<String> {
+    unlocked(state.inner(), "verify a backup key")?;
+    let clean = key.trim().to_owned();
+    let mut cmd = agent()?;
+    cmd.args(["keys", "status"]);
+    if !clean.is_empty() {
+        cmd.env("JALANTOL_BACKUP_KEY", &clean);
+    }
+    let o = tauri::async_runtime::spawn_blocking(move || run_bounded(cmd, Duration::from_secs(15)))
+        .await
+        .map_err(error)??;
+    if !o.ok {
+        return Err(o.failure("Could not verify the backup key."));
+    }
+    let lines: Vec<&str> = o
+        .out
+        .lines()
+        .filter(|l| l.contains("Backup key") || l.contains("backups use"))
+        .collect();
+    if lines.is_empty() {
+        Ok("No encrypted backups recorded on this computer yet.".into())
+    } else {
+        Ok(lines.join("\n"))
+    }
+}
+
+/// Opens an allowlisted Google Cloud / Google Drive help link in the default browser.
+#[tauri::command]
+fn open_external(state: tauri::State<'_, Shared>, url: String) -> Result<()> {
+    unlocked(state.inner(), "open external links")?;
+    let allowed = url == "https://console.cloud.google.com"
+        || url.starts_with("https://console.cloud.google.com/")
+        || url.starts_with("https://drive.google.com/");
+    if !allowed
+        || url.len() > 512
+        || url
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | ' ' | '^' | '|' | '<' | '>'))
+    {
+        return Err("Only Google Cloud and Google Drive links can be opened here.".into());
+    }
+    let mut cmd = if cfg!(windows) {
+        let mut c = clean_command("rundll32");
+        c.args(["url.dll,FileProtocolHandler", &url]);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = clean_command("open");
+        c.arg(&url);
+        c
+    } else {
+        let mut c = clean_command("xdg-open");
+        c.arg(&url);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(reap)
+        .map_err(error)
+}
+
 /// Opens the running share in the default browser. Only that address, never
 /// one from the page.
 #[tauri::command]
 fn open_share(state: tauri::State<Shared>) -> Result<()> {
     let url = {
         let mut s = state.lock().unwrap();
-        if s.lock_now() {
+        if s.lock_now() || s.key_hidden {
             return Err("Jalantol is locked. Unlock it first.".into());
         }
         s.share
@@ -1754,15 +4073,15 @@ fn open_share(state: tauri::State<Shared>) -> Result<()> {
         return Err("Unexpected share address.".into());
     }
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("rundll32");
+        let mut c = clean_command("rundll32");
         c.args(["url.dll,FileProtocolHandler", &url]);
         c
     } else if cfg!(target_os = "macos") {
-        let mut c = Command::new("open");
+        let mut c = clean_command("open");
         c.arg(&url);
         c
     } else {
-        let mut c = Command::new("xdg-open");
+        let mut c = clean_command("xdg-open");
         c.arg(&url);
         c
     };
@@ -1770,7 +4089,7 @@ fn open_share(state: tauri::State<Shared>) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(drop)
+        .map(reap)
         .map_err(error)
 }
 
@@ -1791,6 +4110,7 @@ fn hidden(handle: &tauri::AppHandle) -> bool {
 /// window closed, and offers to stop it.
 fn share_item(item: &MenuItem<tauri::Wry>, s: &Supervisor) {
     let (text, enabled) = match &s.share {
+        Some(_) if s.locked => ("Sharing a folder (locked)".into(), false),
         Some(r) => (r.label(), true),
         None if s.share_starting => ("Starting share…".into(), false),
         None => ("Not sharing a folder".into(), false),
@@ -1800,16 +4120,80 @@ fn share_item(item: &MenuItem<tauri::Wry>, s: &Supervisor) {
     }
     let _ = item.set_enabled(enabled);
 }
+/// Counts active Drive alerts (held uploads, Drive health/OAuth errors,
+/// outside deletions/invalid copies, and failing schedules) from an
+/// `op: "status"` payload so the system tray surfaces them even when the
+/// dashboard window is closed.
+fn drive_alerts(v: &Value) -> usize {
+    let info = &v["info"];
+    let held = info["held"].as_array().map_or(0, Vec::len);
+    let health = usize::from(!info["health"].as_str().unwrap_or_default().is_empty());
+    let damaged = usize::from(
+        info["trashed"].as_u64().unwrap_or(0) > 0
+            || info["deleted"].as_u64().unwrap_or(0) > 0
+            || info["invalid"].as_u64().unwrap_or(0) > 0,
+    );
+    let held_list = info["held"].as_array();
+    let failing = v["schedules"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter(|s| {
+                    !s["error"].as_str().unwrap_or_default().is_empty()
+                        && !held_list.is_some_and(|h| {
+                            h.iter()
+                                .any(|x| x["source"] == s["source"] && x["dest"] == s["dest"])
+                        })
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    held + health + damaged + failing
+}
+
+struct TrayItems {
+    open: MenuItem<tauri::Wry>,
+    label: MenuItem<tauri::Wry>,
+    backup_now: MenuItem<tauri::Wry>,
+    pause_drive: MenuItem<tauri::Wry>,
+    drain_drive: MenuItem<tauri::Wry>,
+    open_restore: MenuItem<tauri::Wry>,
+    reconnect_drive: MenuItem<tauri::Wry>,
+    share: MenuItem<tauri::Wry>,
+}
+
 fn monitor(
     app: tauri::AppHandle,
     state: Shared,
-    label: MenuItem<tauri::Wry>,
-    share: MenuItem<tauri::Wry>,
+    tray: Option<tauri::tray::TrayIcon<tauri::Wry>>,
+    items: TrayItems,
 ) {
+    let TrayItems {
+        open,
+        label,
+        backup_now,
+        pause_drive,
+        drain_drive,
+        open_restore,
+        reconnect_drive,
+        share,
+    } = items;
     let mut probed: Option<Instant> = None;
+    let mut idle_backoff = false;
+    let mut last_tip = String::from("Jalantol Drive");
+    let mut last_summary = Value::Null;
+    let mut set_tip = |tip: &str| {
+        if last_tip != tip {
+            if let Some(t) = &tray {
+                let _ = t.set_tooltip(Some(tip));
+            }
+            last_tip.clear();
+            last_tip.push_str(tip);
+        }
+    };
     loop {
         thread::sleep(POLL);
-        let (restart, probe) = {
+        let (restart, probe, pushed, has_restore) = {
             let mut s = state.lock().unwrap();
             if s.quitting {
                 return;
@@ -1860,31 +4244,152 @@ fn monitor(
                 .as_ref()
                 .zip(s.config.as_ref())
                 .map(|(r, c)| (r.port, r.owner.clone(), c.device.clone()));
-            (restart, probe)
+            let has_restore = !s.locked && s.config.as_ref().is_some_and(|c| c.restore.is_dir());
+            let summary = summary_json(&mut s);
+            let pushed = if summary != last_summary {
+                last_summary = summary.clone();
+                Some(summary)
+            } else {
+                None
+            };
+            (restart, probe, pushed, has_restore)
         };
+        let _ = open_restore.set_enabled(has_restore);
+        if let Some(payload) = pushed {
+            let _ = app.emit("jalantol:status", payload);
+            idle_backoff = false;
+        }
         if let Some(cfg) = restart {
             let _ = label.set_text("Restarting agent…");
             let _ = launch(&state, cfg, false);
             continue;
         }
         if let Some((port, key, device)) = probe {
-            // The tray label is the only reader while the window is hidden.
-            if hidden(&app) && probed.is_some_and(|t| t.elapsed() < HIDDEN_POLL) {
+            // Adaptive polling: poll every 4 s when active, 15 s when idle, 30 s when hidden.
+            let min_gap = if hidden(&app) {
+                HIDDEN_POLL
+            } else if idle_backoff {
+                Duration::from_secs(15)
+            } else {
+                Duration::ZERO
+            };
+            if !min_gap.is_zero() && probed.is_some_and(|t| t.elapsed() < min_gap) {
                 continue;
             }
             probed = Some(Instant::now());
-            let body = json!({"op":"status","device":device});
-            let msg = match request(port, &key, &body, Duration::from_secs(5)) {
-                Ok(v) => format!(
-                    "{} pending · {:.1} MB left · port {port}",
-                    v["count"].as_u64().unwrap_or(0),
-                    v["info"]["remaining"].as_u64().unwrap_or(0) as f64 / 1e6
-                ),
-                Err(_) => "Checking connection…".into(),
+            let body = json!({"op":"tray_summary","device":device});
+            let res = request(port, &key, &body, Duration::from_secs(5))
+                .and_then(|v| {
+                    if v.get("error").is_some() {
+                        Err("fallback".into())
+                    } else {
+                        Ok(v)
+                    }
+                })
+                .or_else(|_| {
+                    request(
+                        port,
+                        &key,
+                        &json!({"op":"status","device":device}),
+                        Duration::from_secs(5),
+                    )
+                });
+            let set_label = |msg: String| {
+                if label.text().ok().as_deref() != Some(msg.as_str()) {
+                    let _ = label.set_text(msg);
+                }
             };
-            let _ = label.set_text(msg);
+            match res {
+                Ok(v) => {
+                    let alerts = drive_alerts(&v);
+                    let count = v["count"].as_u64().unwrap_or(0);
+                    let uploading = v["uploading"].as_u64().unwrap_or(0);
+                    let paused = v["paused"].as_bool().unwrap_or(false);
+                    let drain = v["drain"].as_bool().unwrap_or(false);
+                    let power = v["power"].as_str().unwrap_or("").trim();
+                    let health = v["info"]["health"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let auth_expired = health.contains("expired")
+                        || health.contains("sign in")
+                        || health.contains("reconnect")
+                        || health.contains("invalid_grant");
+                    idle_backoff = count == 0 && uploading == 0 && alerts == 0;
+                    let mb = v["info"]["remaining"].as_u64().unwrap_or(0) as f64 / 1e6;
+                    let base = if drain {
+                        format!("Pausing after current file · {count} waiting")
+                    } else if paused {
+                        format!("Paused · {count} waiting · port {port}")
+                    } else if !power.is_empty() && count > 0 {
+                        format!("Paused ({power}) · {count} waiting")
+                    } else if uploading > 0 {
+                        format!("Uploading {uploading} · {mb:.1} MB left · port {port}")
+                    } else {
+                        format!("{count} pending · {mb:.1} MB left · port {port}")
+                    };
+                    let msg = if alerts > 0 {
+                        format!(
+                            "{alerts} {} · {base}",
+                            if alerts == 1 { "alert" } else { "alerts" }
+                        )
+                    } else {
+                        base
+                    };
+                    set_label(msg);
+                    let open_text = if alerts > 0 {
+                        format!(
+                            "Open Jalantol ({alerts} {})",
+                            if alerts == 1 { "alert" } else { "alerts" }
+                        )
+                    } else {
+                        "Open Jalantol".into()
+                    };
+                    if open.text().ok().as_deref() != Some(open_text.as_str()) {
+                        let _ = open.set_text(open_text);
+                    }
+                    let tip = if alerts > 0 {
+                        format!(
+                            "Jalantol Drive · {alerts} {}",
+                            if alerts == 1 { "alert" } else { "alerts" }
+                        )
+                    } else if uploading > 0 {
+                        format!("Jalantol Drive · Uploading {uploading} ({mb:.1} MB left)")
+                    } else {
+                        "Jalantol Drive".into()
+                    };
+                    set_tip(&tip);
+                    let pause_text = if paused {
+                        "Resume Drive"
+                    } else {
+                        "Pause Drive 1 hour"
+                    };
+                    if pause_drive.text().ok().as_deref() != Some(pause_text) {
+                        let _ = pause_drive.set_text(pause_text);
+                    }
+                    let _ = pause_drive.set_enabled(true);
+                    let _ = backup_now.set_enabled(!paused);
+                    let _ = drain_drive.set_enabled(!paused && uploading > 0);
+                    let _ = reconnect_drive.set_enabled(auth_expired);
+                }
+                Err(_) => {
+                    // Keep the previous alert badge & tooltip across transient timeouts.
+                    set_label("Checking connection…".into());
+                }
+            }
         } else {
-            let _ = label.set_text("Open setup to connect");
+            idle_backoff = true;
+            if label.text().ok().as_deref() != Some("Open setup to connect") {
+                let _ = label.set_text("Open setup to connect");
+            }
+            if open.text().ok().as_deref() != Some("Open Jalantol") {
+                let _ = open.set_text("Open Jalantol");
+            }
+            let _ = pause_drive.set_enabled(false);
+            let _ = backup_now.set_enabled(false);
+            let _ = drain_drive.set_enabled(false);
+            let _ = reconnect_drive.set_enabled(false);
+            set_tip("Jalantol Drive");
         }
     }
 }
@@ -1894,11 +4399,16 @@ fn shutdown(state: &Shared) {
     let (running, helper, share) = {
         let mut s = state.lock().unwrap();
         s.quitting = true;
-        (s.running.take(), s.helper.take(), s.share.take())
+        (
+            s.running.take(),
+            [s.helper.take(), s.sync.take()],
+            s.share.take(),
+        )
     };
     // The share and the agent each get their grace period at the same time.
     let share = thread::spawn(move || drop(share));
-    if let Some(mut child) = helper {
+    // A stopped sync keeps what it finished; the rest resumes next time.
+    for mut child in helper.into_iter().flatten() {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -1945,7 +4455,7 @@ fn open_send_window(app: tauri::AppHandle, paths: Vec<PathBuf>) {
 /// Shows a page of the main window, from the send window.
 #[tauri::command]
 fn open_page(app: tauri::AppHandle, page: String) -> Result<()> {
-    let known = ["share.html", "index.html", "setup.html"];
+    let known = ["share.html", "index.html", "setup.html", "sync.html"];
     if !known.contains(&page.split('#').next().unwrap_or_default()) {
         return Err("Unknown page.".into());
     }
@@ -1959,8 +4469,40 @@ fn open_page(app: tauri::AppHandle, page: String) -> Result<()> {
     Ok(())
 }
 
+/// Hidden Task Scheduler runner on Windows (`jalantol-desktop.exe --run-hidden
+/// sync ...`): runs `jalantol.exe` with `CREATE_NO_WINDOW` and exits with its
+/// exact exit code so Task Scheduler sees real failures instead of conhost's 0.
+#[cfg(windows)]
+fn run_hidden_agent(args: &[std::ffi::OsString]) -> i32 {
+    if args.first().is_none_or(|a| a != "sync") {
+        return 2;
+    }
+    let Ok(mut cmd) = executable() else {
+        return 1;
+    };
+    let Ok(mut child) = cmd
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return 1;
+    };
+    // Assign to the kill-on-close Job Object so ending the Task Scheduler task
+    // never orphans `jalantol.exe`.
+    job::assign(&child);
+    child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
+}
+
 fn main() {
     desk::no_crash_dumps();
+    #[cfg(windows)]
+    {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if args.get(1).is_some_and(|a| a == "--run-hidden") {
+            std::process::exit(run_hidden_agent(&args[2..]));
+        }
+    }
     // WebKitGTK's DMA-BUF renderer can leave the window blank on NVIDIA's driver
     // ("Failed to create GBM buffer"). An existing setting wins.
     #[cfg(target_os = "linux")]
@@ -1999,9 +4541,12 @@ fn main() {
             startup,
             pick,
             connect_google,
+            reconnect_google,
             recovery_code,
             keys_status,
             store_key,
+            forget_key,
+            tailscale_devices,
             save_kit,
             kit_summary,
             restore_from_kit,
@@ -2014,9 +4559,39 @@ fn main() {
             unlock,
             share_activity,
             share_status,
+            share_stats,
+            check_folder,
+            reveal_path,
+            cli_services,
+            stop_cli_service,
             start_share,
             stop_share,
+            desktop_summary,
+            share_presets,
+            delete_share_preset,
+            sync_presets,
+            delete_sync_preset,
             open_share,
+            open_external,
+            compact_catalog,
+            disk_free,
+            drive_timeline,
+            restore_from_drive,
+            test_backup_key,
+            sync_status,
+            run_sync,
+            cancel_sync,
+            test_sync_link,
+            compare_conflict,
+            keep_both_conflict,
+            sync_key_status,
+            save_sync_key,
+            sync_schedule,
+            sync_log,
+            sync_trash_list,
+            sync_trash_restore,
+            synced_folders,
+            stop_synced,
             open_send_window,
             open_page,
             send::send_selection,
@@ -2042,42 +4617,256 @@ fn main() {
             desk::make_link,
             desk::pick_file,
             desk::open_shared_folder,
-            desk::qr,
             desk::copy_secret
         ])
         .setup(move |app| {
+            // A login item keeps the path the app had when it was turned on,
+            // so after an update moved the app (0.8.4 and earlier ran from
+            // the folder, later ones from Jalantol.app) it would keep starting
+            // the old copy. Point it at this one. Not for development builds.
+            if cfg!(not(debug_assertions)) && app.autolaunch().is_enabled().unwrap_or(false) {
+                let _ = app.autolaunch().enable();
+            }
+            // "Share this folder again when Jalantol starts".
+            resume_share(app.handle().clone(), app.state::<Shared>().inner().clone());
             let show_item = MenuItem::with_id(app, "show", "Open Jalantol", true, None::<&str>)?;
             let files = MenuItem::with_id(app, "send", "Send files…", true, None::<&str>)?;
             let progress =
                 MenuItem::with_id(app, "progress", "Checking connection…", false, None::<&str>)?;
+            let backup_now =
+                MenuItem::with_id(app, "backup_now", "Back up now", false, None::<&str>)?;
+            let pause_drive = MenuItem::with_id(
+                app,
+                "pause_drive",
+                "Pause Drive 1 hour",
+                false,
+                None::<&str>,
+            )?;
+            let drain_drive = MenuItem::with_id(
+                app,
+                "drain_drive",
+                "Pause after current file",
+                false,
+                None::<&str>,
+            )?;
+            let open_restore = MenuItem::with_id(
+                app,
+                "open_restore",
+                "Open restore folder",
+                false,
+                None::<&str>,
+            )?;
+            let reconnect_drive = MenuItem::with_id(
+                app,
+                "reconnect_drive",
+                "Reconnect Google Drive",
+                false,
+                None::<&str>,
+            )?;
             let sharing =
                 MenuItem::with_id(app, "share", "Not sharing a folder", false, None::<&str>)?;
+            let lock_item = MenuItem::with_id(app, "lock", "Lock Jalantol", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit and stop agent", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &files, &progress, &sharing, &quit])?;
-            let tray = TrayIconBuilder::new()
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &show_item,
+                    &files,
+                    &progress,
+                    &backup_now,
+                    &pause_drive,
+                    &drain_drive,
+                    &open_restore,
+                    &reconnect_drive,
+                    &sharing,
+                    &lock_item,
+                    &quit,
+                ],
+            )?;
+            let builder = TrayIconBuilder::new()
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/icon.png"
                 ))?)
                 .menu(&menu)
-                .tooltip("Jalantol Drive")
-                .on_menu_event(|app, event| match event.id().as_ref() {
+                .tooltip("Jalantol Drive");
+            // On Windows/Linux, left-click opens the window and right-click opens the menu;
+            // on macOS keep the native left-click menu-bar behavior.
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show(tray.app_handle());
+                    }
+                });
+            let pause_for_menu = pause_drive.clone();
+            let tray = builder
+                .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => show(app),
                     "send" => open_send(app, vec![]),
+                    "backup_now" => {
+                        let state = app.state::<Shared>().inner().clone();
+                        thread::spawn(move || {
+                            let target = {
+                                let mut s = state.lock().unwrap();
+                                if s.lock_now() {
+                                    return;
+                                }
+                                s.running.as_ref().map(|r| (r.port, r.owner.clone()))
+                            };
+                            if let Some((port, key)) = target {
+                                let _ = request(
+                                    port,
+                                    &key,
+                                    &json!({"op": "trigger_all"}),
+                                    Duration::from_secs(5),
+                                );
+                            }
+                        });
+                    }
+                    "drain_drive" => {
+                        let state = app.state::<Shared>().inner().clone();
+                        let pause_item = pause_for_menu.clone();
+                        thread::spawn(move || {
+                            let target = {
+                                let mut s = state.lock().unwrap();
+                                if s.lock_now() {
+                                    return;
+                                }
+                                s.running.as_ref().map(|r| (r.port, r.owner.clone()))
+                            };
+                            if let Some((port, key)) = target
+                                && request(
+                                    port,
+                                    &key,
+                                    &json!({"op": "tray_pause", "paused": false, "drain": true, "pause_until": 0}),
+                                    Duration::from_secs(5),
+                                )
+                                .is_ok()
+                            {
+                                let _ = pause_item.set_text("Resume Drive");
+                            }
+                        });
+                    }
+                    "open_restore" => {
+                        let state = app.state::<Shared>().inner();
+                        let dir = {
+                            let mut s = state.lock().unwrap();
+                            if s.lock_now() {
+                                None
+                            } else {
+                                s.config.as_ref().map(|c| c.restore.clone())
+                            }
+                        };
+                        if let Some(dir) = dir
+                            && dir.is_dir()
+                        {
+                            reveal(&dir);
+                        }
+                    }
+                    "reconnect_drive" => {
+                        let state = app.state::<Shared>().inner().clone();
+                        let app_handle = app.clone();
+                        thread::spawn(move || {
+                            if state.lock().unwrap().lock_now() {
+                                show(&app_handle);
+                                return;
+                            }
+                            let Ok(busy) = claim(&state, "Google sign-in", false) else {
+                                return;
+                            };
+                            let Ok(mut cmd) = agent() else {
+                                return;
+                            };
+                            cmd.arg("login");
+                            let _busy = busy;
+                            if run_capture(&state, cmd, None, Duration::from_secs(300))
+                                .is_ok_and(|o| o.ok)
+                            {
+                                let target = state
+                                    .lock()
+                                    .unwrap()
+                                    .running
+                                    .as_ref()
+                                    .map(|r| (r.port, r.owner.clone()));
+                                if let Some((port, key)) = target {
+                                    let _ = request(
+                                        port,
+                                        &key,
+                                        &json!({"op": "reconnect"}),
+                                        Duration::from_secs(120),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    "pause_drive" => {
+                        let state = app.state::<Shared>().inner().clone();
+                        let pause_item = pause_for_menu.clone();
+                        thread::spawn(move || {
+                            let target = {
+                                let mut s = state.lock().unwrap();
+                                if s.lock_now() {
+                                    return;
+                                }
+                                s.running.as_ref().map(|r| (r.port, r.owner.clone()))
+                            };
+                            let Some((port, key)) = target else {
+                                return;
+                            };
+                            let currently_paused = pause_item
+                                .text()
+                                .ok()
+                                .is_some_and(|t| t.starts_with("Resume"));
+                            let now_s = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            let body = if currently_paused {
+                                json!({"op": "tray_pause", "paused": false, "pause_until": 0, "drain": false})
+                            } else {
+                                json!({"op": "tray_pause", "paused": true, "pause_until": now_s + 3600, "drain": false})
+                            };
+                            if request(port, &key, &body, Duration::from_secs(5)).is_ok() {
+                                let _ = pause_item.set_text(if currently_paused {
+                                    "Pause Drive 1 hour"
+                                } else {
+                                    "Resume Drive"
+                                });
+                            }
+                        });
+                    }
                     "share" => {
                         let state = app.state::<Shared>().inner().clone();
                         let app = app.clone();
                         // The question and the wait for open transfers both
                         // block, so not on the UI thread.
                         thread::spawn(move || {
-                            let asked = state.lock().unwrap().share.as_ref().map(|r| (r.child.id(), r.name()));
-                            let Some((id, name)) = asked else {
+                            let asked = state
+                                .lock()
+                                .unwrap()
+                                .share
+                                .as_ref()
+                                .map(|r| (r.child.id(), r.name(), r.options.keep));
+                            let Some((id, name, keep)) = asked else {
                                 return;
+                            };
+                            let detail = if keep {
+                                format!(
+                                    "Stop sharing {name}? Everyone using it loses access. Your saved key will be kept for next time."
+                                )
+                            } else {
+                                format!(
+                                    "Stop sharing {name}? Everyone using it loses access, and the next share gets a new key."
+                                )
                             };
                             let stop = app
                                 .dialog()
-                                .message(format!(
-                                    "Stop sharing {name}? Everyone using it loses access, and the next share gets a new key."
-                                ))
+                                .message(detail)
                                 .title("Stop sharing")
                                 .kind(MessageDialogKind::Warning)
                                 .buttons(MessageDialogButtons::OkCancelCustom(
@@ -2097,13 +4886,26 @@ fn main() {
                             }
                         });
                     }
+                    "lock" => {
+                        let state = app.state::<Shared>().inner();
+                        {
+                            let mut s = state.lock().unwrap();
+                            s.locked = true;
+                        }
+                        emit_status(app, state);
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
                 .build(app);
-            if tray.is_ok()
+            let tray_icon = tray.ok();
+            let launched_at_startup = std::env::args().any(|a| a == "--startup");
+            if tray_icon.is_some()
                 && let Some(w) = app.get_webview_window("main")
             {
+                if launched_at_startup {
+                    let _ = w.hide();
+                }
                 let win = w.clone();
                 w.on_window_event(move |e| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = e {
@@ -2130,7 +4932,17 @@ fn main() {
                 }
                 open_send(&handle, paths);
             }
-            thread::spawn(move || monitor(handle, shared, progress, sharing));
+            let items = TrayItems {
+                open: show_item,
+                label: progress,
+                backup_now,
+                pause_drive: pause_drive.clone(),
+                drain_drive,
+                open_restore,
+                reconnect_drive,
+                share: sharing,
+            };
+            thread::spawn(move || monitor(handle, shared, tray_icon, items));
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -2146,6 +4958,18 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn device_names_come_from_the_computer_name() {
+        assert_eq!(device_name("Budis-MacBook-Air", "mac"), "budis-macbook-air");
+        assert_eq!(
+            device_name("DESKTOP-4F2K9QH\n", "windows"),
+            "desktop-4f2k9qh"
+        );
+        assert_eq!(device_name("studio mac.local", "mac"), "studio-mac");
+        assert_eq!(device_name("--", "linux"), "linux");
+        assert_eq!(device_name("", "mac"), "mac");
+        assert_eq!(device_name(&"a".repeat(80), "mac").len(), 32);
+    }
+    #[test]
     fn rejects_nested_folders_and_bad_device_names() {
         let base = std::env::current_dir().unwrap();
         let mut cfg = Config {
@@ -2155,6 +4979,8 @@ mod tests {
             encrypt: false,
             hide_names: false,
             peers: vec![],
+            tls_dir: None,
+            individual_keys: false,
         };
         assert!(cfg.check().is_err());
         cfg.restore = base.join("icons");
@@ -2210,6 +5036,121 @@ mod tests {
         assert_eq!(lines[4], "last");
     }
     #[test]
+    fn sync_options_become_safe_arguments() {
+        // Any existing absolute folder.
+        let folder = std::env::temp_dir().canonicalize().unwrap();
+        let options = |host: &str, mode: &str, delete: bool, replace: bool| SyncOptions {
+            host: host.into(),
+            folder: folder.clone(),
+            mode: mode.into(),
+            delete,
+            replace,
+            max_change: default_max_change(),
+            interval: default_interval(),
+            exclude_junk: false,
+            limit_mb_s: None,
+        };
+        let words = |o: SyncOptions| -> Vec<String> {
+            o.args()
+                .unwrap()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let path = folder.to_string_lossy().into_owned();
+        assert_eq!(
+            words(options("100.64.0.10", "two-way", true, true)),
+            [
+                "sync",
+                "100.64.0.10",
+                &path,
+                "--two-way",
+                "--delete",
+                "--max-change=30"
+            ]
+        );
+        assert_eq!(
+            words(options("kantor-pc:7434", "push", true, false)),
+            ["sync", "kantor-pc:7434", &path, "--push"]
+        );
+        assert_eq!(
+            words(options(" studio ", "get", false, true)),
+            ["sync", "studio", &path, "--replace", "--max-change=30"]
+        );
+        assert_eq!(
+            words(SyncOptions {
+                max_change: Some(50),
+                ..options("studio", "get", false, true)
+            }),
+            ["sync", "studio", &path, "--replace", "--max-change=50"]
+        );
+        assert_eq!(
+            words(SyncOptions {
+                max_change: None,
+                ..options("studio", "get", false, true)
+            }),
+            ["sync", "studio", &path, "--replace"]
+        );
+        assert_eq!(
+            options("studio", "get", false, false)
+                .schedule_interval()
+                .unwrap(),
+            "1h"
+        );
+        assert_eq!(
+            SyncOptions {
+                interval: "15m".into(),
+                ..options("studio", "get", false, false)
+            }
+            .schedule_interval()
+            .unwrap(),
+            "15m"
+        );
+        assert!(
+            SyncOptions {
+                interval: "2m".into(),
+                ..options("studio", "get", false, false)
+            }
+            .schedule_interval()
+            .is_err()
+        );
+        for bad in [
+            "",
+            "-x",
+            "--help",
+            "a b",
+            "host:0",
+            "host:99999",
+            "../etc",
+            "h;rm",
+        ] {
+            assert!(options(bad, "get", false, false).args().is_err(), "{bad}");
+        }
+        assert!(options("h", "mirror", false, false).args().is_err());
+        let relative = SyncOptions {
+            folder: "rel".into(),
+            ..options("h", "get", false, false)
+        };
+        assert!(relative.args().is_err());
+    }
+    #[test]
+    fn a_share_started_at_startup_hides_only_its_key() {
+        let mut s = Supervisor {
+            key_hidden: true,
+            ..Supervisor::default()
+        };
+        assert_eq!(share_state(&mut s)["locked"], true);
+        // The rest of the app (Drive, sync) is not locked.
+        assert!(!s.lock_now());
+        s.key_hidden = false;
+        assert_eq!(share_state(&mut s)["locked"], false);
+    }
+    #[test]
+    fn conflicts_are_read_from_the_sync_output() {
+        let out = "[2026-12-25 10:00:00] Sync started\nGET  a.txt\nCONFLICT  notes/plan  (2).md  (both versions kept)\nCONFLICT  report.txt  (local: 42 B, 2026-12-27 14:00 · remote: 50 B, 2026-12-27 15:00; both versions kept)\nCONFLICT  Foto.jpg  (name differs only by case or Unicode form)\nSync: 0 sent, 1 received, 3 conflicts\n";
+        assert_eq!(conflicts(out), ["notes/plan  (2).md", "report.txt"]);
+    }
+    #[test]
     fn reads_the_share_banner() {
         let mut banner = Banner::default();
         for line in [
@@ -2239,11 +5180,7 @@ mod tests {
         let base = std::env::current_dir().unwrap();
         let share = |folder: PathBuf| ShareOptions {
             folder,
-            write: false,
-            tailscale: false,
-            keep: false,
-            inbox: false,
-            ask: false,
+            ..ShareOptions::default()
         };
         assert!(share(base.join("src")).check().is_ok());
         assert!(share(PathBuf::from("src")).check().is_err(), "relative");
@@ -2296,11 +5233,8 @@ mod tests {
         let _held = TcpListener::bind(("0.0.0.0", SHARE_PORT));
         let options = ShareOptions {
             folder: scratch.0.clone(),
-            write: false,
-            tailscale: false,
             keep: true,
-            inbox: false,
-            ask: false,
+            ..ShareOptions::default()
         };
         let started = start_sharing_with(
             || panic!("a kept share must not start on another port"),
@@ -2327,11 +5261,7 @@ mod tests {
         let log = Log::default();
         let options = ShareOptions {
             folder: folder.clone(),
-            write: false,
-            tailscale: false,
-            keep: false,
-            inbox: false,
-            ask: false,
+            ..ShareOptions::default()
         };
         let sharing = start_sharing_with(|| Ok(Command::new(&agent)), options, &log)
             .unwrap_or_else(|e| panic!("{e}: {:?}", log.lock().unwrap()));
@@ -2397,11 +5327,9 @@ mod tests {
         };
         let options = ShareOptions {
             folder: folder.clone(),
-            write: false,
-            tailscale: false,
-            keep: false,
-            inbox: true,
+            drop_only: true,
             ask: true,
+            ..ShareOptions::default()
         };
         let sharing = start_sharing_with(|| Ok(base()), options, &Log::default()).unwrap();
         let host = sharing.url.replace("http://", "").replace('/', "");
@@ -2451,6 +5379,16 @@ mod tests {
         assert!(!s.lock_now());
         s.last_input = Some(Instant::now() - Duration::from_secs(SHARE_IDLE_SECONDS));
         assert!(s.lock_now());
+        // Wall-clock elapsed time also triggers lock across OS suspend/sleep.
+        let mut slept = Supervisor {
+            last_input: Some(Instant::now()),
+            last_input_wall: Some(
+                std::time::SystemTime::now() - Duration::from_secs(SHARE_IDLE_SECONDS + 5),
+            ),
+            idle_seconds: SHARE_IDLE_SECONDS,
+            ..Default::default()
+        };
+        assert!(slept.lock_now());
         let mut drive = Supervisor {
             idle_seconds: 120,
             ..Default::default()
@@ -2507,5 +5445,263 @@ mod tests {
         assert!(claim(&state, "unlock", false).is_ok());
         state.lock().unwrap().starting = true;
         assert!(claim(&state, "Google sign-in", true).is_err());
+    }
+    #[test]
+    fn tray_counts_drive_alerts_without_double_counting_holds() {
+        assert_eq!(drive_alerts(&json!({"info": {}, "schedules": []})), 0);
+        let held = json!({
+            "info": {
+                "held": [{"source": "", "dest": "Archive"}],
+                "health": "invalid_grant",
+                "trashed": 2,
+                "deleted": 0,
+                "invalid": 2
+            },
+            "schedules": [
+                {"source": "", "dest": "Archive", "error": "Upload of Archive held"},
+                {"source": "Work", "dest": "Work", "error": "disk offline"}
+            ]
+        });
+        // 1 held + 1 health + 1 damaged + 1 unrelated failing schedule = 4
+        assert_eq!(drive_alerts(&held), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_runner_only_allows_sync() {
+        assert_eq!(run_hidden_agent(&[]), 2);
+        assert_eq!(run_hidden_agent(&["serve".into()]), 2);
+    }
+
+    #[test]
+    fn validates_peers_strictly() {
+        assert_eq!(
+            validate_peer("spark=100.64.0.10:7440", "office").unwrap(),
+            "spark"
+        );
+        assert_eq!(
+            validate_peer("mac_pro=[fd7a::1]:7440", "office").unwrap(),
+            "mac_pro"
+        );
+        for bad in [
+            "-evil=100.64.0.10:7440",
+            "=100.64.0.10:7440",
+            "office=100.64.0.10:7440",
+            "mac=100.64.0.10:abc",
+            "mac=100.64.0.10:0",
+            "mac=100.64.0.10:99999",
+            "mac=-host:7440",
+            "mac=http://host:7440",
+            "mac=host:7440=extra",
+            "mac=host",
+        ] {
+            assert!(
+                validate_peer(bad, "office").is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_check_rejects_duplicate_peers_and_bad_tls_dir() {
+        let root = std::env::temp_dir().join(format!("jalantol-cfg-{}", std::process::id()));
+        let src = root.join("src");
+        let res = root.join("restore");
+        let tls = root.join("tls");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&res).unwrap();
+        std::fs::create_dir_all(&tls).unwrap();
+
+        let mut cfg = Config {
+            source: src.clone(),
+            restore: res.clone(),
+            device: "office".into(),
+            peers: vec![
+                "spark=100.64.0.10:7440".into(),
+                "spark=100.64.0.11:7440".into(),
+            ],
+            hide_names: false,
+            encrypt: false,
+            tls_dir: None,
+            individual_keys: false,
+        };
+        assert!(cfg.check().unwrap_err().contains("Duplicate peer"));
+
+        cfg.peers = vec!["spark=100.64.0.10:7440".into()];
+        assert!(cfg.check().is_ok());
+
+        // TLS dir without public.pem/key.pem is rejected.
+        cfg.tls_dir = Some(tls.clone());
+        assert!(cfg.check().unwrap_err().contains("public.pem"));
+
+        std::fs::write(tls.join("public.pem"), "cert").unwrap();
+        std::fs::write(tls.join("key.pem"), "key").unwrap();
+        assert!(cfg.check().is_ok());
+
+        // TLS dir and individual_keys require at least one peer.
+        cfg.peers.clear();
+        assert!(
+            cfg.check()
+                .unwrap_err()
+                .contains("at least one paired agent")
+        );
+        cfg.tls_dir = None;
+        cfg.individual_keys = true;
+        assert!(
+            cfg.check()
+                .unwrap_err()
+                .contains("at least one paired agent")
+        );
+        cfg.individual_keys = false;
+        cfg.peers = vec!["spark=100.64.0.10:7440".into()];
+
+        // TLS dir inside source is rejected.
+        let bad_tls = src.join("tls");
+        std::fs::create_dir_all(&bad_tls).unwrap();
+        std::fs::write(bad_tls.join("public.pem"), "cert").unwrap();
+        std::fs::write(bad_tls.join("key.pem"), "key").unwrap();
+        cfg.tls_dir = Some(bad_tls);
+        assert!(
+            cfg.check()
+                .unwrap_err()
+                .contains("outside backup and restore")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redact_hides_keys_oauth_and_recovery_codes_without_mangling_paths() {
+        let hex64 = "a1b2c3d4".repeat(8);
+        assert_eq!(
+            redact(&format!("Access key: {hex64}")),
+            "Access key: [redacted]"
+        );
+        let grouped = "0000aaaa-1111bbbb-2222cccc-3333dddd-4444eeee-5555ffff-66667777-88889999";
+        assert_eq!(redact(&format!("Code: {grouped}")), "Code: [redacted]");
+        let oauth_access = format!("token={}a0ExampleSyntheticValue", "ya29.");
+        assert_eq!(redact(&oauth_access), "token=[redacted]");
+        let oauth_refresh = format!("refresh={}0gExampleSyntheticRefresh", "1//");
+        assert_eq!(redact(&oauth_refresh), "refresh=[redacted]");
+        let oauth_secret = format!("secret={}ExampleSyntheticSecret123", "GOCSPX-");
+        assert_eq!(redact(&oauth_secret), "secret=[redacted]");
+        assert_eq!(
+            redact("bearer AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+            "bearer [redacted]"
+        );
+        // Normal filesystem paths, UUID folder names, and lowercase folder names stay readable,
+        // while embedded /g/ and /stream/ 48-hex tickets are redacted.
+        let path = r"C:\Users\user\backup-2026-12-26-my-long-folder-name\notes.txt";
+        assert_eq!(redact(path), path);
+        let uuid_path = "/home/user/550e8400-e29b-41d4-a716-446655440000/report.pdf";
+        assert_eq!(redact(uuid_path), uuid_path);
+        let ticket = "a1b2c3d4".repeat(6);
+        assert_eq!(
+            redact(&format!("http://127.0.0.1:7433/g/{ticket}")),
+            "http://127.0.0.1:7433/g/[redacted]"
+        );
+        assert_eq!(
+            redact(&format!("GET /stream/{ticket} HTTP/1.1")),
+            "GET /stream/[redacted] HTTP/1.1"
+        );
+        let unix = "/home/user/projects/2026-release-notes-v2/report.pdf";
+        assert_eq!(redact(unix), unix);
+    }
+
+    #[test]
+    fn keep_args_supports_single_and_bulk_conflicts() {
+        assert_eq!(
+            keep_args("two-way", None, None, None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            keep_args("two-way", Some("local"), Some("notes.md".into()), None).unwrap(),
+            vec!["--keep-local=notes.md"]
+        );
+        assert_eq!(
+            keep_args(
+                "two-way",
+                Some("remote"),
+                None,
+                Some(vec!["a.txt".into(), "dir/b.txt".into()]),
+            )
+            .unwrap(),
+            vec!["--keep-remote=a.txt", "--keep-remote=dir/b.txt"]
+        );
+        assert_eq!(
+            keep_args(
+                "two-way",
+                Some("local"),
+                Some("-drafts/note.txt".into()),
+                None
+            )
+            .unwrap(),
+            vec!["--keep-local=-drafts/note.txt"]
+        );
+        assert!(keep_args("two-way", Some("local"), Some("".into()), None).is_err());
+        assert!(keep_args("two-way", Some("local"), Some("bad\npath".into()), None).is_err());
+        assert!(keep_args("pull", Some("local"), Some("a.txt".into()), None).is_err());
+    }
+
+    #[test]
+    fn plain_path_strips_windows_verbatim_prefix() {
+        assert_eq!(
+            plain_path(Path::new(r"\\?\D:\Projects\notes.md")),
+            PathBuf::from(r"D:\Projects\notes.md")
+        );
+        assert_eq!(
+            plain_path(Path::new(r"\\?\UNC\nas\share\a.txt")),
+            PathBuf::from(r"\\nas\share\a.txt")
+        );
+        assert_eq!(
+            plain_path(Path::new("/home/user/notes.md")),
+            PathBuf::from("/home/user/notes.md")
+        );
+        assert_eq!(
+            explorer_select_arg(Path::new(r"\\?\D:\Day One\notes.md")).unwrap(),
+            std::ffi::OsString::from(r#"/select,"D:\Day One\notes.md""#)
+        );
+        assert!(explorer_select_arg(Path::new(r#"D:\bad"quote\a.txt"#)).is_none());
+    }
+
+    #[test]
+    fn sweep_kit_staging_removes_temp_db_and_sidecars_only() {
+        let dir =
+            std::env::temp_dir().join(format!("jalantol-desktop-kit-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stage = dir.join(".jalantol-kit-Ab12Cd");
+        let wal = dir.join(".jalantol-kit-Ab12Cd-wal");
+        let shm = dir.join(".jalantol-kit-Ab12Cd-shm");
+        let journal = dir.join(".jalantol-kit-Ab12Cd-journal");
+        let keep_user = dir.join("important.jtkit");
+        let keep_other = dir.join(".jalantol-kit-toolong99");
+        for p in [&stage, &wal, &shm, &journal, &keep_user, &keep_other] {
+            std::fs::write(p, "x").unwrap();
+        }
+        sweep_kit_staging(&dir);
+        assert!(!stage.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+        assert!(!journal.exists());
+        assert!(keep_user.exists());
+        assert!(keep_other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlocked_arms_inactivity_timer_for_sync_and_keys() {
+        let shared = Shared::default();
+        assert_eq!(shared.lock().unwrap().idle_seconds, 0);
+        unlocked(&shared, "sync").unwrap();
+        let mut s = shared.lock().unwrap();
+        assert_eq!(s.idle_seconds, SHARE_IDLE_SECONDS);
+        assert!(s.last_input.is_some());
+        assert!(s.last_input_wall.is_some());
+        // Simulate wall-clock sleep past SHARE_IDLE_SECONDS.
+        s.last_input_wall =
+            Some(std::time::SystemTime::now() - Duration::from_secs(SHARE_IDLE_SECONDS + 5));
+        assert!(s.lock_now());
     }
 }

@@ -26,9 +26,15 @@ function prefill() {
 }
 let view = localStorage.jtView || "list",
   logFilter = "",
+  onlyWarnLogs = false,
   onlyFav = false;
-const remembered = (k) => JSON.parse(localStorage.getItem("jt" + k) || "[]");
-const remember = (k, items) => localStorage.setItem("jt" + k, JSON.stringify(items.slice(0, 100)));
+const remembered = (k) => {
+  try { const v = JSON.parse(localStorage.getItem("jt" + k) || "[]"); return Array.isArray(v) ? v : []; }
+  catch { return []; }
+};
+const remember = (k, items) => {
+  try { localStorage.setItem("jt" + k, JSON.stringify(items.slice(0, 100))); } catch {}
+};
 const idFor = (j) => j.device + ":" + j.id;
 const onlineDevices = () => devices.filter((d) => !d.offline);
 const allJobs = (key) => devices.flatMap((d) => (d[key] || []).map((j) => ({ ...j, device: d.device })));
@@ -77,45 +83,87 @@ function appearance() {
 }
 appearance();
 $("collapse").onclick = () => {
-  if (innerWidth < 1100) document.body.classList.toggle("mobileMenu");
-  else {
+  if (innerWidth < 1100) {
+    const open = document.body.classList.toggle("mobileMenu");
+    $("collapse").setAttribute("aria-expanded", String(open));
+  } else {
     localStorage.jtRail = localStorage.jtRail === "1" ? "0" : "1";
     appearance();
   }
 };
+document.addEventListener("click", (e) => {
+  if (!document.body.classList.contains("mobileMenu")) return;
+  if (e.target.closest?.("#menu, #collapse")) return;
+  document.body.classList.remove("mobileMenu");
+  $("collapse")?.setAttribute("aria-expanded", "false");
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && document.body.classList.contains("mobileMenu")) {
+    document.body.classList.remove("mobileMenu");
+    $("collapse")?.setAttribute("aria-expanded", "false");
+  }
+});
 $("options").onclick = settings;
 $("quick").onclick = palette;
 $("bell").onclick = () => {
   logFilter = $("logSearch").value = "";
+  onlyWarnLogs = $("bell").classList.contains("warn");
   go("Activity log");
 };
 // Waits for ms, but never refreshes a hidden page: polling stops while the
 // window is hidden and resumes immediately when it becomes visible again.
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const visible = () =>
-  document.visibilityState !== "hidden"
+const sleep = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+const visible = (signal) =>
+  document.visibilityState !== "hidden" || signal?.aborted
     ? Promise.resolve()
     : new Promise((resolve) => {
-        const check = () => {
-          if (document.visibilityState === "hidden") return;
+        const done = () => {
           document.removeEventListener("visibilitychange", check);
+          signal?.removeEventListener("abort", done);
           resolve();
         };
+        const check = () => {
+          if (document.visibilityState !== "hidden") done();
+        };
         document.addEventListener("visibilitychange", check);
+        signal?.addEventListener("abort", done, { once: true });
       });
-let stream = null;
-addEventListener("pagehide", () => stream?.abort());
+let stream = null, eventsAbort = null, leaving = false;
+addEventListener("pagehide", () => {
+  leaving = true;
+  stream?.abort();
+  eventsAbort?.abort();
+  if (typeof clearThumbnails === "function") clearThumbnails();
+});
+addEventListener("pageshow", () => { leaving = false; });
 async function events() {
+  eventsAbort?.abort();
+  eventsAbort = new AbortController();
+  const sig = eventsAbort.signal;
   if (nativeDrive) {
-    while (owner) {
-      await sleep(4000);
-      await visible();
+    while (owner && !sig.aborted) {
+      await sleep(4000, sig);
+      if (!owner || sig.aborted) return;
+      await visible(sig);
+      if (!owner || sig.aborted) return;
       await refreshSoon();
     }
     return;
   }
   let backoff = 1000;
-  while (owner) {
+  while (owner && !sig.aborted) {
     const controller = new AbortController();
     stream = controller;
     let reader;
@@ -142,12 +190,14 @@ async function events() {
         carry = text.slice(-4);
       }
     } catch (e) {
-      if (controller.signal.aborted && !owner) return;
+      if ((controller.signal.aborted || sig.aborted) && (!owner || leaving)) return;
       report(Error("Dashboard disconnected · Reconnecting…"));
       $("road").classList.add("offline");
-      await sleep(backoff);
+      await sleep(backoff, sig);
+      if (!owner || sig.aborted) return;
       backoff = Math.min(backoff * 2, 30000);
-      await visible();
+      await visible(sig);
+      if (!owner || sig.aborted) return;
       await refreshSoon();
     } finally {
       reader?.cancel().catch(() => {});
@@ -201,7 +251,7 @@ function settingsFields(p) {
     '<label>Appearance on this browser<select id="theme">' +
     options(["system", "light", "dark"], localStorage.jtTheme || "system") +
     '</select></label><div class="settings">' +
-    ["Compact", "Sound"]
+    ["Compact", "Sound", "Speech"]
       .map(
         (x) =>
           '<label><input type="checkbox" id="' +
@@ -209,14 +259,23 @@ function settingsFields(p) {
           '" ' +
           (localStorage["jt" + x] === "1" ? "checked" : "") +
           ">" +
-          x +
-          (x === "Sound" ? " on completion" : " layout") +
+          (x === "Sound"
+            ? "Sound on completion"
+            : x === "Speech"
+              ? "Spoken status announcements (local speech)"
+              : "Compact layout") +
           "</label>",
       )
       .join("") +
+    '<button type="button" class="outline tiny" id="testSound">Test sound</button>' +
     "</div>"
   );
 }
+document.addEventListener("click", (e) => {
+  if (e.target?.id === "testSound") {
+    playTone("complete", true);
+  }
+});
 document.addEventListener("change", (e) => {
   if (e.target.id === "profile" && e.target.selectedIndex) {
     $("speedInput").value = [0, 40, 100, 2][e.target.selectedIndex];
@@ -225,12 +284,12 @@ document.addEventListener("change", (e) => {
   if (e.target.dataset.pick) {
     const k = e.target.dataset.pick;
     e.target.checked ? selected.add(k) : selected.delete(k);
-    $("bulk").textContent = "Selected (" + selected.size + ")";
+    if ($("bulk")) $("bulk").textContent = "Selected (" + selected.size + ")";
   }
 });
 function readSettings() {
   localStorage.jtTheme = $("theme").value;
-  for (const key of ["Compact", "Sound"]) localStorage["jt" + key] = $(key).checked ? "1" : "0";
+  for (const key of ["Compact", "Sound", "Speech"]) localStorage["jt" + key] = $(key)?.checked ? "1" : "0";
   appearance();
   return {
     ...Object.fromEntries(["workers", "readers", "hashers", "gpu", "settle", "archive_days", "keep_models", ...protectionFields.map(([k])=>k)].map((k) => [k, +$(k).value])),
@@ -240,17 +299,12 @@ function readSettings() {
       .filter(Boolean),
   };
 }
+// Delegate chimes and spoken status announcements to shared sound.js.
+function playTone(kind = "complete", force = false) {
+  window.jtSound?.play(kind, "", force);
+}
 function completionSound() {
-  if (localStorage.jtSound !== "1" || !window.AudioContext) return;
-  const ctx = new AudioContext(),
-    tone = ctx.createOscillator(),
-    gain = ctx.createGain();
-  gain.gain.value = 0.04;
-  tone.connect(gain).connect(ctx.destination);
-  tone.frequency.value = 660;
-  tone.start();
-  tone.stop(ctx.currentTime + 0.22);
-  tone.onended = () => ctx.close();
+  window.jtSound?.play("complete", "Jalantol upload queue is complete.");
 }
 function planDetails(r) {
   const p = prefs(),
@@ -297,15 +351,20 @@ function road() {
               : ["parked", "Ready for backup"];
   $("road").className = "hero " + state + (hour < 6 || hour >= 18 ? " night" : "");
   $("roadState").textContent = label;
-  const warnings = devices.filter(
-    (d) =>
-      d.offline ||
-      d.info.invalid ||
-      d.info.health ||
-      d.info.held?.length ||
-      (d.info.latest && Date.now() / 1000 - d.info.latest > 604800),
-  ).length;
+  const certWarnings = (overview.tls_certs || []).filter((c) => c.expired || c.expiring_soon).length;
+  const warnings =
+    devices.filter(
+      (d) =>
+        d.offline ||
+        d.info.invalid ||
+        d.info.health ||
+        d.info.held?.length ||
+        (d.info.latest && Date.now() / 1000 - d.info.latest > 604800),
+    ).length +
+    certWarnings +
+    (overview.peer_status ? 1 : 0);
   $("bell").textContent = "Alerts" + (warnings ? " · " + warnings : "");
+  $("bell").classList.toggle("warn", warnings > 0);
   $("budgetNote").textContent +=
     " " +
     bytes(overview.accounting.ack) +
@@ -409,7 +468,7 @@ function workspace(list) {
     const online=onlineDevices(), issues=online.reduce((n,d)=>n+d.info.invalid,0);
     const health=online.map(d=>{
       const r=d.info.scrub, limits=d.info.limits;
-      return '<div><strong>'+esc(d.device)+'</strong><small>'+esc(r ?
+      return '<div><strong translate="no">'+esc(d.device)+'</strong><small>'+esc(r ?
         date(r.at)+" / "+r.checked+" checked / "+r.bad+" failed / "+bytes(r.bytes)+" verified" :
         "No full scrub recorded")+'</small>'+proven(d)+'<small>'+esc(limits?limits[0]+" workers / up to "+(limits[1]*8)+" MiB buffers / "+limits[2]+" MB/s":"")+'</small></div>';
     }).join("");
@@ -421,7 +480,38 @@ function workspace(list) {
       (prefs().monthly?"":'<small>A monthly test restore keeps this proof fresh without you remembering.</small><div class="tools">'+button("monthly","Turn on monthly test restore")+"</div>")+
       (prefs().autokit?"":'<small>Keep a recovery kit on Drive: exported after new snapshots, at most hourly, and encrypted with the recovery key. A new computer gets it with jalantol drive fetch-kit.</small><div class="tools">'+button("autokit","Keep a recovery kit on Drive")+"</div>")+"</section>");
   }
-  if(tab==="Devices")parts.push(entry("Peer authentication",overview.tls?"Mutual TLS / certificate SHA-256 "+overview.tls:"Pairing keys / mutual TLS not configured"));
+  if (tab === "Devices") {
+    const certs = overview.tls_certs || [];
+    const certWarn = certs.some((c) => c.expired || c.expiring_soon);
+    const certDetail = certs.length
+      ? certs
+          .map((c) => {
+            const fp = (c.fingerprint || "").slice(0, 12);
+            const exp = c.expired
+              ? "EXPIRED"
+              : c.expiring_soon
+                ? "expires " + date(c.expires_at)
+                : "";
+            return c.name + " " + fp + (exp ? " (" + exp + ")" : "");
+          })
+          .join(" · ")
+      : "";
+    const peerParts = [
+      overview.tls
+        ? "Mutual TLS / certificate SHA-256 " + overview.tls
+        : "Pairing keys / mutual TLS not configured",
+      certDetail ? "Trusted certs: " + certDetail : "",
+      overview.peer_status || "",
+    ].filter(Boolean);
+    parts.push(
+      entry(
+        "Peer authentication",
+        peerParts.join(" · "),
+        "",
+        certWarn || overview.peer_status ? "warn" : "",
+      ),
+    );
+  }
   if (["Overview", "Devices", "Recovery"].includes(tab)) {
     devices.forEach((d, i) => {
       const z = d.info || {},
@@ -575,7 +665,10 @@ function workspace(list) {
     });
   }
   if (tab === "Activity log") {
-    tools = button("clear", "Clear view") + button("logs", "Export CSV");
+    tools =
+      button("warnLogs", onlyWarnLogs ? "All logs" : "Warnings only") +
+      button("clear", "Clear view") +
+      button("logs", "Export CSV");
     parts = logEntries(logs());
   }
   patch(toolbar, tools);
@@ -605,12 +698,19 @@ function kitAge(d) {
   return '<small class="' + (!k.at || n ? "warn" : "") + '" title="' + esc(k.file || "") + '">' + esc(text) + "</small>";
 }
 // Waits for the test restore just started on `device` and says how it went.
+const proofSeqByDevice = new Map();
 async function awaitProof(device, since) {
+  const seq = (proofSeqByDevice.get(device) || 0) + 1;
+  proofSeqByDevice.set(device, seq);
   // Every 2 s for two minutes, then every 10 s for up to half an hour: a
   // large file over a slow link still gets its answer.
   for (let i = 0; i < 230; i++) {
-    await new Promise((r) => setTimeout(r, i < 60 ? 2000 : 10000));
-    await refresh().catch(() => {});
+    await sleep(i < 60 ? 2000 : 10000, eventsAbort?.signal);
+    if (eventsAbort?.signal.aborted || proofSeqByDevice.get(device) !== seq || !owner || leaving) return;
+    await visible(eventsAbort?.signal);
+    if (eventsAbort?.signal.aborted || proofSeqByDevice.get(device) !== seq || !owner || leaving) return;
+    await refreshSoon();
+    if (eventsAbort?.signal.aborted || proofSeqByDevice.get(device) !== seq || !owner || leaving) return;
     const x = devices.find((x) => x.device === device),
       p = x?.proven ?? x?.info?.proven;
     if (p?.at >= since && p.test !== false)
@@ -645,46 +745,61 @@ async function downloadKit(file) {
 }
 const logEntries = (items) =>
   items.map((e) =>
-    keyed(e.at + "|" + (e.op || "") + "|" + e.detail, entry(e.op || "Notification", date(e.at) + " · " + e.detail)),
+    keyed(e.key || (e.at + "|" + (e.op || "") + "|" + e.detail), entry(e.op || "Notification", (e._date || date(e.at)) + " · " + e.detail)),
   );
 function logs() {
+  const isWarnText = (op, detail) =>
+    /warn|fail|error|held|invalid|offline|denied|revoked|review|expired|missing|damaged/i.test(
+      (op || "") + " " + (detail || ""),
+    );
   const items = [
     ...notices,
     ...devices.flatMap((d) =>
       d.offline
-        ? [{ at: Date.now() / 1000, op: d.device, detail: d.offline }]
+        ? [{ key: "offline:" + d.device, at: d.info?.checked || Date.now() / 1000, op: d.device, detail: d.offline, warn: true }]
         : [
             ...d.info.events.map((x) => ({ ...x, op: d.device + " · " + x.op })),
             ...(d.info.held || []).map((h) => ({
               op: d.device + " · upload held",
               at: h.at,
               detail: h.reason + " in " + h.dest + (h.source ? " / " + h.source : "") + ". Review it in Backups.",
+              warn: true,
             })),
             ...(d.info.invalid || d.info.health
               ? [
                   {
-                    op: d.device,
-                    at: Date.now() / 1000,
+                    key: "health:" + d.device + ":" + (d.info.health || d.info.invalid),
+                    at: d.info.checked || Date.now() / 1000,
                     detail: d.info.health || d.info.invalid + " Drive copies need review",
+                    warn: true,
+                    op: d.device,
                   },
                 ]
               : []),
           ],
     ),
   ];
-  return items
-    .filter(
-      (e) =>
-        e.at > Number(sessionStorage.jtClear || 0) &&
-        [date(e.at), e.op, e.detail].join(" ").toLowerCase().includes(logFilter.toLowerCase()),
-    )
-    .sort((a, b) => b.at - a.at);
+  const minAt = Number(sessionStorage.jtClear || 0);
+  const q = logFilter.toLowerCase();
+  const out = [];
+  for (const e of items) {
+    if (e.at <= minAt) continue;
+    if (onlyWarnLogs && !e.warn && !isWarnText(e.op, e.detail)) continue;
+    const dStr = date(e.at);
+    if (q && ![dStr, e.op, e.detail].join(" ").toLowerCase().includes(q)) continue;
+    out.push({ ...e, _date: dStr });
+  }
+  return out.sort((a, b) => b.at - a.at);
 }
+let logSearchTimer = null;
 $("logSearch").addEventListener("input", (e) => {
   logFilter = e.target.value;
-  const items = logs();
-  $("number").textContent = items.length;
-  patch($("rows"), logEntries(items).join("") || '<p class="empty">Nothing here yet.</p>');
+  clearTimeout(logSearchTimer);
+  logSearchTimer = setTimeout(() => {
+    const items = logs();
+    $("number").textContent = items.length;
+    patch($("rows"), logEntries(items).join("") || '<p class="empty">Nothing here yet.</p>');
+  }, 120);
 });
 
 // Thumbnails: an LRU of data URLs larger than a page, loaded only for tiles
@@ -725,8 +840,11 @@ const thumbObserver =
     },
     { rootMargin: "300px" },
   );
-const thumbJob = (el) =>
-  allJobs("history").find((j) => idFor(j) === el.dataset.device + ":" + el.dataset.id);
+function thumbJobMap() {
+  const m = new Map();
+  for (const j of allJobs("history")) m.set(idFor(j), j);
+  return m;
+}
 function thumbShow(el, src) {
   const badge = el.querySelector(".badge");
   if (!badge || !el.isConnected) return;
@@ -737,11 +855,14 @@ function thumbShow(el, src) {
   img.dataset.preserve = "1";
   badge.replaceWith(img);
 }
-function thumbPump() {
+function thumbPump(jobMap) {
+  let map = jobMap;
   while (thumbLoading.size < 3 && thumbWanted.length) {
     const el = thumbWanted.shift();
-    const j = el.isConnected && thumbJob(el);
-    if (!j || thumbLoading.has(el)) continue;
+    if (!el.isConnected || thumbLoading.has(el)) continue;
+    if (!map) map = thumbJobMap();
+    const j = map.get(el.dataset.device + ":" + el.dataset.id);
+    if (!j) continue;
     const cached = thumbGet(j.remote);
     if (cached) {
       thumbShow(el, cached);
@@ -761,6 +882,15 @@ function thumbPump() {
       });
   }
 }
+function clearThumbnails() {
+  for (const [, controller] of thumbLoading) controller.abort();
+  thumbLoading.clear();
+  for (const el of thumbObserved) thumbObserver?.unobserve(el);
+  thumbObserved.clear();
+  thumbWanted.length = 0;
+  thumbFailed.clear();
+  cache.clear();
+}
 function thumbnails() {
   // Forget tiles removed by the last render.
   for (const [el, controller] of thumbLoading) if (!el.isConnected) controller.abort();
@@ -770,9 +900,10 @@ function thumbnails() {
       thumbObserved.delete(el);
     }
   for (let i = thumbWanted.length - 1; i >= 0; i--) if (!thumbWanted[i].isConnected) thumbWanted.splice(i, 1);
+  const jobMap = thumbJobMap();
   for (const el of document.querySelectorAll(".tiles [data-id]")) {
     if (!el.querySelector(".badge") || thumbObserved.has(el) || thumbLoading.has(el)) continue;
-    const j = thumbJob(el);
+    const j = jobMap.get(el.dataset.device + ":" + el.dataset.id);
     if (!j || j.size > 524288 || !/\.(jpg|jpeg|webp|png)$/i.test(j.path) || thumbFailed.has(j.remote)) continue;
     const cached = thumbGet(j.remote);
     if (cached) thumbShow(el, cached);
@@ -781,14 +912,16 @@ function thumbnails() {
       thumbObserver.observe(el);
     } else if (!thumbWanted.includes(el)) thumbWanted.push(el);
   }
-  thumbPump();
+  thumbPump(jobMap);
 }
 function download(name, data) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([data], { type: "text/plain" }));
   a.download = name;
+  document.body.append(a);
   a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
 function csv(items) {
   const format = (x) =>
@@ -809,13 +942,15 @@ async function copy(text) {
   else {
     const a = document.createElement("textarea");
     a.value = text;
-    $("form").append(a);
+    a.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+    ($("form") || document.body).append(a);
     a.select();
     const copied = document.execCommand("copy");
     a.remove();
     if (!copied) throw Error("Select the value and copy it manually");
   }
-  $("problem").textContent = "Copied";
+  if ($("dialog")?.open && $("problem")) $("problem").textContent = "Copied";
+  else notify("Copied");
 }
 function restoreDialog(device, id, folder) {
   modal(
@@ -843,7 +978,7 @@ function inspect(device, id) {
   remember("Recent", [key, ...remembered("Recent").filter((x) => x !== key)]);
   modal(
     "File details",
-    '<div class="info"><strong>' +
+    '<div class="info"><strong translate="no">' +
       esc(j.path) +
       "</strong><small>" +
       esc("#" + j.id + " · " + device + " / " + j.dest) +
@@ -890,7 +1025,8 @@ function inspect(device, id) {
       );
     if (op === "open") {
       await guard(e.target, () => api("open", { device, id }));
-      $("problem").textContent = "Opened on " + device;
+      if ($("dialog")?.open && $("problem")) $("problem").textContent = "Opened on " + device;
+      else notify("Opened on " + device);
       return;
     }
     const values = {
@@ -989,7 +1125,7 @@ function rowMenu(row, x, y) {
 function palette() {
   modal(
     "Search Jalantol",
-    '<input id="query" type="search" autocomplete="off" placeholder="Find pages, devices and files"><div id="results"></div>',
+    '<input id="query" type="search" autocomplete="off" placeholder="Find pages, actions, devices and files (↑/↓ Enter)"><div id="results"></div>',
     "Search all history",
     async () => {
       $("search").value = $("query").value;
@@ -998,9 +1134,34 @@ function palette() {
       go("History");
     },
   );
+  const actions = [
+    ["Action · New upload", () => { if (tab === "Schedules") go("Transfers"); $("new").click(); }],
+    ["Action · New schedule", () => { if (tab !== "Schedules") go("Schedules"); $("new").click(); }],
+    ["Action · " + (prefs().paused || prefs().drain ? "Resume all uploads" : "Pause all uploads"), () => $("pause").click()],
+    [
+      "Action · Toggle Dark / Light theme",
+      () => {
+        const cur = localStorage.jtTheme || "system";
+        localStorage.jtTheme = cur === "dark" ? "light" : "dark";
+        appearance();
+        notify("Theme: " + localStorage.jtTheme);
+      },
+    ],
+    [
+      "Action · Dashboard speed test",
+      async () => {
+        const start = performance.now();
+        await api("speed_test");
+        notify((1048.576 / (performance.now() - start)).toFixed(1) + " MB/s · dashboard link only");
+      },
+    ],
+    ["Action · Keyboard shortcuts (?)", () => showShortcuts()],
+    ["Action · Lock dashboard", () => $("reset").click()],
+  ];
   const pages = [...document.querySelectorAll("[data-tab]")].map((b) => [b.textContent, () => b.click()]);
   const recent = remembered("Recent");
   const matches = [
+    ...actions,
     ...pages,
     ...devices.map((d) => [d.device, () => go("Devices")]),
     ...allJobs("history")
@@ -1008,7 +1169,14 @@ function palette() {
       .map((j) => [(recent.includes(idFor(j)) ? "Recent · " : "") + j.path, () => inspect(j.device, j.id)]),
     ...allJobs("jobs").map((j) => [j.path, () => go("Transfers")]),
   ];
+  let activeIdx = -1;
+  const paintActive = () => {
+    const btns = [...$("results").querySelectorAll("button")];
+    btns.forEach((b, i) => b.classList.toggle("active", i === activeIdx));
+    if (activeIdx >= 0 && btns[activeIdx]) btns[activeIdx].scrollIntoView({ block: "nearest" });
+  };
   $("query").oninput = () => {
+    activeIdx = -1;
     $("results").replaceChildren(
       ...matches
         .filter(([s]) => s.toLowerCase().includes($("query").value.toLowerCase()))
@@ -1019,14 +1187,44 @@ function palette() {
           b.textContent = label;
           b.onclick = () => {
             $("dialog").close();
-            fn();
+            Promise.resolve(fn()).catch(report);
           };
           return b;
         }),
     );
   };
+  $("query").onkeydown = (e) => {
+    const btns = [...$("results").querySelectorAll("button")];
+    if (!btns.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      activeIdx = (activeIdx + 1) % btns.length;
+      paintActive();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      activeIdx = activeIdx <= 0 ? btns.length - 1 : activeIdx - 1;
+      paintActive();
+    } else if (e.key === "Enter" && activeIdx >= 0 && btns[activeIdx]) {
+      e.preventDefault();
+      btns[activeIdx].click();
+    }
+  };
   $("query").oninput();
   $("query").focus();
+}
+function showShortcuts() {
+  modal(
+    "Keyboard shortcuts",
+    '<div class="info">' +
+      "<small><code>Ctrl+K</code> or <code>/</code> · Open quick search &amp; command palette</small>" +
+      "<small><code>N</code> · New upload (or New schedule on Schedules)</small>" +
+      "<small><code>,</code> · Open Upload settings</small>" +
+      "<small><code>Right-click</code> · Inspect any file or transfer row</small>" +
+      "<small><code>?</code> · Show this keyboard shortcut list</small>" +
+      "</div>",
+    "Done",
+    () => {},
+  );
 }
 document.addEventListener("keydown", (e) => {
   if (!overview || $("dialog").open) return;
@@ -1037,6 +1235,10 @@ document.addEventListener("keydown", (e) => {
   if (e.target.matches("input,textarea,select")) return;
   if (e.key === "n") $("new").click();
   if (e.key === ",") settings();
+  if (e.key === "?") {
+    e.preventDefault();
+    showShortcuts();
+  }
   if (e.key === "/") {
     e.preventDefault();
     palette();
@@ -1103,6 +1305,7 @@ $("main").addEventListener(
     if (op === "layout") {
       view = view === "list" ? "grid" : "list";
       localStorage.jtView = view;
+      if (view === "list") clearThumbnails();
       // Tiles and list rows differ (thumbnails), so rebuild instead of morphing.
       $("rows").replaceChildren();
       $("rows")._jtHtml = $("rows")._jtSignature = undefined;
@@ -1114,8 +1317,14 @@ $("main").addEventListener(
     }
     if (op === "select") {
       const marks = [...document.querySelectorAll("[data-pick]")];
-      const all = marks.every((x) => x.checked);
-      for (const x of marks) if (x.checked === all) x.click();
+      const all = marks.length > 0 && marks.every((x) => x.checked);
+      for (const x of marks) {
+        const next = !all;
+        x.checked = next;
+        if (next) selected.add(x.dataset.pick);
+        else selected.delete(x.dataset.pick);
+      }
+      if ($("bulk")) $("bulk").textContent = "Selected (" + selected.size + ")";
     }
     if (op === "bulk") bulk();
     if (op === "backups") go("Backups");
@@ -1133,6 +1342,10 @@ $("main").addEventListener(
         })),
       );
     if (op === "logs") csv(logs().map((x) => ({ time: date(x.at), operation: x.op, detail: x.detail })));
+    if (op === "warnLogs") {
+      onlyWarnLogs = !onlyWarnLogs;
+      render();
+    }
     if (op === "clear") {
       sessionStorage.jtClear = Date.now() / 1000;
       render();
@@ -1195,7 +1408,8 @@ $("main").addEventListener(
       );
     if (op === "snapshot") restoreDialog(device, id, true);
     if (op === "allow") {
-      const h = d.info.held[+el.dataset.hold];
+      const h = d?.info?.held?.[+el.dataset.hold];
+      if (!h) return notify("That upload hold is no longer active.");
       return modal(
         "Upload anyway",
         "<p>" +
@@ -1203,8 +1417,8 @@ $("main").addEventListener(
           " · The files as they are now become the newest snapshot. Earlier snapshots stay, so you can still restore from them.</p>",
         "Upload anyway",
         async () => {
-          await api("allow", { device, source: h.source, dest: h.dest });
-          notify("Upload allowed once · " + h.dest + " runs again shortly");
+          const r = await api("allow", { device, source: h.source, dest: h.dest });
+          notify("Upload allowed once · " + h.dest + (r.scheduled ? " runs again shortly" : " · start the upload again within an hour"));
         },
       );
     }
@@ -1221,6 +1435,7 @@ $("main").addEventListener(
         "Compare",
         async () => {
           const delta = await api("diff", { device, id, other: +$("compare").value });
+          if (!$("dialog")?.open || !$("delta")) return true;
           $("delta").innerHTML =
             delta
               .slice(0, 500)

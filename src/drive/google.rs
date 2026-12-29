@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const FIELDS: &str = "id,size,sha256Checksum,trashed,parents,name,appProperties";
@@ -21,7 +21,7 @@ pub enum Ack {
 pub struct Google {
     http: Client,
     creds: Mutex<Option<auth::Credentials>>,
-    token: Mutex<(String, Instant)>,
+    token: Mutex<(zeroize::Zeroizing<String>, Instant, SystemTime)>,
     base: String,
     folders: Mutex<std::collections::HashMap<String, String>>,
     /// Held while a folder missing from the cache is looked up and created, so
@@ -30,6 +30,8 @@ pub struct Google {
     creating: Mutex<()>,
     /// Pre-generated file IDs, so most uploads skip the generateIds round trip.
     ids: Mutex<Vec<String>>,
+    /// Serializes `files/generateIds` refills so concurrent workers never stampede.
+    fetching_ids: Mutex<()>,
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -88,11 +90,16 @@ impl Google {
         Ok(Self {
             http: auth::http()?,
             creds: Mutex::new(Some(creds)),
-            token: Mutex::new((String::new(), Instant::now())),
+            token: Mutex::new((
+                zeroize::Zeroizing::new(String::new()),
+                Instant::now(),
+                SystemTime::UNIX_EPOCH,
+            )),
             base: "https://www.googleapis.com".into(),
             folders: Mutex::default(),
             creating: Mutex::default(),
             ids: Mutex::default(),
+            fetching_ids: Mutex::default(),
         })
     }
     /// A client for a local fake Drive: unit tests, and end-to-end tests of
@@ -102,11 +109,16 @@ impl Google {
         Self {
             http: auth::http().unwrap(),
             creds: Mutex::new(None),
-            token: Mutex::new(("test".into(), Instant::now() + Duration::from_secs(3600))),
+            token: Mutex::new((
+                zeroize::Zeroizing::new("test".into()),
+                Instant::now() + Duration::from_secs(3600),
+                SystemTime::now() + Duration::from_secs(3600),
+            )),
             base,
             folders: Mutex::default(),
             creating: Mutex::default(),
             ids: Mutex::default(),
+            fetching_ids: Mutex::default(),
         }
     }
     /// The fake Drive's address, so a documentation fixture can point the CLI
@@ -131,23 +143,50 @@ impl Google {
         self.forget_folders();
         Ok(())
     }
-    fn request(&self, req: RequestBuilder) -> Result<Response> {
+    fn access_token(&self) -> Result<zeroize::Zeroizing<String>> {
         let mut cache = self.token.lock().unwrap();
-        if Instant::now() >= cache.1 {
-            cache.0 = self
-                .creds
-                .lock()
-                .unwrap()
-                .as_ref()
-                .context("missing account")?
-                .refresh()?;
-            cache.1 = Instant::now() + Duration::from_secs(3200);
+        if cache.0.is_empty() || Instant::now() >= cache.1 || SystemTime::now() >= cache.2 {
+            let creds = self.creds.lock().unwrap();
+            let creds = creds.as_ref().context("missing account")?;
+            cache.0 = zeroize::Zeroizing::new(creds.refresh()?);
+            let ttl = Duration::from_secs(3200);
+            cache.1 = Instant::now() + ttl;
+            cache.2 = SystemTime::now() + ttl;
         }
-        let req = req.bearer_auth(&cache.0);
-        drop(cache);
-        let res = req.send().map_err(io_error)?;
-        if res.status() == StatusCode::UNAUTHORIZED {
-            self.token.lock().unwrap().1 = Instant::now()
+        Ok(cache.0.clone())
+    }
+    fn refresh_after_401(&self, failed_token: &str) -> Result<Option<zeroize::Zeroizing<String>>> {
+        let mut cache = self.token.lock().unwrap();
+        if cache.0.as_str() != failed_token
+            && !cache.0.is_empty()
+            && Instant::now() < cache.1
+            && SystemTime::now() < cache.2
+        {
+            return Ok(Some(cache.0.clone()));
+        }
+        let creds = self.creds.lock().unwrap();
+        let Some(creds) = creds.as_ref() else {
+            return Ok(None);
+        };
+        cache.1 = Instant::now();
+        cache.2 = SystemTime::UNIX_EPOCH;
+        cache.0 = zeroize::Zeroizing::new(creds.refresh()?);
+        let ttl = Duration::from_secs(3200);
+        cache.1 = Instant::now() + ttl;
+        cache.2 = SystemTime::now() + ttl;
+        Ok(Some(cache.0.clone()))
+    }
+    fn request(&self, req: RequestBuilder) -> Result<Response> {
+        let retry_req = req.try_clone();
+        let tok = self.access_token()?;
+        let res = req.bearer_auth(tok.as_str()).send().map_err(io_error)?;
+        if res.status() == StatusCode::UNAUTHORIZED
+            && let Some(tok2) = self.refresh_after_401(tok.as_str())?
+        {
+            if let Some(req2) = retry_req {
+                return req2.bearer_auth(tok2.as_str()).send().map_err(io_error);
+            }
+            bail!("retry: Google access token refreshed");
         }
         Ok(res)
     }
@@ -178,6 +217,10 @@ impl Google {
     }
     /// A fresh Drive file ID. IDs are fetched 32 at a time and handed out in order.
     pub fn id(&self) -> Result<String> {
+        if let Some(id) = self.ids.lock().unwrap().pop() {
+            return Ok(id);
+        }
+        let _fetching = self.fetching_ids.lock().unwrap();
         if let Some(id) = self.ids.lock().unwrap().pop() {
             return Ok(id);
         }
@@ -267,7 +310,11 @@ impl Google {
                 }
             };
             ensure!(valid_id(&id), "bad folder id");
-            self.folders.lock().unwrap().insert(tag, id.clone());
+            let mut folders = self.folders.lock().unwrap();
+            if folders.len() >= 10_000 {
+                folders.clear();
+            }
+            folders.insert(tag, id.clone());
             parent = id;
         }
         Ok(parent)

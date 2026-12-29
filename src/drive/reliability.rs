@@ -4,6 +4,20 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 const MIB: u64 = 1024 * 1024;
 
+/// Recursively removes empty subdirectories and `dir` itself if empty.
+/// Never deletes files and silently ignores non-empty dirs or permission errors.
+fn remove_empty_tree(dir: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty_tree(&e.path());
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
 pub(super) struct Review {
     token: String,
     when: Instant,
@@ -49,6 +63,8 @@ impl Hub {
             p.log_mb * MIB,
             max_pages
         ))?;
+        self.readers
+            .set_cache_kb(-((p.metadata_mb as i64) * 64).max(2048));
         self.runtime
             .idle
             .store(p.idle_minutes * 60, std::sync::atomic::Ordering::Relaxed);
@@ -123,16 +139,21 @@ impl Hub {
             let name = e.file_name();
             let Some(name) = name.to_str() else { continue };
             let tmp = |prefix: &str| {
-                name.strip_prefix(prefix).is_some_and(|tail| {
+                let base = name
+                    .strip_suffix("-wal")
+                    .or_else(|| name.strip_suffix("-shm"))
+                    .or_else(|| name.strip_suffix("-journal"))
+                    .unwrap_or(name);
+                base.strip_prefix(prefix).is_some_and(|tail| {
                     tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
                 })
             };
             let orphan = if let Some((remote, i)) =
                 name.strip_suffix(".part").and_then(|s| s.rsplit_once('-'))
             {
-                google::valid_id(remote)&&i.parse::<u64>().is_ok()&&!self.db().query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.remote')=? AND state IN ('queued','uploading','review'))",[remote],|r|r.get::<_,bool>(0))?
+                google::valid_id(remote)&&i.parse::<u64>().is_ok()&&!self.db().query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE j_remote=? AND state IN ('queued','uploading','review'))",[remote],|r|r.get::<_,bool>(0))?
             } else {
-                (tmp(".plan-") && preview.is_none()) || tmp(".jalantol-")
+                (tmp(".plan-") && preview.is_none()) || tmp(".jalantol-") || tmp(".tmp")
             };
             if orphan {
                 fs::remove_file(e.path())?;
@@ -141,6 +162,104 @@ impl Hub {
         }
         drop(preview);
         drop(_frames);
+        // Sweep orphaned `.tmp*` files left by interrupted Baper receipt writes.
+        if let Ok(entries) = fs::read_dir(self.dir.join("baper")) {
+            for e in entries.flatten() {
+                let Ok(meta) = e.metadata() else { continue };
+                if !meta.is_file()
+                    || meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .unwrap_or_default()
+                        .as_secs()
+                        < p.stale_hours * 3600
+                {
+                    continue;
+                }
+                if e.file_name().to_str().is_some_and(|n| {
+                    n.strip_prefix(".tmp").is_some_and(|tail| {
+                        tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                }) && fs::remove_file(e.path()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        // Sweep orphaned `.jalantol-*` staging files in `self.restore` and inside
+        // `restore-*` subdirectories (plus empty stale `restore-test-*` canary trees).
+        let stale_secs = p.stale_hours * 3600;
+        let is_stale_tmp = |meta: &fs::Metadata, name: &std::ffi::OsStr| -> bool {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .unwrap_or_default()
+                    .as_secs()
+                    >= stale_secs
+                && name.to_str().is_some_and(|n| {
+                    let base = n
+                        .strip_suffix("-wal")
+                        .or_else(|| n.strip_suffix("-shm"))
+                        .or_else(|| n.strip_suffix("-journal"))
+                        .unwrap_or(n);
+                    base.strip_prefix(".jalantol-kit-")
+                        .or_else(|| n.strip_prefix(".jalantol-"))
+                        .is_some_and(|tail| {
+                            tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+                        })
+                })
+        };
+        let mut dirs_to_walk = vec![self.restore.clone()];
+        let mut stale_canaries = Vec::new();
+        let mut depth_guard = 0usize;
+        while let Some(dir) = dirs_to_walk.pop() {
+            depth_guard += 1;
+            if depth_guard > 4096 {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let path = e.path();
+                // Use symlink_metadata so symlinks inside restore are never followed.
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let is_root = dir == self.restore;
+                    let name = e.file_name();
+                    let name_str = name.to_str().unwrap_or("");
+                    if !is_root || name_str.starts_with("restore-") {
+                        dirs_to_walk.push(path.clone());
+                    }
+                    if is_root
+                        && name_str.starts_with("restore-test-")
+                        && meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .unwrap_or_default()
+                            .as_secs()
+                            >= stale_secs
+                    {
+                        stale_canaries.push(path);
+                    }
+                } else if is_stale_tmp(&meta, &e.file_name()) && fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        // Remove emptied stale canary trees after sweeping any stale temp files inside them.
+        for canary in stale_canaries {
+            remove_empty_tree(&canary);
+        }
         self.temp_changed();
         self.compact(p)?;
         Ok(removed)
@@ -150,6 +269,7 @@ impl Hub {
         // Reclaim superseded unpublished scans and abandoned cancellations without touching resumable data.
         db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS discard_scans(id INTEGER PRIMARY KEY); DELETE FROM discard_scans;")?;
         db.execute("INSERT INTO discard_scans SELECT id FROM snapshots s WHERE at<? AND source NOT GLOB 'Baper-*'
+          AND id NOT IN (SELECT id FROM ready_snapshots)
           AND EXISTS(SELECT 1 FROM ready_snapshots n WHERE n.source=s.source AND n.dest=s.dest AND n.id>s.id)
           AND (id IN(SELECT snap FROM unfinished) OR EXISTS(SELECT 1 FROM members JOIN jobs ON jobs.id=job WHERE snap=s.id AND state='cancelled'))
           AND NOT EXISTS(SELECT 1 FROM members JOIN jobs ON jobs.id=job WHERE snap=s.id AND state IN ('review','uploading','queued')) LIMIT 100",
@@ -165,15 +285,56 @@ impl Hub {
         tx.execute_batch("
           DELETE FROM unfinished WHERE snap IN discard_scans;
           DELETE FROM snap_summary WHERE snap IN discard_scans; DELETE FROM snapshots WHERE id IN discard_scans;
-          DELETE FROM jobs WHERE state='cancelled' AND id<(SELECT max(id) FROM jobs) AND json_extract(data,'$.remote')=''
-             AND id NOT IN (SELECT job FROM members) AND id NOT IN(SELECT replacement FROM repairs);
+          DELETE FROM jobs WHERE state='cancelled' AND id<(SELECT max(id) FROM jobs)
+             AND id NOT IN (SELECT job FROM members) AND id NOT IN(SELECT replacement FROM repairs)
+             AND (j_remote='' OR j_remote NOT IN (SELECT remote FROM live_pins));
+          DELETE FROM managed WHERE remote NOT IN (SELECT j_remote FROM jobs WHERE j_remote!='')
+            AND remote NOT IN (SELECT j_marker FROM jobs WHERE j_marker!='')
+            AND remote NOT IN (SELECT remote FROM retired);
           DELETE FROM pinned WHERE expires IS NOT NULL AND expires<CAST(strftime('%s','now') AS INTEGER);
           DELETE FROM hash_cache WHERE checked<CAST(strftime('%s','now') AS INTEGER)-90*86400;
+          DELETE FROM remote_state WHERE remote NOT IN (SELECT j_remote FROM jobs WHERE j_remote!='') AND remote NOT IN (SELECT remote FROM retired);
+          DELETE FROM meta WHERE k LIKE 'guard_allow:%' AND CAST(v AS INTEGER)<CAST(strftime('%s','now') AS INTEGER)-3600;
           ")?;
+        let stale_seen: Vec<String> = {
+            let cutoff_day = now() - 86_400;
+            let cutoff_week = now() - 7 * 86_400;
+            let mut q = tx.prepare("SELECT k,v FROM meta WHERE k LIKE 'guard_seen:%'")?;
+            q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(Result::ok)
+                .filter(|(_, raw)| {
+                    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+                        return true;
+                    };
+                    let any_changed = v["changed"].as_object().is_some_and(|m| {
+                        m.values()
+                            .any(|t| t.as_i64().is_some_and(|x| x > cutoff_day))
+                    });
+                    let any_typed = v["typed"].as_object().is_some_and(|m| {
+                        m.values()
+                            .any(|t| t.as_i64().is_some_and(|x| x > cutoff_week))
+                    });
+                    let any_notes = v["notes"].as_object().is_some_and(|m| {
+                        m.values().any(|folders| {
+                            folders.as_object().is_some_and(|f| {
+                                f.values()
+                                    .any(|t| t.as_i64().is_some_and(|x| x > cutoff_day))
+                            })
+                        })
+                    });
+                    !(any_changed || any_typed || any_notes)
+                })
+                .map(|(k, _)| k)
+                .collect()
+        };
+        for k in stale_seen {
+            tx.execute("DELETE FROM meta WHERE k=?", [k])?;
+        }
         members::collect(&tx)?;
         tx.commit()?;
         db.execute("DELETE FROM events WHERE id IN (SELECT id FROM (SELECT id,sum(length(CAST(detail AS BLOB))+length(op)+64) OVER(ORDER BY id DESC) AS used FROM events) WHERE used>?)",[p.log_mb*MIB])?;
-        db.execute_batch("DELETE FROM tickets WHERE day<date('now','-35 days'); DELETE FROM ledger WHERE day<date('now','-365 days'); DELETE FROM usage WHERE day<date('now','-365 days'); DELETE FROM quota WHERE day<date('now','-365 days'); PRAGMA wal_checkpoint(PASSIVE);")?;
+        db.execute_batch("DELETE FROM outbox WHERE at<CAST(strftime('%s','now') AS INTEGER)-30*86400; DELETE FROM tickets WHERE day<date('now','-35 days'); DELETE FROM ledger WHERE day<date('now','-365 days'); DELETE FROM usage WHERE day<date('now','-365 days'); DELETE FROM quota WHERE day<date('now','-365 days'); PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let _ = db.execute_batch("INSERT INTO history_fts(history_fts) VALUES('optimize');");
         Ok(())
     }
     /// Full catalog check: structure plus SQLCipher's per-page authentication.
@@ -336,9 +497,17 @@ impl Hub {
             .config("scrub_cursor")?
             .and_then(|x| x.parse::<i64>().ok())
             .unwrap_or(0);
-        let rows=self.db().prepare("SELECT id,data FROM jobs j WHERE id>? AND state='done' AND NOT EXISTS(
-            SELECT 1 FROM jobs k WHERE json_extract(k.data,'$.remote')=json_extract(j.data,'$.remote') AND k.state='done' AND k.id<j.id)
-            ORDER BY id LIMIT ?")?.query_map(params![cursor,limit],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = self
+            .db()
+            .prepare(
+                "SELECT id,data FROM jobs j WHERE id>? AND state='done' AND NOT EXISTS(
+            SELECT 1 FROM jobs k WHERE k.j_remote=j.j_remote AND k.state='done' AND k.id<j.id)
+            ORDER BY id LIMIT ?",
+            )?
+            .query_map(params![cursor, limit], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let (mut checked, mut bad, mut bytes) = (0, 0, 0u64);
         for (id, data) in &rows {
             let j: Job = serde_json::from_str(data)?;
@@ -360,12 +529,18 @@ impl Hub {
             let tx = db.transaction()?;
             if good {
                 tx.execute("DELETE FROM damage WHERE remote=?", [&j.remote])?;
-                tx.execute("DELETE FROM invalid WHERE job IN(SELECT id FROM jobs WHERE json_extract(data,'$.remote')=? AND json_extract(data,'$.hash')=?)",params![j.remote,j.hash])?;
+                tx.execute(
+                    "DELETE FROM invalid WHERE job IN(SELECT id FROM jobs WHERE j_remote=? AND j_hash=?)",
+                    params![j.remote, j.hash],
+                )?;
                 bytes += j.total();
             } else {
                 bad += 1;
                 tx.execute("INSERT OR IGNORE INTO damage VALUES(?)", [&j.remote])?;
-                tx.execute("INSERT OR REPLACE INTO invalid SELECT id,'Full recovery check failed' FROM jobs WHERE state IN ('done','restoring') AND json_extract(data,'$.remote')=?",[&j.remote])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO invalid SELECT id,'Full recovery check failed' FROM jobs WHERE state IN ('done','restoring') AND j_remote=?",
+                    [&j.remote],
+                )?;
             }
             tx.execute(
                 "INSERT OR REPLACE INTO meta VALUES('scrub_cursor',?)",
@@ -426,7 +601,7 @@ impl Hub {
         )?;
         tx.execute("DELETE FROM invalid WHERE job=?", [old])?;
         tx.execute("DELETE FROM repairs WHERE old=?", [old])?;
-        tx.execute("DELETE FROM damage WHERE remote=?1 AND NOT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.remote')=?1)",[&previous])?;
+        tx.execute("DELETE FROM damage WHERE remote=?1 AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=?1)",[&previous])?;
         tx.commit()?;
         drop(db);
         // The path now shares the replacement's object: leave a marker so
@@ -511,7 +686,7 @@ impl Hub {
                 continue;
             };
             let mut hash = Sha256::new();
-            if std::io::copy(&mut file, &mut hash)? != j.size
+            if transfer::hash_reader(&mut file, &mut hash)? != j.size
                 || hex::encode(hash.finalize()) != j.hash
                 || self.busy(&j.path, &j.dest)?
             {
@@ -541,6 +716,9 @@ impl Hub {
             tx.commit()?;
             queued += 1;
         }
+        if queued > 0 {
+            self.wake_workers();
+        }
         if rows.len() < 32 {
             self.set("repair_cursor", "0")?;
         }
@@ -559,7 +737,7 @@ fn keep_bucket(set: &mut BTreeSet<String>, key: String, limit: usize) -> bool {
 }
 impl Hub {
     // Keep one newest snapshot in each daily, weekly and monthly bucket per watched tree.
-    fn retention_plan(db: &Connection, p: &Prefs) -> Result<Value> {
+    pub(super) fn retention_plan(db: &Connection, p: &Prefs) -> Result<Value> {
         let mut snapshots = Vec::new();
         let mut versions = Vec::new();
         let mut last = None;
@@ -575,7 +753,7 @@ impl Hub {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
             );
-            if source.starts_with("Baper-") || db.query_row("SELECT EXISTS(SELECT 1 FROM members JOIN jobs ON jobs.id=job WHERE snap=? AND (json_extract(data,'$.path') LIKE 'Baper-%' OR json_extract(data,'$.path') LIKE '%.bapsnap'))",[id],|r|r.get::<_,bool>(0))? {
+            if source.starts_with("Baper-") || db.query_row("SELECT EXISTS(SELECT 1 FROM members JOIN jobs ON jobs.id=job WHERE snap=? AND (j_path LIKE 'Baper-%' OR j_path LIKE '%.bapsnap'))",[id],|r|r.get::<_,bool>(0))? {
                 continue;
             }
             let key = (source.clone(), dest.clone());
@@ -606,10 +784,10 @@ impl Hub {
             .collect();
         let mut q=db.prepare("SELECT id,data,finished FROM jobs j WHERE state='done' AND id NOT IN (SELECT job FROM archived)
             AND id NOT IN (SELECT job FROM invalid) AND id NOT IN(SELECT replacement FROM repairs)
-            AND json_extract(data,'$.remote') NOT IN(SELECT remote FROM live_pins)
-            AND (json_extract(data,'$.original_name') IS NOT NULL OR json_extract(data,'$.remote') IN (SELECT remote FROM managed))
-            AND EXISTS(SELECT 1 FROM jobs n WHERE json_extract(n.data,'$.path')=json_extract(j.data,'$.path')
-            AND json_extract(n.data,'$.dest')=json_extract(j.data,'$.dest') AND n.id>j.id AND n.state='done'
+            AND j_remote NOT IN(SELECT remote FROM live_pins)
+            AND (j_remote IN (SELECT remote FROM managed) OR json_extract(data,'$.original_name') IS NOT NULL)
+            AND EXISTS(SELECT 1 FROM jobs n WHERE n.j_path=j.j_path
+            AND n.j_dest=j.j_dest AND n.id>j.id AND n.state='done'
             AND n.id NOT IN(SELECT job FROM invalid) LIMIT 1 OFFSET ?) ORDER BY id")?;
         let mut rows = q.query([p.keep_versions - 1])?;
         let mut members = db.prepare("SELECT snap FROM members WHERE job=?")?;
@@ -655,21 +833,45 @@ impl Hub {
                     "INSERT OR IGNORE INTO retired VALUES(?,?,?)",
                     params![job.remote, data, now()],
                 )?;
+            } else if !job.marker.is_empty() {
+                // Deduplicated paths own a `.jtref` marker on Drive; retire it so
+                // pruning does not leave permanent orphaned markers behind.
+                let mut marker_job = job.clone();
+                marker_job.remote = job.marker.clone();
+                marker_job.checksum.clear();
+                db.execute(
+                    "INSERT OR IGNORE INTO retired VALUES(?,?,?)",
+                    params![job.marker, serde_json::to_string(&marker_job)?, now()],
+                )?;
             }
             db.execute("DELETE FROM jobs WHERE id=?", [id])?;
             db.execute("UPDATE totals SET n=max(0,n-1),bytes=max(0,bytes-?1),older=max(0,older-?1) WHERE dest=?2",params![job.done,job.dest])?;
         }
+        members::collect(db)?;
         Ok(())
     }
     fn unreferenced(&self, remote: &str) -> Result<bool> {
-        Ok(self.db().query_row("SELECT NOT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.remote')=?1)
-        AND NOT EXISTS(SELECT 1 FROM live_pins WHERE remote=?1) AND EXISTS(SELECT 1 FROM retired WHERE remote=?1)",[remote],|r|r.get(0))?)
+        Ok(self.reader()?.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=?1)
+             AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_marker=?1)
+             AND NOT EXISTS(SELECT 1 FROM live_pins WHERE remote=?1)
+             AND EXISTS(SELECT 1 FROM retired WHERE remote=?1)",
+            [remote],
+            |r| r.get(0),
+        )?)
     }
     fn cloud_plan(&self, apply: bool, approved: &Value) -> Result<Value> {
         let tag = self.catalog_tag()?;
-        let candidates=self.db().prepare("SELECT data FROM retired r WHERE at<=? AND remote NOT IN(SELECT remote FROM live_pins)
-            AND NOT EXISTS(SELECT 1 FROM jobs WHERE json_extract(data,'$.remote')=r.remote) ORDER BY at,remote LIMIT 100")?
-            .query_map([now()-86400],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let candidates = self
+            .reader()?
+            .prepare(
+                "SELECT data FROM retired r WHERE at<=? AND remote NOT IN(SELECT remote FROM live_pins)
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=r.remote)
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_marker=r.remote)
+                 ORDER BY at,remote LIMIT 100",
+            )?
+            .query_map([now() - 86400], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut objects = Vec::new();
         for data in candidates {
             let j: Job = serde_json::from_str(&data)?;
@@ -677,12 +879,38 @@ impl Hub {
                 continue;
             }
             let Some(m) = self.google.meta(&j.remote)? else {
+                // Already deleted externally: retire the zombie row so LIMIT 100 never wedges.
+                self.db()
+                    .execute("DELETE FROM managed WHERE remote=?", [&j.remote])?;
+                self.db()
+                    .execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
                 continue;
             };
-            if m["appProperties"]["catalog"] != tag || !j.same(&m) {
+            if m["trashed"] == true {
+                self.db()
+                    .execute("DELETE FROM managed WHERE remote=?", [&j.remote])?;
+                self.db()
+                    .execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
                 continue;
             }
-            let entry = json!({"path":j.path,"dest":j.dest,"remote":j.remote,"size":j.total(),"checksum":j.checksum});
+            let is_marker = !j.marker.is_empty() && j.remote == j.marker;
+            let matches = m["appProperties"]["catalog"] == tag && (is_marker || j.same(&m));
+            if !matches {
+                // Externally modified or belongs to another catalog: drop from `retired`
+                // without touching Drive so mismatched rows never wedge `LIMIT 100`.
+                self.db()
+                    .execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
+                continue;
+            }
+            let obj_size = if is_marker {
+                m["size"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+            } else {
+                j.total()
+            };
+            let entry = json!({"path":j.path,"dest":j.dest,"remote":j.remote,"size":obj_size,"checksum":j.checksum});
             if apply {
                 if !approved["objects"]
                     .as_array()
@@ -757,15 +985,18 @@ impl Hub {
         };
         let plan = if kind == "retention" {
             let p = self.prefs()?;
-            let mut db = self.db();
-            let tx = db.transaction()?;
-            let actual = Self::retention_plan(&tx, &p)?;
             if apply {
+                let mut db = self.db();
+                let tx = db.transaction()?;
+                let actual = Self::retention_plan(&tx, &p)?;
                 ensure!(actual == approved, "Catalog changed. Review again");
                 Self::prune(&tx, &actual)?;
+                tx.commit()?;
+                actual
+            } else {
+                let db = self.reader()?;
+                Self::retention_plan(&db, &p)?
             }
-            tx.commit()?;
-            actual
         } else {
             ensure!(kind == "cleanup", "Unknown action");
             self.cloud_plan(apply, &approved)?
@@ -783,4 +1014,198 @@ impl Hub {
         });
         Ok(json!({"token":token,"plan":plan}))
     }
+}
+
+/// Preview or apply history pruning (and optional Drive Trash cleanup of retired
+/// objects older than 24h) directly on a device catalog, for headless satellites.
+pub(super) fn retention_cli(
+    dir: &std::path::Path,
+    vault: &[u8; 32],
+    device: &str,
+    apply: bool,
+    trash: bool,
+    google: Option<&google::Google>,
+    json_out: bool,
+) -> Result<String> {
+    ensure!(dir.join("catalog.jtdb").is_file(), "unknown device");
+    let _lock = if apply {
+        let lock = fs::File::create(dir.join("agent.lock"))?;
+        lock.try_lock()
+            .context("stop the running Drive agent before applying retention from the CLI")?;
+        Some(lock)
+    } else {
+        None
+    };
+    let mut db = if apply {
+        let conn = catalog::open(dir, vault)?;
+        catalog::integrity(&conn, true)?;
+        conn
+    } else {
+        catalog::Readers::new(dir, vault).exporter()?
+    };
+    let prefs: Prefs = db
+        .query_row("SELECT v FROM meta WHERE k='prefs'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let plan = Hub::retention_plan(&db, &prefs)?;
+    let snap_count = plan["snapshots"].as_array().map_or(0, Vec::len);
+    let ver_count = plan["versions"].as_array().map_or(0, Vec::len);
+    let ver_bytes: u64 = plan["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["size"].as_u64())
+        .sum();
+    if apply && (snap_count > 0 || ver_count > 0) {
+        let tx = db.transaction()?;
+        Hub::prune(&tx, &plan)?;
+        tx.execute(
+            "INSERT INTO events(at,op,detail) VALUES(?,?,?)",
+            params![
+                now(),
+                "retention",
+                format!("Pruned {snap_count} snapshots and {ver_count} versions from CLI")
+            ],
+        )?;
+        tx.commit()?;
+    }
+    let retired_rows = db
+        .prepare(
+            "SELECT data FROM retired r WHERE at<=? AND remote NOT IN(SELECT remote FROM live_pins)
+             AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_remote=r.remote)
+             AND NOT EXISTS(SELECT 1 FROM jobs WHERE j_marker=r.remote)
+             ORDER BY at,remote LIMIT 100",
+        )?
+        .query_map([now() - 86400], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut trash_objects = Vec::new();
+    let mut trashed = 0usize;
+    if trash {
+        let google = google.context("Google sign-in required for --trash")?;
+        let tag: Option<String> = db
+            .query_row("SELECT v FROM meta WHERE k='catalog_tag'", [], |r| r.get(0))
+            .optional()?;
+        if let Some(tag) = tag {
+            for data in &retired_rows {
+                let j: Job = serde_json::from_str(data)?;
+                let Some(m) = google.meta(&j.remote)? else {
+                    if apply {
+                        db.execute("DELETE FROM managed WHERE remote=?", [&j.remote])?;
+                        db.execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
+                    }
+                    continue;
+                };
+                if m["trashed"] == true {
+                    if apply {
+                        db.execute("DELETE FROM managed WHERE remote=?", [&j.remote])?;
+                        db.execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
+                    }
+                    continue;
+                }
+                let is_marker = !j.marker.is_empty() && j.remote == j.marker;
+                if m["appProperties"]["catalog"] != tag || (!is_marker && !j.same(&m)) {
+                    if apply {
+                        db.execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
+                    }
+                    continue;
+                }
+                let obj_size = if is_marker {
+                    m["size"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                } else {
+                    j.total()
+                };
+                let entry = json!({
+                    "path": j.path,
+                    "dest": j.dest,
+                    "remote": j.remote,
+                    "size": obj_size,
+                    "checksum": j.checksum,
+                });
+                if apply {
+                    google.move_to_trash(&j.remote)?;
+                    db.execute("DELETE FROM managed WHERE remote=?", [&j.remote])?;
+                    db.execute("DELETE FROM retired WHERE remote=?", [&j.remote])?;
+                    db.execute(
+                        "INSERT INTO events(at,op,detail) VALUES(?,?,?)",
+                        params![
+                            now(),
+                            "Drive Trash",
+                            format!("Moved reviewed object {} to Trash from CLI", j.remote)
+                        ],
+                    )?;
+                    trashed += 1;
+                }
+                trash_objects.push(entry);
+            }
+        }
+    }
+    if json_out {
+        return Ok(serde_json::to_string(&json!({
+            "device": device,
+            "applied": apply,
+            "snapshots": plan["snapshots"],
+            "versions": plan["versions"],
+            "version_bytes": ver_bytes,
+            "retired_eligible": retired_rows.len(),
+            "trash_objects": trash_objects,
+            "trashed": trashed,
+        }))?);
+    }
+    let mut lines = vec![format!(
+        "{device} ({})",
+        if apply { "applied" } else { "dry run" }
+    )];
+    lines.push(format!(
+        "  History: {snap_count} expired snapshot(s), {ver_count} old version(s) ({ver_bytes} bytes)"
+    ));
+    lines.push(format!(
+        "  Retired objects older than 24h (Drive Trash eligible): {}",
+        retired_rows.len()
+    ));
+    if trash {
+        lines.push(format!(
+            "  Drive Trash: {} verified object(s){}",
+            trash_objects.len(),
+            if apply {
+                format!(" ({trashed} moved to Trash)")
+            } else {
+                " (re-run with --trash --apply to move to Drive Trash)".into()
+            }
+        ));
+    } else if !apply && (snap_count > 0 || ver_count > 0) {
+        lines.push(format!(
+            "  Re-run with `jalantol drive retention --device {device} --apply` to prune history."
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Reclaims unused SQLite pages and truncates the WAL file for an offline device catalog.
+pub(super) fn vacuum_cli(dir: &std::path::Path, vault: &[u8; 32], device: &str) -> Result<String> {
+    let cat = dir.join("catalog.jtdb");
+    ensure!(cat.is_file(), "unknown device");
+    let lock = fs::File::create(dir.join("agent.lock"))?;
+    lock.try_lock()
+        .context("stop the running Drive agent before vacuuming the catalog")?;
+    let before = fs::metadata(&cat).map(|m| m.len()).unwrap_or(0);
+    let conn = catalog::open(dir, vault)?;
+    catalog::integrity(&conn, true)?;
+    members::collect(&conn)?;
+    let _ = conn.execute_batch("INSERT INTO history_fts(history_fts) VALUES('optimize');");
+    conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    drop(conn);
+    let after = fs::metadata(&cat).map(|m| m.len()).unwrap_or(0);
+    let saved = before.saturating_sub(after);
+    Ok(format!(
+        "Vacuumed {device} catalog: {} -> {} (reclaimed {})",
+        crate::client::size(before),
+        crate::client::size(after),
+        crate::client::size(saved)
+    ))
 }

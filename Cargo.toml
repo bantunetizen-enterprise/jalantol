@@ -1,7 +1,8 @@
 [package]
 name = "jalantol"
-version = "0.8.4"
+version = "0.8.7"
 edition = "2024"
+license = "MIT"
 description = "Private folder sharing, two-way sync and Google Drive backups"
 
 [features]
@@ -9,7 +10,7 @@ tray = ["dep:tao", "dep:tray-icon", "dep:open"]
 default = ["drive", "keystore"]
 # Access keys for shares in the OS credential store (`jalantol key save`).
 keystore = ["dep:keyring"]
-drive = ["keystore", "dep:rcgen","dep:sysinfo","dep:tokio-rustls","dep:trash", "dep:notify", "dep:same-file", "dep:tar", "dep:tokio-util", "dep:open", "dep:rusqlite", "dep:chacha20poly1305", "dep:url", "dep:hmac", "reqwest/rustls-tls"]
+drive = ["keystore", "dep:rcgen","dep:sysinfo","dep:tokio-rustls","dep:trash", "dep:notify", "dep:same-file", "dep:tar", "dep:tokio-util", "dep:open", "dep:rusqlite", "dep:chacha20poly1305", "dep:url", "dep:hmac", "reqwest/rustls-tls", "dep:objc2", "dep:block2", "dep:objc2-foundation", "dep:objc2-local-authentication"]
 
 # Every `unsafe` block says why it is sound.
 [lints.clippy]
@@ -56,7 +57,6 @@ cap-std = "4"
 unicode-normalization = "0.1"
 fastcdc = "5"
 # Connecting a phone without typing a 48-character key.
-qrcode = { version = "0.15", default-features = false }
 hmac = { version = "0.12", optional = true }
 zeroize = { version = "1.8", features = ["derive"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
@@ -74,6 +74,13 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Touch ID, or the account password, for sensitive Drive actions.
+objc2 = { version = "0.6", optional = true }
+block2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-local-authentication = { version = "0.3", optional = true, default-features = false, features = ["std", "block2", "LAContext", "LAError"] }
 
 [dev-dependencies]
 # Reads back the archives the server writes.

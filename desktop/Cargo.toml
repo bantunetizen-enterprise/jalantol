@@ -1,7 +1,8 @@
 [package]
 name = "jalantol-desktop"
-version = "0.8.4"
+version = "0.8.7"
 edition = "2024"
+license = "MIT"
 build = "build.rs"
 
 [features]
@@ -30,7 +31,6 @@ keyring = { version = "3.6", features = ["windows-native","apple-native","sync-s
 getrandom = "0.4"
 hex = "0.4"
 zeroize = "1"
-qrcode = { version = "0.15", default-features = false }
 # Copies keys outside clipboard histories and clears them again.
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
 
