@@ -1465,13 +1465,16 @@ impl Peer {
             done => return done,
         };
         match status(&e) {
-            Some(StatusCode::NOT_FOUND) => bail!("the share has no file or folder named {path}"),
-            // Asking for a folder as a file is refused; so are odd names.
-            Some(StatusCode::BAD_REQUEST) => match self.list(path, true) {
+            // Asking for a folder as a file is refused; so are odd names. Hosts
+            // up to 0.8.7 on Windows say that a folder is missing.
+            Some(StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) => match self.list(path, true) {
                 Ok(_) if output.as_deref() == Some(Path::new("-")) => {
                     bail!("{path} is a folder, which cannot be written to stdout")
                 }
                 Ok(all) => self.get_folder(path, all, output, replace),
+                Err(_) if status(&e) == Some(StatusCode::NOT_FOUND) => {
+                    bail!("the share has no file or folder named {path}")
+                }
                 Err(_) => Err(e),
             },
             _ => Err(e),

@@ -1862,13 +1862,19 @@ async fn download(
 /// Open a file below the share through the directory capability.
 fn open(s: &Share, rel: &str) -> Result<(std::fs::File, Stamp), Failure> {
     files::resolve(&s.root, rel).map_err(|_| INVALID)?;
-    let file = s.dir.open(rel).map_err(|_| MISSING)?.into_std();
+    const FOLDER: Failure = (
+        StatusCode::BAD_REQUEST,
+        "Path is a folder; use `jalantol sync` to download folders",
+    );
+    let file = match s.dir.open(rel) {
+        Ok(file) => file.into_std(),
+        // Windows does not open a folder like a file.
+        Err(_) if s.dir.symlink_metadata(rel).is_ok_and(|m| m.is_dir()) => return Err(FOLDER),
+        Err(_) => return Err(MISSING),
+    };
     let m = file.metadata().map_err(|_| IO_ERROR)?;
     if m.is_dir() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Path is a folder; use `jalantol sync` to download folders",
-        ));
+        return Err(FOLDER);
     }
     if !m.is_file() {
         return Err(INVALID);
