@@ -59,6 +59,32 @@ Release notes for each tagged version. Older releases are described on the
 - `get` says why it cannot: no such file, or a folder where a file is needed.
   A share that ended at its download limit is reported as that.
 
+### Sync and backup safety
+
+- **Fixed: `sync --two-way --delete` could delete files it could not read.** A
+  file or folder without read permission, or replaced by a link, counted as
+  deleted, and its copy on the other side went to the trash. It is now skipped
+  on both sides and counted in the summary.
+- **Fixed: an empty folder could empty the other side**, for example when its
+  disk was not connected. Such a sync now stops with exit code 5, as does one
+  that would delete 10 or more files and over 30% of a side.
+  `--max-change 100` lets it through once.
+- One unreadable file no longer stops a whole Drive backup. The rest is backed
+  up, the skipped ones are listed, and their earlier backups stay in the new
+  snapshot.
+- The desktop app keeps trying to start a backup that failed to start, instead
+  of giving up, and does not ask for a locked keyring's password again and
+  again. After two minutes a notification gives the reason, and the setup page
+  shows it at the top.
+- A failed background sync causes a notification, and the sync page shows how
+  the last sync of each folder went. The tray menu has a line for whatever
+  needs attention.
+- `sync --watch` syncs within seconds of a change on either side. The desktop
+  app does so for background syncs while it is open; turn an existing one off
+  and on once to switch this on.
+- `sync` and `get` create empty folders too. In a two-way sync, both sides
+  need this version for that.
+
 ### On a phone
 
 - The browser page fits: less used buttons are behind **Menu** and **More**,

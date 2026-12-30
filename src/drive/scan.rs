@@ -189,6 +189,9 @@ pub struct Preview {
     pub watermark: i64,
     pub token: String,
     pub selection: (String, String, String),
+    /// What could not be read, and the files whose last backup stands in.
+    pub unreadable: Vec<String>,
+    pub carried: std::collections::HashSet<String>,
     pub plan: Connection,
     pub saved: u64,
     pub created: Instant,
@@ -222,8 +225,39 @@ struct Batch {
     signals: guard::Signals,
     /// Paths left out, to count those that were backed up before.
     skipped_paths: Vec<String>,
+    /// Files and folders the system did not let this scan read.
+    unreadable: Vec<String>,
+}
+/// Whether the file system caused `e`, not the catalog or Google: then only
+/// this one file is left out.
+fn from_file(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<std::io::Error>())
+        && !e
+            .chain()
+            .any(|c| c.is::<rusqlite::Error>() || c.is::<reqwest::Error>())
+}
+fn vanished(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 impl Batch {
+    /// Leaves out what cannot be read, or is gone since it was listed. It is
+    /// not "deferred": a file that stays locked must not hold up snapshots.
+    fn unread(&mut self, path: &str, e: &anyhow::Error) {
+        if vanished(e) {
+            return;
+        }
+        self.excluded += 1;
+        if self.unreadable.len() < 10_000 {
+            self.unreadable.push(path.to_owned());
+        }
+        if self.unreadable.len() <= 12 {
+            self.reasons
+                .insert(0, format!("{path} · could not be read"));
+            self.reasons.truncate(12);
+        }
+    }
     fn skip(&mut self, path: &str, reason: &str) {
         self.deferred |= reason != "excluded";
         self.excluded += 1;
@@ -258,11 +292,19 @@ fn walk(
     b: &Mutex<Batch>,
     tx: &std::sync::mpsc::SyncSender<String>,
     stop: &AtomicBool,
+    depth: usize,
 ) -> Result<()> {
     let dir = if source.is_empty() {
         root.to_owned()
     } else {
-        files::resolve(root, source)?
+        match files::resolve(root, source) {
+            Ok(dir) => dir,
+            Err(e) if depth > 0 && from_file(&e) => {
+                b.lock().unwrap().unread(source, &e);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
     };
     if !source.is_empty() {
         ensure!(
@@ -277,17 +319,39 @@ fn walk(
             return Ok(());
         }
     }
-    for item in fs::read_dir(dir)? {
+    let items = match fs::read_dir(dir) {
+        Ok(items) => items,
+        // Without the chosen folder itself there is nothing to back up.
+        Err(e) if depth == 0 => return Err(e.into()),
+        Err(e) => {
+            b.lock().unwrap().unread(source, &e.into());
+            return Ok(());
+        }
+    };
+    for item in items {
         // A hasher already failed: the plan is void, stop walking the tree.
         ensure!(!stop.load(Ordering::Relaxed), "scan stopped");
-        let item = item?;
+        let item = match item {
+            Ok(item) => item,
+            Err(e) if depth == 0 => return Err(e.into()),
+            Err(e) => {
+                b.lock().unwrap().unread(source, &e.into());
+                return Ok(());
+            }
+        };
         let name = item.file_name().to_string_lossy().to_string();
         let path = if source.is_empty() {
             name
         } else {
             format!("{source}/{name}")
         };
-        let meta = item.metadata()?;
+        let meta = match item.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                b.lock().unwrap().unread(&path, &e.into());
+                continue;
+            }
+        };
         if item.file_name().to_str().is_none()
             || files::validate(&path).is_err()
             || ignored(&path)
@@ -299,7 +363,7 @@ fn walk(
         }
         if meta.is_dir() {
             ensure!(path.matches('/').count() < 128, "folder tree too deep");
-            walk(root, &path, p, b, tx, stop)?;
+            walk(root, &path, p, b, tx, stop, depth + 1)?;
         } else {
             tx.send(path).map_err(|_| anyhow::anyhow!("scan stopped"))?
         }
@@ -332,6 +396,30 @@ impl Hub {
         }
         Ok(m.is_some_and(|m| j.same(&m)))
     }
+    /// The files of the last complete snapshot that are at or below `paths`.
+    fn last_members(&self, source: &str, dest: &str, paths: &[String]) -> Result<Vec<(i64, Job)>> {
+        let db = self.reader()?;
+        let mut q = db.prepare(
+            "SELECT jobs.id,jobs.data FROM members JOIN jobs ON jobs.id=job
+             WHERE snap=(SELECT max(id) FROM ready_snapshots WHERE source=? AND dest=?)
+             AND state IN ('done','restoring')",
+        )?;
+        let wanted: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let mut out = vec![];
+        let mut rows = q.query(params![source, dest])?;
+        while let Some(r) = rows.next()? {
+            let job: Job = serde_json::from_str(&r.get::<_, String>(1)?)?;
+            let mut at = Some(job.path.as_str());
+            while let Some(path) = at {
+                if wanted.contains(path) {
+                    out.push((r.get(0)?, job));
+                    break;
+                }
+                at = path.rsplit_once('/').map(|(dir, _)| dir);
+            }
+        }
+        Ok(out)
+    }
     pub fn build_plan(
         &self,
         selection: (String, String, String),
@@ -361,6 +449,7 @@ impl Hub {
             reasons: vec![],
             signals: guard::Signals::default(),
             skipped_paths: vec![],
+            unreadable: vec![],
         });
         // One time for every upload this scan plans: its backup run.
         let run = run_id();
@@ -390,6 +479,7 @@ impl Hub {
                             continue;
                         }
                         self.runtime.scan_count.fetch_add(1, Ordering::Relaxed);
+                        let name = path.clone();
                         let result = (|| -> Result<()> {
                             if self.busy(&path, dest)? {
                                 batch.lock().unwrap().skip(&path, "already queued");
@@ -399,7 +489,15 @@ impl Hub {
                                 batch.lock().unwrap().skip(&path, "incomplete model shards");
                                 return Ok(());
                             }
-                            let mut f = open_checked(&self.root, &path)?;
+                            let mut f = match open_checked(&self.root, &path) {
+                                Ok(f) => f,
+                                Err(e) if from_file(&e) => return Err(e),
+                                // Replaced at this moment: the next scan has it.
+                                Err(_) => {
+                                    batch.lock().unwrap().skip(&path, "recently written");
+                                    return Ok(());
+                                }
+                            };
                             let m = f.metadata()?;
                             let st = scan_stamp(&f)?;
                             let stamp = st.modified;
@@ -481,10 +579,12 @@ impl Hub {
                                 },
                             };
                             let after = f.metadata()?;
-                            ensure!(
-                                stamp == modified(&after) && size == after.len(),
-                                "file changed while scanning. Preview again"
-                            );
+                            // Such as a log that is always written to: the
+                            // others must not wait for it.
+                            if stamp != modified(&after) || size != after.len() {
+                                batch.lock().unwrap().skip(&path, "recently written");
+                                return Ok(());
+                            }
                             let had = last.is_some();
                             let was_odd = last.as_ref().is_some_and(|(_, j)| j.odd);
                             if let Some((id, j)) = last
@@ -583,7 +683,11 @@ impl Hub {
                             }
                             b.put(j, None)
                         })();
-                        if let Err(e) = result {
+                        if let Err(e) = &result
+                            && from_file(e)
+                        {
+                            batch.lock().unwrap().unread(&name, e);
+                        } else if let Err(e) = result {
                             stop.store(true, Ordering::Relaxed);
                             err.lock().unwrap().get_or_insert(e);
                         }
@@ -593,9 +697,9 @@ impl Hub {
             let result = if let Some((_, paths)) = &delta {
                 paths
                     .iter()
-                    .try_for_each(|path| walk(&self.root, path, &prefs, &batch, &tx, &stop))
+                    .try_for_each(|path| walk(&self.root, path, &prefs, &batch, &tx, &stop, 1))
             } else {
-                walk(&self.root, source, &prefs, &batch, &tx, &stop)
+                walk(&self.root, source, &prefs, &batch, &tx, &stop, 0)
             };
             drop(tx);
             result
@@ -624,6 +728,17 @@ impl Hub {
             tx.commit()?;
         }
         let mut b = batch.into_inner().unwrap();
+        let mut unreadable = std::mem::take(&mut b.unreadable);
+        unreadable.sort();
+        // What was backed up of them before stays part of the new snapshot. A
+        // watch delta builds on the last snapshot, which has them already.
+        let mut carried = std::collections::HashSet::new();
+        if delta.is_none() && !unreadable.is_empty() {
+            for (id, j) in self.last_members(source, dest, &unreadable)? {
+                carried.insert(j.path.clone());
+                b.put(j, Some(id))?;
+            }
+        }
         b.plan.execute_batch("COMMIT")?;
         let mut signals = std::mem::take(&mut b.signals);
         signals.identical += b.identical;
@@ -639,7 +754,7 @@ impl Hub {
             if let Some((_, paths)) = &delta {
                 signals.partial = true;
                 for path in paths {
-                    if !self.root.join(path).exists() {
+                    if matches!(self.root.join(path).try_exists(), Ok(false)) {
                         let backed: bool = q.query_row(params![path, dest], |r| r.get(0))?;
                         signals.gone += u64::from(backed);
                     }
@@ -652,7 +767,7 @@ impl Hub {
         } else {
             (0, 0)
         };
-        let info = json!({"token":token,"count":b.count,"bytes":b.bytes.saturating_sub(avoided),"reused":reused,"avoided":avoided,"identical":b.identical,"saved":b.saved,"excluded":b.excluded,"examples":b.examples,"reasons":b.reasons});
+        let info = json!({"token":token,"count":b.count,"bytes":b.bytes.saturating_sub(avoided),"reused":reused,"avoided":avoided,"identical":b.identical,"saved":b.saved,"excluded":b.excluded,"examples":b.examples,"reasons":b.reasons,"unreadable":unreadable});
         Ok((
             Preview {
                 base: delta.map(|x| x.0),
@@ -663,6 +778,8 @@ impl Hub {
                 dedup: prefs.dedup,
                 watermark,
                 selection,
+                unreadable,
+                carried,
                 plan: b.plan,
                 _file: file,
                 saved: b.saved + avoided,

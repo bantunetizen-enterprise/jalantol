@@ -27,7 +27,11 @@ pub fn files(n: usize) -> String {
 
 /// Why something was not sent. A reason nobody expected stays as it came.
 pub fn why(text: &str) -> String {
-    const KNOWN: [(&str, &str); 6] = [
+    const KNOWN: [(&str, &str); 7] = [
+        (
+            "This computer's keyring is locked. Unlock it, and the backup starts by itself.",
+            "Keyring komputer ini terkunci. Buka kuncinya, dan cadangan berjalan sendiri.",
+        ),
         (
             "it is no longer on this computer",
             "tidak ada lagi di komputer ini",
@@ -53,7 +57,15 @@ pub fn why(text: &str) -> String {
 
 /// A fixed text of the tray menu.
 pub fn tray(text: &str) -> &str {
-    const TEXTS: [(&str, &str); 24] = [
+    const TEXTS: [(&str, &str); 29] = [
+        ("Nothing needs attention", "Tidak ada yang perlu perhatian"),
+        ("Backup is not running", "Cadangan tidak berjalan"),
+        ("Backup needs attention", "Cadangan perlu perhatian"),
+        (
+            "A synced folder needs attention",
+            "Folder yang disinkronkan perlu perhatian",
+        ),
+        ("Waiting for the keyring", "Menunggu keyring dibuka"),
         ("Open Jalantol", "Buka Jalantol"),
         ("Send files…", "Kirim file…"),
         ("Checking connection…", "Memeriksa koneksi…"),

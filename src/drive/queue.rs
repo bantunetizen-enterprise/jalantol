@@ -171,6 +171,14 @@ fn power_hold(p: &Prefs) -> Option<&'static str> {
     None
 }
 
+/// What a schedule says about files its last backup could not read.
+fn unread(paths: &[String]) -> Option<String> {
+    let first = paths.first()?;
+    Some(match paths.len() {
+        1 => format!("1 file or folder could not be read and was left out: {first}"),
+        n => format!("{n} files or folders could not be read and were left out, such as {first}"),
+    })
+}
 impl Hub {
     pub fn browse(&self, source: &str, offset: u64, query: &str) -> Result<Value> {
         let dir = if source.is_empty() {
@@ -290,6 +298,9 @@ impl Hub {
                 "Scan settings changed. Preview again."
             );
             preview.each(|j, _| {
+                if preview.carried.contains(&j.path) {
+                    return Ok(());
+                }
                 let m = files::resolve(&self.root, &j.path)?.metadata()?;
                 ensure!(
                     m.is_file() && m.len() == j.size && modified(&m) == j.modified,
@@ -357,6 +368,9 @@ impl Hub {
         let (source, dest, rule) = &p.selection;
         let watermark = p.watermark;
         let saved = p.saved;
+        if let Some(why) = unread(&p.unreadable) {
+            self.log("backup", &why);
+        }
         let mut db = self.db();
         let tx = db.transaction()?;
         if next > 0 && user {
@@ -441,7 +455,7 @@ impl Hub {
             t.unpark();
         }
         self.changed();
-        Ok(json!({"queued":true}))
+        Ok(json!({"queued":true,"unreadable":p.unreadable}))
     }
     pub fn schedule(&self, id: i64, delete: bool) -> Result<()> {
         if delete {
@@ -485,7 +499,7 @@ impl Hub {
         }
         Ok(())
     }
-    fn schedules(&self) -> Result<()> {
+    pub(super) fn schedules(&self) -> Result<()> {
         let ids = self
             .db()
             .prepare("SELECT id FROM schedules")?
@@ -531,7 +545,15 @@ impl Hub {
                 "UPDATE schedules SET next=?,error=? WHERE id=?",
                 params![
                     next,
-                    result.err().map(|e| e.to_string()).unwrap_or_default(),
+                    match result {
+                        Ok(done) => {
+                            let left: Vec<String> =
+                                serde_json::from_value(done["unreadable"].clone())
+                                    .unwrap_or_default();
+                            unread(&left).unwrap_or_default()
+                        }
+                        Err(e) => e.to_string(),
+                    },
                     id
                 ],
             )?;

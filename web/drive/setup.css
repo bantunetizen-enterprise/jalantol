@@ -2,7 +2,7 @@
 header,.brand,.path,.check{display:flex;align-items:center;gap:var(--space-3)}
 .path{flex-wrap:wrap}
 .path>input{flex:1 1 180px}
-header{justify-content:space-between;flex-wrap:wrap;padding:var(--space-4) 5%;border-bottom:1px solid var(--line);background:var(--card)}
+header{justify-content:space-between;gap:var(--space-2);flex-wrap:wrap;padding:var(--space-4) 5%;border-bottom:1px solid var(--line);background:var(--card)}
 .brand{font-size:22px;font-weight:700;letter-spacing:-1px}.brand svg{width:36px}
 #status{padding:6px 14px;border-radius:30px;background:var(--soft);color:var(--accent);font-size:var(--text-sm)}
 main{display:grid;grid-template-columns:40% 60%;width:min(1000px,94%);margin:4vh auto;overflow:clip;border:1px solid var(--line);border-radius:var(--radius-l);background:var(--card);box-shadow:var(--shadow)}
@@ -46,3 +46,7 @@ details{margin-top:var(--space-4)}summary{cursor:pointer;font-weight:600}
 #kitProgress:empty{display:none}
 #kitDevice{width:100%}
 #cancelKit{background:var(--card);border-color:var(--line);justify-self:start}
+#problem{margin:0 0 var(--space-5);padding:var(--space-3);border:1px solid var(--ochre);border-radius:var(--radius);background:var(--sand);color:var(--ochre)}
+.check-line{display:block}
+/* One row wherever the window is as wide as it opens, in both languages. */
+@media(min-width:960px){header{flex-wrap:nowrap;padding-inline:max(16px,calc(50% - 540px))}header nav a,header nav button{padding-inline:11px;white-space:nowrap}#status{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}header>button{flex:none}}

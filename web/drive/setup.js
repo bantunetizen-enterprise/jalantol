@@ -9,7 +9,11 @@ async function task(text, run) {
   document.querySelectorAll("button,input,select").forEach(b=>b.disabled=true);
   el("message").textContent=text;
   try {await run();if(el("message").textContent===text)el("message").textContent="";}
-  catch(e){el("message").textContent=String(e);}
+  catch(e){
+    el("message").textContent=String(e);
+    // The message is below a long form.
+    el("message").scrollIntoView?.({block:"nearest"});
+  }
   finally {busy=false;document.querySelectorAll("button,input,select").forEach(b=>b.disabled=false);ready();}
 }
 // "Open dashboard" stays off until everything it needs is there.
@@ -62,7 +66,15 @@ el("device").oninput = ready;
 async function inspect(initial=false) {
   state=await invoke("diagnostics");
   el("status").textContent=state.port ? "Connected · 127.0.0.1:"+state.port : state.signedIn ? "Sign-in saved" : "Setup required";
-  el("checks").textContent=["Agent executable · "+(state.available?"Found":"Missing"),"OS credential file · "+(state.signedIn?"Found":"Not connected"),"Automatic restarts · "+state.restarts,state.notice].join("\n");
+  el("checks").replaceChildren(...["Agent executable · "+(state.available?"Found":"Missing"),"OS credential file · "+(state.signedIn?"Found":"Not connected"),"Automatic restarts · "+state.restarts,state.notice].filter(Boolean).map(t=>{
+    const line=document.createElement("span");line.className="check-line";line.textContent=t;return line;
+  }));
+  // Why the backup is not running, before anything else on the page.
+  const down=!!state.config&&state.signedIn&&!state.port&&!state.locked&&!!state.notice;
+  el("problem").replaceChildren(...(down?["Your backup is not running.",state.notice,"Jalantol keeps trying."].map(t=>{
+    const line=document.createElement("span");line.textContent=t+" ";return line;
+  }):[]));
+  el("problem").hidden=!down;
   el("setup").hidden=!!state.port || !!state.locked;
   el("running").hidden=!state.port && !state.locked;
   if (el("fromKit")) el("fromKit").hidden = !!state.locked;
@@ -104,7 +116,11 @@ async function inspect(initial=false) {
     el("tlsDir").value=state.config?.tls_dir||"";
     el("individualKeys").checked=!!state.config?.individual_keys;
     for(const k of ["source","restore"])el(k).value=state.config?.[k]||"";
-    if(state.config && state.signedIn && !state.port && !state.notice && !location.search) await start();
+    if(state.config && state.signedIn && !state.port && !state.starting && !state.notice && !location.search) {
+      try{await start();}
+      // The reason goes to the top of the page; the app tries again by itself.
+      catch{await inspect();el("message").textContent="";}
+    }
   }
 }
 async function login(path) {
@@ -551,8 +567,14 @@ function paintNavBadges(summary) {
   });
 }
 invoke("desktop_summary").then(paintNavBadges).catch(() => {});
+let wasRunning=null;
 trackUnlisten(window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload }) => {
   paintNavBadges(payload);
+  // The app started the backup by itself, or lost it.
+  if (payload && !payload.locked && wasRunning !== payload.drive_running) {
+    wasRunning = payload.drive_running;
+    if (!busy && state) inspect().catch(() => {});
+  }
   if (payload?.locked) {
     hideSecrets(true);
     if (el("setup")) el("setup").hidden = true;

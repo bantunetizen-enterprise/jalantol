@@ -47,6 +47,13 @@ pub struct Listing {
     /// Files that vanished, were locked or kept changing while they were scanned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<String>,
+    /// Links and other special entries: left out, but something is there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub special: Vec<String>,
+    /// Folders with nothing in them that a sync would copy. Only in recursive
+    /// listings, and in the `tree` listing of the whole share.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empty: Vec<String>,
     /// Merkle hash of the listed folder. Only present in `tree` listings, where
     /// folder entries carry their own Merkle hash in `hash`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -952,6 +959,9 @@ pub fn list_from_unhashed(
     list_from_filtered(source, root, sub, recursive, write, None, None, false)
 }
 
+/// The most empty folders and links one listing names.
+const LISTED_FOLDERS: usize = 10_000;
+
 #[allow(clippy::too_many_arguments)]
 fn list_from_filtered(
     source: &Source,
@@ -966,6 +976,7 @@ fn list_from_filtered(
     let mut entries = vec![];
     let mut skipped = 0;
     let mut unreadable = vec![];
+    let (mut special, mut empty) = (vec![], vec![]);
     let mut misses = vec![];
     let mut folders = vec![sub.to_owned()];
     while let Some(prefix) = folders.pop() {
@@ -978,6 +989,7 @@ fn list_from_filtered(
                 continue;
             }
         };
+        let mut bare = recursive && !top && empty.len() < LISTED_FOLDERS;
         for (name, info) in items {
             let Some(name) = name else {
                 skipped += 1;
@@ -998,16 +1010,22 @@ fn list_from_filtered(
             };
             let Ok(m) = info else {
                 unreadable.push(path);
+                bare = false;
                 continue;
             };
             if !m.regular {
                 skipped += 1;
+                if recursive && special.len() < LISTED_FOLDERS {
+                    special.push(path);
+                }
+                bare = false;
                 continue;
             }
             let dir = m.folder;
             if ignore.is_some_and(|rules| rules.is_ignored(&path, dir)) {
                 continue;
             }
+            bare = false;
             if recursive && dir {
                 folders.push(path);
                 continue;
@@ -1028,6 +1046,9 @@ fn list_from_filtered(
                 size: m.size,
                 hash,
             });
+        }
+        if bare {
+            empty.push(prefix);
         }
     }
     if !misses.is_empty() {
@@ -1069,6 +1090,7 @@ fn list_from_filtered(
     }
     entries.sort_by(|a, b| b.dir.cmp(&a.dir).then(a.path.cmp(&b.path)));
     unreadable.sort();
+    empty.sort();
     Ok(Listing {
         share_id: Some(hex::encode(Sha256::digest(
             root.as_os_str().as_encoded_bytes(),
@@ -1080,6 +1102,8 @@ fn list_from_filtered(
         entries,
         skipped,
         unreadable,
+        special,
+        empty,
         tree: None,
     })
 }
@@ -1186,6 +1210,9 @@ pub fn tree(
     entries.extend(full.entries.drain(..).filter(|e| direct(&e.path)));
     full.entries = entries;
     full.tree = hashes.get(sub).cloned();
+    if !sub.is_empty() {
+        full.empty.clear();
+    }
     Ok(full)
 }
 

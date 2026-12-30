@@ -282,7 +282,7 @@ pub fn shown_name(task: &str) -> String {
 }
 
 /// Registers (or replaces) the scheduled sync. Says when it first runs.
-pub fn register(task_name: &str, task: &Task) -> Result<String> {
+pub fn register(task_name: &str, task: &Task, watch: bool) -> Result<String> {
     let first = if cfg!(windows) {
         windows_register(task_name, task)?;
         format!("first run at {}", &task.start[11..16])
@@ -296,6 +296,8 @@ pub fn register(task_name: &str, task: &Task) -> Result<String> {
             folder: task.folder.to_path_buf(),
             every: task.every.as_secs(),
             log: task.log.to_path_buf(),
+            watch,
+            args: task.sync_args(),
         };
         // The index only helps `jalantol schedules`; the job runs without it.
         let _ = update_index(&path, task_name, Some(entry));
@@ -320,7 +322,7 @@ pub fn unregister(task_name: &str) -> Result<()> {
 }
 
 /// A sync this computer runs on a schedule, as `jalantol schedules` lists it.
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 pub struct Scheduled {
     pub name: String,
     pub host: String,
@@ -328,6 +330,12 @@ pub struct Scheduled {
     /// Seconds between runs.
     pub every: u64,
     pub log: PathBuf,
+    /// Also run it soon after a change (`schedules --watch`), with these
+    /// arguments. Empty for schedules made before 0.8.8.
+    #[serde(default)]
+    pub watch: bool,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 fn index_path() -> Option<PathBuf> {
@@ -776,6 +784,8 @@ mod tests {
             folder: "D:\\Data".into(),
             every: 3600,
             log: "x.log".into(),
+            watch: false,
+            args: vec![],
         };
         update_index(&index, "b", Some(entry("b"))).unwrap();
         update_index(&index, "a", Some(entry("a"))).unwrap();

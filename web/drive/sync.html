@@ -46,6 +46,7 @@
 <div class="schedule-row"><label class="check"><input type="checkbox" id="hourly">Sync in the background</label>
 <select id="interval" aria-label="Background sync interval"><option value="15m">every 15 min</option><option value="30m">every 30 min</option><option value="1h" selected>every hour</option><option value="6h">every 6 hours</option><option value="1d">once a day</option></select>
 <button id="viewLog" hidden>View log</button></div>
+<label class="check" id="onChangeRow"><input type="checkbox" id="onChange" checked>Also soon after a change, while Jalantol is open</label>
 <small id="scheduleState" aria-live="polite">Runs while you are signed in, even with Jalantol closed. Needs the key saved above.</small>
 <details id="trashBox"><summary>Trash (<code>.jalantol-trash</code>)</summary>
 <p class="hint">Deleted files from two-way sync stay here for 30 days before clearing automatically.</p>

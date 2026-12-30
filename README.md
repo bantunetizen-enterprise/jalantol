@@ -186,7 +186,8 @@ Prefer not to use a terminal? Open `jalantol-desktop` (`Jalantol.app` on macOS) 
 </p>
 
 - **Share a folder:** Pick a folder (or use **Quick recipes** like *Quick send (2h read-only)*, *Collect files (drop inbox)*, or *Sync with another PC*, plus up to 8 **Recent** presets). Configure Tailscale access, write/drop-only mode, **Auto-stop** (`30m`/`2h`/`6h`/`once`), and **Speed limit**. While running, see live transfer stats & a throughput sparkline, URL **QR**, temporary 30-second **Key QR**, **Invite** (key-free message), **Sync cmd**, **Open**, sound chimes, and a **"Can't connect from your phone?"** self-check. Tick **Keep the same access key next time** (stored in the OS credential store) so scheduled syncs keep working across restarts.
-- **Sync a folder:** Pick from **Recent** presets and Tailscale device autocomplete, run **Test link** to check latency & DERP relays, preview changes in grouped buckets with a plain-English summary, resolve conflicts in a side-by-side **Compare** modal (LCS line + inline word diffs, lockstep scroll, `↑ Prev / ↓ Next diff`, **side-by-side image previews**, **Keep mine / Keep theirs / Keep both**, or bulk resolve), set `--max-change` safety limits, skip OS & build junk, browse/restore `.jalantol-trash`, and toggle background schedules.
+- **Sync a folder:** Pick from **Recent** presets and Tailscale device autocomplete, run **Test link** to check latency & DERP relays, preview changes in grouped buckets with a plain-English summary, resolve conflicts in a side-by-side **Compare** modal (LCS line + inline word diffs, lockstep scroll, `↑ Prev / ↓ Next diff`, **side-by-side image previews**, **Keep mine / Keep theirs / Keep both**, or bulk resolve), see how each synced folder's last sync went, sync right after a change, set `--max-change` safety limits, skip OS & build junk, browse/restore `.jalantol-trash`, and toggle background schedules.
+- **What needs attention:** The tray menu says when the Drive backup is not running, when a background sync failed or when files could not be backed up, and opens the page for it. A notification tells you once. A backup that cannot start, for example because the keyring is still locked after an automatic login, is retried until it runs.
 - **Tray, awake & auto-lock:** Closing the window keeps active shares and Drive backups running in the tray (with quick actions like *Back up now*, *Pause after current file*, *Pause Drive 1 hour*, *Open restore folder*, and *Lock Jalantol*). The computer stays awake while sharing (closing a laptop lid can still sleep it). After 15 minutes idle (sleep-safe wall-clock) Jalantol locks and hides addresses, keys and cached previews until you unlock with your OS sign-in (or Touch ID on macOS); **Stop sharing** still works while locked. On Windows, allow `jalantol.exe` through the firewall on private networks.
 
 ### Send from the right-click menu
@@ -443,6 +444,10 @@ By default, Jalantol copies missing files, skips differing copies, and keeps ext
 
 For unattended runs, combine `--quiet`, `--log FILE` (trimmed past 1 MiB), `--max-time 12h` (finishes the active file and saves state so the next run continues), and `--max-change 30` (aborts before writing if >30% of files on one side would be overwritten — protecting healthy copies from ransomware on the source).
 
+With `--two-way --delete`, deletions are checked even without `--max-change`: the sync stops before writing (exit code `5`) if one side is suddenly empty, such as a disk that is not connected, or if it would delete 10 or more files and over 30% of a side. If that is what you want, run it once with `--max-change 100`. Files and folders that cannot be read are never treated as deleted: they are skipped on both sides and counted in the summary.
+
+`--watch` syncs soon after a change on either side, usually within seconds, and still at every interval. With `--schedule`, the desktop app does this while it is open; without it, run `jalantol schedules --watch`.
+
 **Exit codes:** `0` done · `1` failed · `2` host unreachable · `3` access key refused · `4` stopped by `--max-time` · `5` stopped by `--max-change` · `6` needs attention (`doctor --check` / `drive status --check`) · `7` two-way conflicts to resolve.
 
 `--schedule 1h` (or `15m`, `30m`, `6h`, `1d`) installs a background sync (`--quiet --log --max-time 12h`) using your stored `jalantol key save` credential. Check with `--schedule-status`, remove with `--unschedule`, or list all jobs with `jalantol schedules [--json]`. On Linux, `--schedule` mirrors the key to `~/.config/jalantol/keys/` so it still works while logged out.
@@ -491,7 +496,7 @@ jalantol trash empty ~/Studio --older-than 7       # delete permanently
 - Up to 4 files transfer concurrently, and small files under 256 KiB travel many per request in both directions. Every transfer is verified with SHA-256 and atomically staged.
 - When the other side restarts or sleeps, `send`, `get` and `sync` wait up to a minute for it and go on by themselves.
 - Interrupted transfers of `>= 4 MiB` resume from `.jalantol-*.part` files (kept for 7 days; stale temps older than 1 hour are swept automatically). Changed files of `>= 8 MiB` use FastCDC content-defined delta transfers.
-- A sync does not replicate empty folders (`send` does) or file metadata. New files receive standard local permissions; replaced files keep theirs. Dot-prefixed entries, symlinks, Windows reparse points, special files and unsupported names are skipped.
+- A sync replicates empty folders, but not file metadata. New files receive standard local permissions; replaced files keep theirs. Dot-prefixed entries, symlinks, Windows reparse points, special files and unsupported names are skipped.
 - Use trusted folders without untrusted local writers or hard links to sensitive files. A writable share can consume the host's available disk space.
 
 </details>

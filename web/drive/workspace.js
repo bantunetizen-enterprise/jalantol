@@ -318,6 +318,7 @@ function planDetails(r) {
     " files shown</small><pre>" +
     esc((r.examples || []).map((f) => f.path + "  ·  " + bytes(f.size)).join("\n")) +
     "</pre>" +
+    (r.unreadable?.length ? '<p>' + r.unreadable.length + " files or folders could not be read and are left out. What was backed up of them before stays.</p>" : "") +
     r.reasons.map((x) => "<small>" + esc(x) + "</small>").join("")
   );
 }

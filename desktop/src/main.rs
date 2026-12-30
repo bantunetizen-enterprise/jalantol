@@ -28,7 +28,7 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
-use words::{either, tray};
+use words::{either, tray, why};
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, String>;
@@ -44,7 +44,13 @@ const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Running this long without a crash earns back the automatic restarts.
 const HEALTHY_RESET: Duration = Duration::from_secs(600);
-const MAX_RESTARTS: u8 = 3;
+/// Waits before starting a backup agent that ended again, the last one for
+/// good: the network, the keyring or Google may only come back later.
+const RESTART_WAITS: [u64; 6] = [0, 10, 30, 60, 120, 300];
+/// A backup that has been down for this long is told about once.
+const TELL_DOWN: Duration = Duration::from_secs(120);
+const KEYRING: &str =
+    "This computer's keyring is locked. Unlock it, and the backup starts by itself.";
 /// Bounded diagnostics: the last lines the agent wrote to stderr.
 const LOG_LINES: usize = 200;
 const MAX_LINE: usize = 4096;
@@ -87,7 +93,7 @@ fn timeout_for(op: &str) -> Duration {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 struct Config {
     source: PathBuf,
     restore: PathBuf,
@@ -1143,6 +1149,16 @@ struct Supervisor {
     idle_seconds: u64,
     config: Option<Config>,
     healthy_since: Option<Instant>,
+    /// When to start the agent again, and since when it has been down.
+    retry_at: Option<Instant>,
+    down_since: Option<Instant>,
+    down_told: bool,
+    /// What the Drive dashboard would show as alerts.
+    alerts: usize,
+    /// Scheduled syncs that need attention: folder and share, and why.
+    syncs: std::collections::BTreeMap<(String, String), String>,
+    /// Notifications about them that were not shown yet.
+    news: Vec<String>,
     /// A sign-in or unlock helper in progress; it blocks other helpers and starts.
     busy: Option<&'static str>,
     helper: Option<Child>,
@@ -1170,6 +1186,32 @@ struct Supervisor {
 }
 
 impl Supervisor {
+    /// What someone should look at, and the page that shows it.
+    fn attention(&self) -> Vec<(String, &'static str)> {
+        let mut all = vec![];
+        let down = |t: Instant| t.elapsed() >= Duration::from_secs(30);
+        if self.running.is_none() && self.config.is_some() && self.down_since.is_some_and(down) {
+            all.push((tray("Backup is not running").to_owned(), "setup.html"));
+        }
+        if self.running.is_some() && self.alerts > 0 {
+            all.push((tray("Backup needs attention").to_owned(), "index.html"));
+        }
+        for (folder, _) in self.syncs.keys() {
+            all.push((
+                if self.locked {
+                    tray("A synced folder needs attention").to_owned()
+                } else {
+                    let name = leaf(folder);
+                    either(
+                        format!("Sync of {name} failed"),
+                        format!("Sinkron {name} gagal"),
+                    )
+                },
+                "sync.html",
+            ));
+        }
+        all
+    }
     fn touch_input(&mut self) {
         self.last_input = Some(Instant::now());
         self.last_input_wall = Some(std::time::SystemTime::now());
@@ -1508,6 +1550,90 @@ fn start_on_port(config: &Config, log: &Log, port: &str) -> Result<Running> {
         detail
     })
 }
+/// The backup folders of last time, if this computer is signed in to Google.
+fn saved_config() -> Option<Config> {
+    base().ok()?.join("oauth.bin").is_file().then_some(())?;
+    serde_json::from_slice(&std::fs::read(settings().ok()?).ok()?).ok()
+}
+/// Whether the login keyring waits for its password, as after an automatic
+/// login. Asking the agent instead would open its password prompt each time.
+fn keyring_locked() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let mut cmd = clean_command("busctl");
+    cmd.args([
+        "--user",
+        "get-property",
+        "org.freedesktop.secrets",
+        "/org/freedesktop/secrets/aliases/default",
+        "org.freedesktop.Secret.Collection",
+        "Locked",
+    ]);
+    run_bounded(cmd, Duration::from_secs(5)).is_ok_and(|o| o.ok && o.out.trim() == "b true")
+}
+/// The last part of a path, for a menu or a notification.
+fn leaf(path: &str) -> &str {
+    let path = path.trim_end_matches(['/', '\\']);
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Runs scheduled syncs soon after a change and hears how each one went,
+/// through `jalantol schedules --watch`, for as long as the app runs.
+fn watch_syncs(state: &Shared) {
+    loop {
+        if state.lock().unwrap().quitting {
+            return;
+        }
+        let began = Instant::now();
+        let child = executable().and_then(|mut cmd| {
+            cmd.args(["schedules", "--watch", "--desktop-child"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(error)
+        });
+        if let Ok(mut child) = child {
+            job::assign(&child);
+            // Held open: the child ends when this closes, however the app ends.
+            let _input = child.stdin.take();
+            if let Some(out) = child.stdout.take() {
+                each_line(out, |line| {
+                    let Some(news) = line.strip_prefix("Sync state: ") else {
+                        return;
+                    };
+                    if let Ok(v) = serde_json::from_str::<Value>(news) {
+                        // What was wrong before the app started is in the
+                        // menu, but not news.
+                        let fresh = began.elapsed() > Duration::from_secs(10);
+                        sync_state(&mut state.lock().unwrap(), &v, fresh);
+                    }
+                });
+            }
+            let _ = child.wait();
+        }
+        thread::sleep(Duration::from_secs(60));
+    }
+}
+fn sync_state(s: &mut Supervisor, v: &Value, fresh: bool) {
+    let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
+    let (key, problem) = ((text("folder"), text("host")), text("problem"));
+    if problem.is_empty() {
+        s.syncs.remove(&key);
+        return;
+    }
+    let before = s.syncs.insert(key.clone(), problem.clone());
+    if fresh && before.is_none() && !s.locked {
+        let (folder, host) = (leaf(&key.0), &key.1);
+        let problem: String = problem.chars().take(160).collect();
+        s.news.push(either(
+            format!("{folder} was not fully synced with {host}: {problem}"),
+            format!("{folder} belum tersinkron penuh dengan {host}: {problem}"),
+        ));
+    }
+}
+
 fn launch(state: &Shared, config: Config, manual: bool) -> Result<()> {
     let log = {
         let mut s = state.lock().unwrap();
@@ -1539,6 +1665,8 @@ fn launch(state: &Shared, config: Config, manual: bool) -> Result<()> {
             }
             s.running = Some(r);
             s.healthy_since = Some(Instant::now());
+            s.down_since = None;
+            s.down_told = false;
             s.config = Some(config.clone());
             // Starting the agent never unlocks: only `unlock`, with this
             // computer's sign-in, does. Always arm the inactivity timer when unlocked
@@ -1555,7 +1683,26 @@ fn launch(state: &Shared, config: Config, manual: bool) -> Result<()> {
             Ok(())
         }
         Err(e) => {
+            let e = if e.contains("Unlock the OS keyring") {
+                KEYRING.to_owned()
+            } else {
+                e
+            };
             s.notice = e.clone();
+            // Folders that worked before are tried again without being asked,
+            // such as when the network was not there yet at sign-in.
+            match saved_config() {
+                Some(saved) if saved == config => {
+                    s.config = Some(config);
+                    s.down_since.get_or_insert_with(Instant::now);
+                }
+                Some(_) => {}
+                // Signed out meanwhile: nothing should run.
+                None => {
+                    s.config = None;
+                    s.down_since = None;
+                }
+            }
             Err(e)
         }
     }
@@ -2860,6 +3007,9 @@ fn resume_share(app: tauri::AppHandle, shared: Shared) {
 fn default_max_change() -> Option<u8> {
     Some(30)
 }
+fn yes() -> bool {
+    true
+}
 fn default_interval() -> String {
     "1h".into()
 }
@@ -2884,6 +3034,9 @@ struct SyncOptions {
     /// Background schedule interval: 15m, 30m, 1h, 6h or 1d.
     #[serde(default = "default_interval")]
     interval: String,
+    /// The background sync also runs soon after a change.
+    #[serde(default = "yes")]
+    watch: bool,
     /// Skip common OS & build junk (Thumbs.db, node_modules/, target/, etc.).
     #[serde(default)]
     exclude_junk: bool,
@@ -2962,6 +3115,9 @@ impl SyncOptions {
             && let Some(limit) = self.max_change.filter(|&n| (1..=100).contains(&n))
         {
             args.push(format!("--max-change={limit}").into());
+        } else if self.mode == "two-way" && self.delete {
+            // Off: without this, deletions keep a limit of their own.
+            args.push("--max-change=100".into());
         }
         if self.exclude_junk {
             args.push("--exclude-junk".into());
@@ -3316,6 +3472,7 @@ async fn test_sync_link(state: tauri::State<'_, Shared>, host: String) -> Result
             interval: default_interval(),
             exclude_junk: false,
             limit_mb_s: None,
+            watch: true,
         };
         let host = options.host()?;
         let mut cmd = executable()?;
@@ -3565,6 +3722,7 @@ async fn sync_key_status(state: tauri::State<'_, Shared>, host: String) -> Resul
             interval: default_interval(),
             exclude_junk: false,
             limit_mb_s: None,
+            watch: true,
         };
         let host = options.host()?;
         let mut cmd = executable()?;
@@ -3602,6 +3760,7 @@ async fn save_sync_key(
             interval: default_interval(),
             exclude_junk: false,
             limit_mb_s: None,
+            watch: true,
         };
         let host = options.host()?;
         let key = key.trim().to_owned();
@@ -3635,7 +3794,12 @@ async fn sync_schedule(
         // The scheduled run adds its own logging and time limit.
         cmd.args(options.args()?);
         match action.as_str() {
-            "on" => cmd.args(["--schedule", options.schedule_interval()?]),
+            "on" => {
+                if options.watch {
+                    cmd.arg("--watch");
+                }
+                cmd.args(["--schedule", options.schedule_interval()?])
+            }
             "off" => cmd.arg("--unschedule"),
             "status" => cmd.arg("--schedule-status"),
             _ => return Err("Unknown schedule action.".into()),
@@ -4158,6 +4322,7 @@ fn drive_alerts(v: &Value) -> usize {
 }
 
 struct TrayItems {
+    attention: MenuItem<tauri::Wry>,
     open: MenuItem<tauri::Wry>,
     label: MenuItem<tauri::Wry>,
     backup_now: MenuItem<tauri::Wry>,
@@ -4177,6 +4342,7 @@ fn monitor(
     items: TrayItems,
 ) {
     let TrayItems {
+        attention,
         open,
         label,
         backup_now,
@@ -4217,16 +4383,47 @@ fn monitor(
                 .as_ref()
                 .map(|r| r.desk.lock().unwrap().news())
                 .unwrap_or_default();
-            for text in news {
+            for text in news.into_iter().chain(std::mem::take(&mut s.news)) {
                 notify(&app, &text);
             }
+            if s.running.is_none()
+                && !s.down_told
+                && s.down_since.is_some_and(|t| t.elapsed() >= TELL_DOWN)
+            {
+                s.down_told = true;
+                let why = why(&s.notice);
+                notify(
+                    &app,
+                    &either(
+                        format!("Your Google Drive backup is not running. {why}"),
+                        format!("Cadangan Google Drive Anda tidak berjalan. {why}"),
+                    ),
+                );
+            }
+            let needs = s.attention();
+            say(
+                &attention,
+                &match needs.as_slice() {
+                    [] => tray("Nothing needs attention").to_owned(),
+                    [(one, _)] => format!("⚠ {one}"),
+                    more => {
+                        let n = more.len();
+                        either(
+                            format!("⚠ {n} things need attention"),
+                            format!("⚠ {n} hal perlu perhatian"),
+                        )
+                    }
+                },
+            );
+            let _ = attention.set_enabled(!needs.is_empty());
             if s.running
                 .as_mut()
                 .is_some_and(|r| r.child.try_wait().ok().flatten().is_some())
             {
                 s.running.take();
                 s.healthy_since = None;
-                s.notice = "Agent stopped. Retrying connection.".into();
+                s.down_since.get_or_insert_with(Instant::now);
+                s.notice = "The backup agent stopped. Starting it again.".into();
             }
             if s.restarts > 0
                 && s.running.is_some()
@@ -4236,19 +4433,14 @@ fn monitor(
                 s.restarts = 0;
             }
             let idle = s.running.is_none() && !s.starting && s.busy.is_none();
-            let restart = if idle && s.config.is_some() && s.restarts < MAX_RESTARTS {
-                s.restarts += 1;
-                s.config.clone()
+            let restart = if idle && s.config.is_some() {
+                let wait = RESTART_WAITS[usize::from(s.restarts).min(RESTART_WAITS.len() - 1)];
+                let at = Instant::now() + Duration::from_secs(wait);
+                (*s.retry_at.get_or_insert(at) <= Instant::now())
+                    .then(|| s.config.clone())
+                    .flatten()
             } else {
-                if idle && s.config.is_some() && !s.notice.starts_with("Agent stopped repeatedly") {
-                    // Keep the last start error: it usually explains the crashes.
-                    s.notice = format!(
-                        "Agent stopped repeatedly. Open setup to start it again. {}",
-                        s.notice
-                    )
-                    .trim_end()
-                    .into();
-                }
+                s.retry_at = None;
                 None
             };
             let probe = s
@@ -4272,6 +4464,20 @@ fn monitor(
             idle_backoff = false;
         }
         if let Some(cfg) = restart {
+            if keyring_locked() {
+                let mut s = state.lock().unwrap();
+                s.notice = KEYRING.into();
+                s.down_since.get_or_insert_with(Instant::now);
+                s.retry_at = Some(Instant::now() + Duration::from_secs(8));
+                drop(s);
+                say(&label, tray("Waiting for the keyring"));
+                continue;
+            }
+            {
+                let mut s = state.lock().unwrap();
+                s.restarts = s.restarts.saturating_add(1);
+                s.retry_at = None;
+            }
             say(&label, tray("Restarting agent…"));
             let _ = launch(&state, cfg, false);
             continue;
@@ -4309,6 +4515,7 @@ fn monitor(
             match res {
                 Ok(v) => {
                     let alerts = drive_alerts(&v);
+                    state.lock().unwrap().alerts = alerts;
                     let count = v["count"].as_u64().unwrap_or(0);
                     let uploading = v["uploading"].as_u64().unwrap_or(0);
                     let paused = v["paused"].as_bool().unwrap_or(false);
@@ -4641,9 +4848,23 @@ fn main() {
             if cfg!(not(debug_assertions)) && app.autolaunch().is_enabled().unwrap_or(false) {
                 let _ = app.autolaunch().enable();
             }
+            // The backup starts with the app, also if the first try fails.
+            {
+                let mut s = app.state::<Shared>().inner().lock().unwrap();
+                s.config = saved_config();
+                // The page starts it at once; this is for when it cannot.
+                s.retry_at = Some(Instant::now() + Duration::from_secs(20));
+            }
             // "Share this folder again when Jalantol starts".
             resume_share(app.handle().clone(), app.state::<Shared>().inner().clone());
             let show_item = MenuItem::with_id(app, "show", "Open Jalantol", true, None::<&str>)?;
+            let attention = MenuItem::with_id(
+                app,
+                "attention",
+                "Nothing needs attention",
+                false,
+                None::<&str>,
+            )?;
             let files = MenuItem::with_id(app, "send", "Send files…", true, None::<&str>)?;
             let progress =
                 MenuItem::with_id(app, "progress", "Checking connection…", false, None::<&str>)?;
@@ -4685,6 +4906,7 @@ fn main() {
                 app,
                 &[
                     &show_item,
+                    &attention,
                     &files,
                     &progress,
                     &backup_now,
@@ -4723,6 +4945,19 @@ fn main() {
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => show(app),
                     "send" => open_send(app, vec![]),
+                    "attention" => {
+                        let needs = app.state::<Shared>().lock().unwrap().attention();
+                        if let (Some((_, page)), Some(w)) =
+                            (needs.first(), app.get_webview_window("main"))
+                        {
+                            if let Ok(url) = w.url().map_err(error).and_then(|u| {
+                                u.join(page).map_err(error)
+                            }) {
+                                let _ = w.navigate(url);
+                            }
+                            show(app);
+                        }
+                    }
                     "backup_now" => {
                         let state = app.state::<Shared>().inner().clone();
                         thread::spawn(move || {
@@ -4948,7 +5183,10 @@ fn main() {
                 }
                 open_send(&handle, paths);
             }
+            let watching = shared.clone();
+            thread::spawn(move || watch_syncs(&watching));
             let items = TrayItems {
+                attention,
                 open: show_item,
                 label: progress,
                 fixed: vec![
@@ -5061,6 +5299,49 @@ mod tests {
         assert_eq!(lines[4], "last");
     }
     #[test]
+    fn a_failed_sync_needs_attention_and_is_told_once() {
+        let mut s = Supervisor::default();
+        assert!(s.attention().is_empty());
+        let state =
+            |problem: &str| json!({"host":"spark","folder":"/home/me/Work","problem":problem});
+        // Already wrong when the app started: shown, but not news.
+        sync_state(&mut s, &state("Invalid access key"), false);
+        assert_eq!(s.attention(), [("Sync of Work failed".into(), "sync.html")]);
+        assert!(s.news.is_empty());
+        sync_state(&mut s, &state(""), true);
+        assert!(s.attention().is_empty());
+        sync_state(&mut s, &state("Invalid access key"), true);
+        sync_state(&mut s, &state("Invalid access key"), true);
+        assert_eq!(
+            s.news,
+            ["Work was not fully synced with spark: Invalid access key"]
+        );
+        s.locked = true;
+        assert_eq!(s.attention()[0].0, "A synced folder needs attention");
+    }
+    #[test]
+    fn a_backup_that_stays_down_needs_attention() {
+        let mut s = Supervisor {
+            config: Some(Config {
+                source: "/a".into(),
+                restore: "/b".into(),
+                device: "x".into(),
+                peers: vec![],
+                encrypt: false,
+                hide_names: false,
+                tls_dir: None,
+                individual_keys: false,
+            }),
+            ..Supervisor::default()
+        };
+        assert!(s.attention().is_empty());
+        s.down_since = Instant::now().checked_sub(Duration::from_secs(40));
+        assert_eq!(
+            s.attention(),
+            [("Backup is not running".into(), "setup.html")]
+        );
+    }
+    #[test]
     fn sync_options_become_safe_arguments() {
         // Any existing absolute folder.
         let folder = std::env::temp_dir().canonicalize().unwrap();
@@ -5074,6 +5355,7 @@ mod tests {
             interval: default_interval(),
             exclude_junk: false,
             limit_mb_s: None,
+            watch: true,
         };
         let words = |o: SyncOptions| -> Vec<String> {
             o.args()
@@ -5115,6 +5397,16 @@ mod tests {
                 ..options("studio", "get", false, true)
             }),
             ["sync", "studio", &path, "--replace"]
+        );
+        // Off means off for deletions too.
+        assert_eq!(
+            words(SyncOptions {
+                max_change: None,
+                ..options("studio", "two-way", true, false)
+            })
+            .last()
+            .unwrap(),
+            "--max-change=100"
         );
         assert_eq!(
             options("studio", "get", false, false)

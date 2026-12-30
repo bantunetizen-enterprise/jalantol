@@ -22,6 +22,7 @@ mod state;
 mod trash;
 #[cfg(feature = "tray")]
 mod tray;
+mod watch;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -88,6 +89,13 @@ enum Action {
         /// Print as JSON (for monitors and scripts).
         #[arg(long)]
         json: bool,
+        /// Keep running: start every sync scheduled with --watch soon after a
+        /// change, and print a line when one needs attention. The desktop app
+        /// does this by itself.
+        #[arg(long, conflicts_with = "json")]
+        watch: bool,
+        #[arg(long, hide = true, requires = "watch")]
+        desktop_child: bool,
     },
     /// List, restore or empty a synced folder's .jalantol-trash.
     #[command(subcommand)]
@@ -309,6 +317,11 @@ enum Action {
         /// Repeat after TIME (e.g. 30m, 1h, or seconds like 3600), until Ctrl+C.
         #[arg(long, value_name = "TIME", value_parser = runlog::duration, conflicts_with="dry_run")]
         every: Option<std::time::Duration>,
+        /// Keep running and sync soon after a change on either side; --every
+        /// (default 1h) still counts. With --schedule: do that while the
+        /// desktop app or `jalantol schedules --watch` runs.
+        #[arg(long, conflicts_with_all = ["dry_run", "json", "keep_local", "keep_remote"])]
+        watch: bool,
         /// One line per run instead of one per file; skips, conflicts and errors still show.
         #[arg(long)]
         quiet: bool,
@@ -743,7 +756,7 @@ fn main() -> ExitCode {
     harden::no_crash_dumps();
     let Err(e) = run(parse_cli()) else {
         if runlog::logging() {
-            eprintln!("{}", runlog::finished(0, None));
+            eprintln!("{}", runlog::finished(0, runlog::remarked().as_deref()));
         }
         return ExitCode::SUCCESS;
     };
@@ -801,7 +814,12 @@ fn run(action: Action) -> Result<()> {
         Action::Doctor { json, check } => doctor(json, check),
         Action::Ping { host, json } => Peer::new(host)?.ping(json),
         Action::Key(action) => key_command(action),
-        Action::Schedules { json } => list_schedules(json),
+        Action::Schedules {
+            watch: true,
+            desktop_child,
+            ..
+        } => watch::schedules(desktop_child),
+        Action::Schedules { json, .. } => list_schedules(json),
         Action::Trash(action) => match action {
             TrashAction::List { folder, json } => trash::list(&folder, json),
             TrashAction::Restore {
@@ -1131,6 +1149,7 @@ fn run(action: Action) -> Result<()> {
             limit,
             max_change,
             every,
+            watch,
             quiet,
             log,
             max_time,
@@ -1186,12 +1205,16 @@ fn run(action: Action) -> Result<()> {
                     flags.push(format!("--max-change={limit}"));
                 }
                 let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
-                return schedule_sync(&host, &folder, &flags, schedule);
+                return schedule_sync(&host, &folder, &flags, schedule, watch);
             }
             if let Some(log) = &log {
                 runlog::redirect(log)?;
             }
             runlog::set_quiet(quiet);
+            let every = every.or(watch.then_some(std::time::Duration::from_secs(3600)));
+            if let (true, Some(every)) = (watch, every) {
+                watch::check(every)?;
+            }
             runlog::set_stamped(every.is_some() || log.is_some());
             if let Some(limit) = max_time {
                 runlog::limit(limit);
@@ -1199,9 +1222,14 @@ fn run(action: Action) -> Result<()> {
             // One sync at a time per folder, for as long as this process runs.
             let _lock = if dry_run {
                 None
+            } else if log.is_some() {
+                let most = std::time::Duration::from_secs(600);
+                Some(client::SyncLock::wait(&folder, push, most)?)
             } else {
                 Some(client::SyncLock::acquire(&folder, push)?)
             };
+            let changes =
+                watch.then(|| watch::Changes::new(&host, &folder, push || two_way, !push));
             let mut peer = Peer::new(host)?;
             peer.set_limit(limit);
             let options = client::TwoWay {
@@ -1248,10 +1276,25 @@ fn run(action: Action) -> Result<()> {
                 let next = chrono::Local::now() + chrono::Duration::seconds(wait as i64);
                 if failures > 0 {
                     eprintln!("Next attempt in {wait} s, at {}", next.format("%H:%M:%S"));
+                } else if watch {
+                    eprintln!(
+                        "Next sync after a change, or at {}",
+                        next.format("%H:%M:%S")
+                    );
                 } else {
                     eprintln!("Next sync at {}", next.format("%H:%M:%S"));
                 }
-                std::thread::sleep(std::time::Duration::from_secs(wait));
+                let wait = std::time::Duration::from_secs(wait);
+                match &changes {
+                    Some(changes) => {
+                        // After a failure, not at once with the next change.
+                        if failures > 0 {
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                        }
+                        changes.wait(wait);
+                    }
+                    None => std::thread::sleep(wait),
+                }
             }
         }
     }
@@ -1331,6 +1374,7 @@ fn list_schedules(json: bool) -> Result<()> {
                     "interval": friendly_interval(job.every),
                     "state": state,
                     "last_sync": last,
+                    "watch": job.watch,
                     "log": server::shown(&job.log),
                 })
             })
@@ -1350,10 +1394,11 @@ fn list_schedules(json: bool) -> Result<()> {
         }
         println!("{}", schedule::shown_name(&job.name));
         println!(
-            "  {} -> {}, every {}",
+            "  {} -> {}, every {}{}",
             job.host,
             job.folder.display(),
-            friendly_interval(job.every)
+            friendly_interval(job.every),
+            if job.watch { " and after a change" } else { "" }
         );
         match schedule::describe(&job.name) {
             Ok(state) => {
@@ -1971,6 +2016,7 @@ fn schedule_sync(
     folder: &std::path::Path,
     flags: &[&str],
     every: Option<std::time::Duration>,
+    watch: bool,
 ) -> Result<()> {
     let folder = std::path::absolute(folder)?;
     let shown = schedule::without_trailing_slash(&PathBuf::from(server::shown(&folder)));
@@ -2017,7 +2063,7 @@ fn schedule_sync(
         log: &log,
         start: &start,
     };
-    let first = schedule::register(&name, &task)?;
+    let first = schedule::register(&name, &task, watch)?;
     // A task from a 0.8.3 build of main has the name without the path's hash.
     let legacy = schedule::legacy_name(host, &shown);
     if cfg!(windows)
@@ -2033,6 +2079,11 @@ fn schedule_sync(
         friendly_interval(every.as_secs()),
     );
     println!("{}", schedule::how_it_runs());
+    if watch {
+        println!(
+            "It also runs soon after a change, while the Jalantol desktop app or `jalantol schedules --watch` is running."
+        );
+    }
     if service::fragile_exe(&exe) {
         eprintln!("{}", service::fragile_warning(&exe, "the scheduled sync"));
     }

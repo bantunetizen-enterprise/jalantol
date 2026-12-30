@@ -1253,6 +1253,155 @@ fn two_way_delete_moves_deletions_to_the_trash() {
     assert_eq!(trashed(remote), ["gone-here", "gone-here (2)"]);
 }
 
+/// What cannot be read, or became a link, is not a deletion: neither side may
+/// lose its copy.
+#[cfg(unix)]
+#[test]
+fn unreadable_files_never_count_as_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (client, host) = (tempdir().unwrap(), tempdir().unwrap());
+    let (cwd, remote) = (client.path(), host.path());
+    let folder = cwd.join("pair");
+    for name in ["dir/a", "dir/b", "linked/c", "top"] {
+        fs::create_dir_all(remote.join(name).parent().unwrap()).unwrap();
+        fs::write(remote.join(name), name).unwrap();
+    }
+    let server = Server::start(remote, true);
+    let args = ["pair", "--two-way", "--delete"];
+    server.run(cwd, "sync", &args, true);
+    mode(&folder.join("dir"), 0o000);
+    mode(&folder.join("top"), 0o000);
+    if fs::read(folder.join("top")).is_ok() {
+        return; // Run as root, which reads everything.
+    }
+    fs::rename(folder.join("linked"), cwd.join("away")).unwrap();
+    std::os::unix::fs::symlink(cwd.join("away"), folder.join("linked")).unwrap();
+    for _ in 0..2 {
+        let out = server.run(cwd, "sync", &args, true);
+        assert!(!out.contains("DELETE") && !out.contains("GET"), "{out}");
+        assert!(out.contains("0 conflicts, 2 could not be read"), "{out}");
+    }
+    assert!(trashed(remote).is_empty());
+    mode(&folder.join("dir"), 0o755);
+    mode(&folder.join("top"), 0o644);
+    // The other way around.
+    mode(&remote.join("dir"), 0o000);
+    let out = server.run(cwd, "sync", &args, true);
+    assert!(!out.contains("DELETE"), "{out}");
+    mode(&remote.join("dir"), 0o755);
+    assert!(folder.join("dir/a").exists() && trashed(&folder).is_empty());
+    // Readable again, a real deletion still goes through.
+    fs::remove_file(folder.join("dir/a")).unwrap();
+    let out = server.run(cwd, "sync", &args, true);
+    assert!(out.contains("1 deleted"), "{out}");
+    assert_eq!(trashed(remote), ["dir/a"]);
+}
+
+#[test]
+fn a_folder_that_lost_everything_does_not_empty_the_other_side() {
+    let (client, host) = (tempdir().unwrap(), tempdir().unwrap());
+    let (cwd, remote) = (client.path(), host.path());
+    let folder = cwd.join("pair");
+    for name in ["a", "b", "c"] {
+        fs::write(remote.join(name), name).unwrap();
+    }
+    let server = Server::start(remote, true);
+    let args = ["pair", "--two-way", "--delete"];
+    server.run(cwd, "sync", &args, true);
+    // As when the disk is not connected.
+    fs::rename(&folder, cwd.join("away")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let out = server.command(cwd, "sync", &args).output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("3 of the 3 files on the share would be deleted"),
+        "{err}"
+    );
+    assert!(remote.join("a").exists() && trashed(remote).is_empty());
+    // Meant that way, it goes through.
+    let meant = [&args[..], &["--max-change", "100"]].concat();
+    let out = server.run(cwd, "sync", &meant, true);
+    assert!(out.contains("3 deleted"), "{out}");
+}
+
+#[test]
+fn empty_folders_are_synced_and_deleted_ones_stay_away() {
+    let (client, host) = (tempdir().unwrap(), tempdir().unwrap());
+    let (cwd, remote) = (client.path(), host.path());
+    let folder = cwd.join("pair");
+    fs::create_dir_all(remote.join("there/deep")).unwrap();
+    fs::create_dir_all(folder.join("here")).unwrap();
+    fs::create_dir_all(folder.join("old")).unwrap();
+    fs::write(folder.join("old/file"), "x").unwrap();
+    let server = Server::start(remote, true);
+    let args = ["pair", "--two-way", "--delete"];
+    let again = || {
+        let out = server.run(cwd, "sync", &args, true);
+        assert!(!out.contains("empty folder"), "{out}");
+    };
+    server.run(cwd, "sync", &args, true);
+    assert!(remote.join("here").is_dir() && folder.join("there/deep").is_dir());
+    again();
+    // Folders deleted on one side go on the other, and do not come back.
+    fs::remove_dir_all(folder.join("old")).unwrap();
+    fs::remove_dir_all(remote.join("here")).unwrap();
+    server.run(cwd, "sync", &args, true);
+    assert!(!remote.join("old").exists() && !folder.join("here").exists());
+    again();
+    // Without --delete they stay as they are on each side.
+    fs::remove_dir_all(folder.join("there")).unwrap();
+    server.run(cwd, "sync", &["pair", "--two-way"], true);
+    assert!(remote.join("there/deep").is_dir() && !folder.join("there").exists());
+    // One way, and `get`.
+    fs::create_dir(folder.join("sent")).unwrap();
+    server.run(cwd, "sync", &["pair", "--push"], true);
+    assert!(remote.join("sent").is_dir());
+    server.run(cwd, "sync", &["copy"], true);
+    assert!(cwd.join("copy/there/deep").is_dir() && cwd.join("copy/sent").is_dir());
+    server.run(cwd, "get", &["there"], true);
+    assert!(cwd.join("there/deep").is_dir());
+}
+
+#[test]
+fn watching_syncs_soon_after_a_change_on_either_side() {
+    let (client, host) = (tempdir().unwrap(), tempdir().unwrap());
+    let (cwd, remote) = (client.path(), host.path());
+    let folder = cwd.join("pair");
+    fs::write(remote.join("first"), "1").unwrap();
+    let server = Server::start(remote, true);
+    let mut watching = server.command(cwd, "sync", &["pair", "--two-way", "--watch"]);
+    let mut child = watching
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let arrives = |path: &Path| {
+        let began = std::time::Instant::now();
+        while !path.exists() {
+            if began.elapsed() > Duration::from_secs(60) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    };
+    let started = arrives(&folder.join("first"));
+    // Changes made during the first run or before the watch is ready count too.
+    std::thread::sleep(Duration::from_secs(2));
+    fs::write(folder.join("mine"), "2").unwrap();
+    let sent = arrives(&remote.join("mine"));
+    fs::write(cwd.join("theirs"), "3").unwrap();
+    server.run(cwd, "send", &["theirs"], true);
+    let received = arrives(&folder.join("theirs"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(started && sent && received, "{started} {sent} {received}");
+}
+
 #[test]
 fn conflicts_are_settled_with_keep_and_exit_with_their_own_code() {
     let client = tempdir().unwrap();

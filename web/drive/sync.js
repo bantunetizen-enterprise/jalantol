@@ -25,7 +25,7 @@ function options() {
   const mc = el("maxChange") ? Number(el("maxChange").value) : 30;
   const out = { host: normalizeHost(el("host").value), folder: el("folder").value, mode: mode(),
     delete: mode() === "two-way" && el("delete").checked, replace: mode() !== "two-way" && el("replace").checked,
-    max_change: mc > 0 ? mc : null, interval: el("interval") ? el("interval").value : "1h" };
+    max_change: mc > 0 ? mc : null, interval: el("interval") ? el("interval").value : "1h", watch: el("onChange").checked };
   const lim = Number(el("syncLimit")?.value || 0);
   if (el("excludeJunk")?.checked) out.exclude_junk = true;
   if (lim > 0) out.limit_mb_s = lim;
@@ -62,6 +62,7 @@ function ready() {
   el("missing").textContent = missing;
   for (const id of ["preview", "run", "hourly"]) el(id).disabled = busy || !!missing;
   if (el("interval")) el("interval").disabled = busy || !!missing;
+  el("onChange").disabled = busy || !!missing;
   if (el("testLink")) el("testLink").disabled = busy || !el("host").value.trim();
   if (el("checkTrash")) el("checkTrash").disabled = busy || !el("folder").value;
   el("saveKey").disabled = busy || !el("host").value.trim() || !el("key").value;
@@ -225,8 +226,10 @@ function report(result, dry) {
     : stoppedByLimit ? "Stopped by safety limit"
     : conflicts ? (conflicts === 1 ? "1 conflict to choose" : `${conflicts} conflicts to choose`)
     : "The sync did not finish";
+  const unread = /, (\d+) could not be read/.exec(result.out || "")?.[1];
   const banner = stoppedByLimit
     ? "Stopped before writing anything: too many files would be overwritten or deleted at once (possible ransomware or folder damage). Click Preview and open a few files first; if the change is expected, raise Safety limit or set it to Off for one run."
+    : unread ? `${unread} files or folders could not be read. Both sides keep what they have of them.`
     : "";
   show(title, result, banner, dry, true);
   el("status").textContent = dry ? "Preview" : result.ok ? "In sync" : stoppedByLimit ? "Stopped by safety limit" : conflicts ? "Needs a choice" : "Sync failed";
@@ -369,6 +372,7 @@ async function refresh() {
     el("replace").checked = !!s.replace;
     if (el("maxChange") && s.max_change !== undefined) el("maxChange").value = s.max_change ? String(s.max_change) : "0";
     if (el("interval") && s.interval) el("interval").value = s.interval;
+    el("onChange").checked = s.watch !== false;
     if (el("excludeJunk")) el("excludeJunk").checked = !!s.exclude_junk;
     if (el("syncLimit")) el("syncLimit").value = s.limit_mb_s ? String(s.limit_mb_s) : "0";
     await scheduleState();
@@ -750,6 +754,7 @@ async function loadSyncPresets() {
       el("replace").checked = !!p.replace;
       if (el("maxChange")) el("maxChange").value = p.max_change ? String(p.max_change) : "0";
       if (el("interval") && p.interval) el("interval").value = p.interval;
+      el("onChange").checked = p.watch !== false;
       if (el("excludeJunk")) el("excludeJunk").checked = !!p.exclude_junk;
       if (el("syncLimit")) el("syncLimit").value = p.limit_mb_s ? String(p.limit_mb_s) : "0";
       clearStaleResult();
@@ -888,7 +893,7 @@ let committed = null;
 function snapshot() {
   return { mode: mode(), delete: el("delete").checked, replace: el("replace").checked,
     maxChange: el("maxChange")?.value || "30", interval: el("interval")?.value || "1h",
-    excludeJunk: !!el("excludeJunk")?.checked, limitMb: el("syncLimit")?.value || "0" };
+    watch: el("onChange").checked, excludeJunk: !!el("excludeJunk")?.checked, limitMb: el("syncLimit")?.value || "0" };
 }
 function restoreSnapshot(snap) {
   if (!snap) return;
@@ -898,6 +903,7 @@ function restoreSnapshot(snap) {
   el("replace").checked = snap.replace;
   if (el("maxChange")) el("maxChange").value = snap.maxChange;
   if (el("interval")) el("interval").value = snap.interval;
+  el("onChange").checked = snap.watch;
   if (el("excludeJunk")) el("excludeJunk").checked = !!snap.excludeJunk;
   if (el("syncLimit")) el("syncLimit").value = snap.limitMb || "0";
   ready();
@@ -919,6 +925,7 @@ function updateScheduleIfOn() {
   });
 }
 if (el("interval")) el("interval").onchange = updateScheduleIfOn;
+el("onChange").onchange = updateScheduleIfOn;
 if (el("maxChange")) el("maxChange").onchange = updateScheduleIfOn;
 if (el("excludeJunk")) el("excludeJunk").onchange = updateScheduleIfOn;
 if (el("syncLimit")) el("syncLimit").onchange = updateScheduleIfOn;
@@ -1049,6 +1056,23 @@ task("", refresh);
 el("sendFiles").onclick = () => invoke("open_send_window", { paths: [] });
 /* Every folder this computer syncs on a schedule, however it was set up. */
 let syncedSeq = 0;
+// "ok at TIME", "ok at TIME: 1 file could not be read" or
+// "exit code 2 (host unreachable) at TIME: CAUSE", in words.
+function lastSync(text) {
+  const e = document.createElement("small");
+  const [, how, why, at, cause] = /^(ok|exit code \d+(?: \(([^)]*)\))?) at (\S+ \S+?)(?:: (.*))?$/.exec(text || "") || [];
+  if (!at) { e.textContent = "Not synced yet"; return e; }
+  const when = document.createElement("span"), what = document.createElement("span");
+  when.textContent = new Date(at.replace(" ", "T")).toLocaleString(document.documentElement.lang, { dateStyle: "medium", timeStyle: "short" }) + " · ";
+  when.translate = false;
+  what.textContent = how === "ok" && !cause ? "Last sync went well" : how === "ok" ? "Some files could not be read" : "Last sync failed: " + (why || "failed");
+  if (cause) e.title = cause;
+  if (cause || how !== "ok") e.className = "sync-warn";
+  e.append(when, what);
+  if (cause) { const more = document.createElement("span"); more.className = "sync-cause"; more.textContent = cause; e.append(more); }
+  return e;
+}
+window.addEventListener("focus", () => { if (!busy) syncedFolders().catch(() => {}); });
 async function syncedFolders() {
   const seq = ++syncedSeq;
   const all = el("locked").hidden ? await invoke("synced_folders").catch(() => []) : [];
@@ -1064,7 +1088,7 @@ async function syncedFolders() {
       await syncedFolders();
       await scheduleState();
     });
-    li.append(line("strong", s.folder + " ↔ " + s.host, true), line("small", "Every " + s.interval + (s.state === null ? " · missing from the scheduler, set it up again" : "")), stop);
+    li.append(line("strong", s.folder + " ↔ " + s.host, true), line("small", (s.watch ? "After a change and every " : "Every ") + s.interval + (s.state === null ? " · missing from the scheduler, set it up again" : "")), lastSync(s.last_sync), stop);
     return li;
   }));
 }

@@ -60,3 +60,5 @@
 .compare-actions{display:flex;justify-content:flex-end;gap:var(--space-2);flex-wrap:wrap}
 .compare-actions .primary{width:auto;min-height:0;padding:8px 16px}
 @media(max-width:680px){.compare-meta,.compare-grid{grid-template-columns:1fr}}
+#synced .sync-warn{color:var(--ochre)}
+.sync-cause{display:block;overflow-wrap:anywhere}

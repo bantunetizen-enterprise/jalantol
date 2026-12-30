@@ -209,10 +209,10 @@ const { createInterface } = require("node:readline");
       if (!/^((setup|share|sync|send)\.(html|js|css)|index\.html|(drive|workspace)\.(js|css)|(tokens|components)\.css|(storage|qr|sound|theme|lang|lang-drive)\.js)$/.test(name)) return route.abort();
       await route.fulfill({path:"web/drive/"+name});
     });
-    let signedIn=false, spoken=null, hashing=false, hashed=null, picked=[], sent=null, sends=[], answered=null, synced=[{host:"spark",folder:"/home/me/Read",interval:"1 hour",every_seconds:3600,state:"",last_sync:"ok"}], copied=[], page2="", menuOn=false, desk={offers:[],received:[],alerts:[]}, grants=[], port=0, locked=false, startup=false, sharing=null, opened=false, openedUrl="", saved=null, stored=false, pairStored=false, restores=0, stopRestore=null, cliServices=[], stoppedCli="";
+    let signedIn=false, spoken=null, hashing=false, hashed=null, picked=[], sent=null, sends=[], answered=null, synced=[{host:"spark",folder:"/home/me/Read",interval:"1 hour",every_seconds:3600,watch:true,state:"",last_sync:"exit code 3 (access key refused) at 2026-12-30 10:00:00: Invalid access key"}], copied=[], page2="", menuOn=false, desk={offers:[],received:[],alerts:[]}, grants=[], port=0, locked=false, startup=false, sharing=null, opened=false, openedUrl="", saved=null, stored=false, pairStored=false, restores=0, stopRestore=null, cliServices=[], stoppedCli="";
     // The sync page: its settings, the running sync and its last result.
     let syncSaved=null, syncing=false, progress="", lastSync=null, stopSync=null, syncRuns=0, scheduled=false, keySaved=false;
-    const syncOptions={host:"100.64.0.10",folder:"/project",mode:"two-way",delete:true,replace:false,max_change:30,interval:"1h"};
+    const syncOptions={host:"100.64.0.10",folder:"/project",mode:"two-way",delete:true,replace:false,max_change:30,interval:"1h",watch:true};
     const conflictRun={ok:false,out:"[2026-12-25 10:00:00] Sync started\nCONFLICT  notes.md  (both versions kept)\nSync: 0 sent, 0 received, 1 conflict\n",
       err:"Error: 1 conflict to resolve: make both versions the same, keep both under different names, or choose one with --keep-local PATH or --keep-remote PATH, then sync again\n",conflicts:["notes.md"],dry:false};
     const paths=["/source","/restore","/shared"];
@@ -808,6 +808,11 @@ const { createInterface } = require("node:readline");
     // Folders that sync by themselves are listed where syncs are set up.
     await desktop.evaluate(() => localStorage.setItem("jtLang", "en"));
     await desktop.goto("http://desktop.test/sync.html");
+    await desktop.getByText("After a change and every 1 hour").waitFor();
+    // How the last sync went is told, next to the button, not in its column.
+    const failed = desktop.locator("#synced .sync-warn");
+    assert.match(await failed.textContent(), /Last sync failed: access key refused.*Invalid access key/);
+    assert((await failed.boundingBox()).width > 200, "the last sync has no room");
     await desktop.click("#synced >> text=Stop syncing");
     await desktop.waitForSelector("#syncedBox[hidden]", { state: "attached" });
     await desktop.close();

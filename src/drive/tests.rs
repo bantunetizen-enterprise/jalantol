@@ -1503,6 +1503,76 @@ fn dashboard_fixture() {
     });
 }
 
+/// The rest is backed up, and what was backed up of the unreadable ones before
+/// stays in the new snapshot.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_does_not_stop_a_backup() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, h, _data) = fixture(false);
+    let mode = |name: &str, mode| {
+        fs::set_permissions(h.root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    fs::create_dir(h.root.join("private"))?;
+    for name in ["a.txt", "b.txt", "private/c.txt"] {
+        fs::write(h.root.join(name), name)?;
+    }
+    h.scan("", "archive", "once", true, "")?;
+    for _ in 0..3 {
+        h.work()?;
+    }
+    let members = |h: &Hub| -> Result<(i64, i64)> {
+        Ok(h.db().query_row(
+            "SELECT snap,count(*) FROM members WHERE snap=(SELECT max(id) FROM ready_snapshots) GROUP BY snap",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    let (first, files) = members(&h)?;
+    assert_eq!(files, 3);
+    fs::write(h.root.join("a.txt"), "a changed file")?;
+    fs::write(h.root.join("new.txt"), "new")?;
+    mode("b.txt", 0o000);
+    mode("private", 0o000);
+    if fs::read(h.root.join("b.txt")).is_ok() {
+        return Ok(()); // Run as root, which reads everything.
+    }
+    let plan = h.scan("", "archive", "once", false, "")?;
+    assert_eq!(plan["count"], 2, "{plan}");
+    assert_eq!(plan["unreadable"], json!(["b.txt", "private"]), "{plan}");
+    assert_eq!(plan["guard"], json!(null), "{plan}");
+    // Queued from the preview, as from the dashboard.
+    let done = h.scan("", "archive", "once", true, plan["token"].as_str().unwrap())?;
+    assert_eq!(done["unreadable"], json!(["b.txt", "private"]));
+    for _ in 0..3 {
+        h.work()?;
+    }
+    let (second, files) = members(&h)?;
+    assert!(second > first);
+    assert_eq!(files, 4);
+    // A schedule says so, and goes on.
+    h.db().execute(
+        "INSERT INTO schedules(source,dest,rule,next) VALUES ('','archive',?,1)",
+        [(chrono::Local::now() + chrono::Duration::hours(12))
+            .format("daily@%H:%M")
+            .to_string()],
+    )?;
+    h.schedules()?;
+    let (next, error): (i64, String) =
+        h.db()
+            .query_row("SELECT next,error FROM schedules", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+    assert!(next > now() + 300, "{next}");
+    assert!(
+        error.starts_with("2 files or folders could not be read"),
+        "{error}"
+    );
+    mode("private", 0o755);
+    mode("b.txt", 0o644);
+    Ok(())
+}
+
 #[test]
 fn catalog_roundtrip_and_snapshot_restore() -> Result<()> {
     let (_tmp, h, _data) = fixture(true);

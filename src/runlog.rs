@@ -59,6 +59,18 @@ pub fn outcome(code: u8) -> String {
 /// Separates a run's outcome from its cause on a `Finished` line.
 const BECAUSE: &str = "; because: ";
 
+static REMARK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Something a run that went well should still say on its last line.
+pub fn remark(text: String) {
+    if let Ok(mut r) = REMARK.lock() {
+        *r = Some(text);
+    }
+}
+pub fn remarked() -> Option<String> {
+    REMARK.lock().ok()?.take()
+}
+
 /// The `[time] Finished: …` line that ends a logged run, with the first line
 /// of the error that ended it, so `--schedule-status` can say what happened.
 pub fn finished(code: u8, cause: Option<&str>) -> String {
@@ -89,6 +101,19 @@ pub fn last_outcome(log: &Path) -> Option<String> {
         Some((what, cause)) => format!("{what} at {at}: {cause}"),
         None => format!("{what} at {at}"),
     })
+}
+
+/// How long ago the last run that went well ended, as far as the log tells.
+pub fn last_ok(log: &Path) -> Option<Duration> {
+    let bytes = fs::read(log).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let line = text.lines().rev().find(|l| {
+        let end = l.split_once(FINISHED).map(|(_, what)| what);
+        end.is_some_and(|what| what.starts_with("ok"))
+    })?;
+    let (at, _) = line.trim_start_matches('[').split_once(']')?;
+    let at = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S").ok()?;
+    (chrono::Local::now().naive_local() - at).to_std().ok()
 }
 
 /// Leave out one line per file; summaries, skips, conflicts and errors stay.

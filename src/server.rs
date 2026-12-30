@@ -56,7 +56,7 @@ pub fn shown(path: &Path) -> String {
 /// Advertised on every response so newer clients can use optional protocol
 /// features while older peers keep working.
 pub const FEATURES: &str = "tree,range,resume,delta,small,trash,ping,media,events,guest,stream,batch,keep,offer,\
-     files,dirs";
+     files,dirs,rmdir";
 /// Scoped single-file media stream ticket limits.
 const MEDIA_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
 const MEDIA_TICKET_MAX_LIFE: Duration = Duration::from_secs(4 * 3600);
@@ -3034,6 +3034,19 @@ async fn make_folder(s: &Shared, path: String) -> Result<(), Failure> {
 async fn trash(State(s): State<Shared>, Query(q): Query<Params>) -> Result<StatusCode, Failure> {
     let old = q.old.ok_or(INVALID)?;
     let rel = q.path;
+    if old == crate::client::FOLDER {
+        // Removes the folder only if nothing at all is left in it.
+        return blocking(move || {
+            files::resolve(&s.root, &rel).map_err(|_| INVALID)?;
+            match s.dir.symlink_metadata(&rel) {
+                Ok(m) if m.is_dir() => s.dir.remove_dir(&rel).map_err(|_| CONFLICT)?,
+                Ok(_) => return Err(CONFLICT),
+                Err(_) => return Err(MISSING),
+            }
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await;
+    }
     let (share, path) = (s.clone(), rel.clone());
     let stamp = blocking(move || match hashed(&share, &path)? {
         (hash, stamp) if hash == old => Ok(stamp),

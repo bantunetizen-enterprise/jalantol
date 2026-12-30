@@ -335,9 +335,143 @@ fn under(prefix: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// What neither side could be read of, for the end of a run.
+fn unreadable(local: &Listing, remote: &Listing) -> Vec<String> {
+    let mut all: Vec<String> = local.unreadable.clone();
+    all.extend(remote.unreadable.iter().map(|p| format!("{p} (share)")));
+    all
+}
+
+/// The part of a summary about them; a logged run's last line says it too.
+fn not_read(paths: &[String]) -> String {
+    let Some(first) = paths.first() else {
+        return String::new();
+    };
+    let n = count(paths.len(), "file or folder", "files or folders");
+    crate::runlog::remark(format!("{n} could not be read: {first}"));
+    format!(", {} could not be read", paths.len())
+}
+
 /// `1 conflict`, `2 conflicts`.
 pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Asks a host's `/file` to remove an empty folder instead of a file.
+pub const FOLDER: &str = "folder";
+
+/// What a listing could not read, or holds but does not sync, such as a link.
+/// Something is there, so it never counts as deleted.
+struct Unknown(HashSet<String>);
+impl Unknown {
+    fn of(list: &Listing) -> Self {
+        let paths = list.unreadable.iter().chain(&list.special);
+        Self(paths.cloned().collect())
+    }
+    /// Whether `path` is one of them or inside one.
+    fn covers(&self, path: &str) -> bool {
+        !self.0.is_empty()
+            && (self.0.contains(path) || ancestors(path).any(|dir| self.0.contains(dir)))
+    }
+}
+
+/// The folders `path` is in: `a/b/c` is in `a/b` and `a`.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(path.rsplit_once('/'), |(dir, _)| dir.rsplit_once('/')).map(|(d, _)| d)
+}
+
+/// One side of a two-way sync, for [`FolderPlan`].
+struct Side<'a> {
+    files: &'a BTreeMap<String, String>,
+    empty: &'a [String],
+    unknown: &'a Unknown,
+    /// Files this run moves to this side's trash.
+    trashed: HashSet<&'a str>,
+}
+impl Side<'_> {
+    fn folders(&self) -> BTreeSet<&str> {
+        let inside = self.files.keys().flat_map(|f| ancestors(f));
+        let empty = self.empty.iter();
+        inside
+            .chain(empty.flat_map(|d| std::iter::once(d.as_str()).chain(ancestors(d))))
+            .collect()
+    }
+}
+
+/// What a two-way sync does with folders that hold no files. The history
+/// remembers them as `path/`, so a folder deleted on one side does not come
+/// back from the other as an empty one.
+#[derive(Default)]
+struct FolderPlan {
+    /// Folders to make and to remove: on this computer, and on the share.
+    make: [Vec<String>; 2],
+    remove: [Vec<String>; 2],
+    /// Folders both sides have, or that are left as they are.
+    keep: Vec<String>,
+}
+impl FolderPlan {
+    fn new(
+        previous: &BTreeMap<String, String>,
+        sides: &[Side; 2],
+        delete: bool,
+        clashes: &HashSet<String>,
+    ) -> Self {
+        let known = |dir: &str| {
+            let prefix = format!("{dir}/");
+            let mut below = previous.range(prefix.clone()..);
+            below.next().is_some_and(|(k, _)| k.starts_with(&prefix))
+        };
+        let folders = [sides[0].folders(), sides[1].folders()];
+        let mut plan = Self::default();
+        for (i, side) in sides.iter().enumerate() {
+            let (other, theirs) = (&sides[1 - i], &folders[1 - i]);
+            let unsure = |dir: &str| {
+                other.unknown.covers(dir) || other.files.contains_key(dir) || collides(dir, clashes)
+            };
+            for dir in side.empty {
+                if theirs.contains(dir.as_str()) || (known(dir) && (unsure(dir) || !delete)) {
+                    plan.keep.push(dir.clone());
+                } else if !known(dir) && !unsure(dir) {
+                    plan.make[1 - i].push(dir.clone());
+                }
+            }
+            if !delete {
+                continue;
+            }
+            let staying: HashSet<&str> = side
+                .files
+                .keys()
+                .filter(|f| !side.trashed.contains(f.as_str()))
+                .flat_map(|f| ancestors(f))
+                .collect();
+            // Deepest first, so a folder is empty when its turn comes.
+            for dir in folders[i].iter().rev() {
+                if !theirs.contains(dir) && !staying.contains(dir) && known(dir) && !unsure(dir) {
+                    plan.remove[i].push((*dir).to_owned());
+                }
+            }
+        }
+        plan
+    }
+}
+
+/// `sync --delete` without `--max-change` still stops before it deletes a
+/// large part of one side: a disk that is not connected looks like a folder
+/// where everything was deleted. Small tidying up stays possible.
+fn check_deletions(
+    source: &str,
+    side: &str,
+    deleted: usize,
+    total: usize,
+    gone: bool,
+) -> Result<()> {
+    if (gone && deleted >= 2) || (deleted >= 10 && deleted * 100 > 30 * total) {
+        return Err(TooManyChanges(format!(
+            "stopped before writing anything: {deleted} of the {total} files {side} would be deleted, because they are gone {source}. Check that it is complete, for example that its disk is connected. See the files with --dry-run; if the deletions are right, run once with --max-change 100"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Stops a run before it changes more than `limit` percent of the files on
@@ -349,7 +483,7 @@ fn check_change(limit: Option<u8>, side: &str, changes: usize, total: usize) -> 
     // One edited file alone is not a sign of damage.
     if changes >= 2 && changes * 100 > usize::from(limit) * total {
         return Err(TooManyChanges(format!(
-            "stopped before writing anything: this run would overwrite or delete {changes} of the {total} files {side} ({}%), more than --max-change {limit}%. A folder that changed this much at once may be damaged, as by ransomware. See which files with --dry-run and open a few of them; if the change is expected, run once without --max-change",
+            "stopped before writing anything: this run would overwrite or delete {changes} of the {total} files {side} ({}%), more than --max-change {limit}%. A folder that changed this much at once may be damaged, as by ransomware. See which files with --dry-run and open a few of them; if the change is expected, run once with --max-change 100",
             changes * 100 / total
         ))
         .into());
@@ -415,6 +549,8 @@ struct Features {
     files: bool,
     /// The host takes empty folders in a batch.
     dirs: bool,
+    /// The host lists its empty folders and removes them for a sync.
+    rmdir: bool,
 }
 
 impl Features {
@@ -433,6 +569,7 @@ impl Features {
             trash: has("trash"),
             files: has("files"),
             dirs: has("dirs"),
+            rmdir: has("rmdir"),
         }
     }
 }
@@ -808,7 +945,31 @@ pub struct SyncLock {
     legacy: Option<(File, PathBuf)>,
 }
 
+/// Another sync of the same folder is running.
+#[derive(Debug)]
+struct Running(String);
+impl fmt::Display for Running {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "another Jalantol sync is already running for {}", self.0)
+    }
+}
+impl std::error::Error for Running {}
+
 impl SyncLock {
+    /// [`acquire`](Self::acquire), after waiting up to `limit` for another
+    /// sync of the folder: two scheduled runs at once are not a mistake.
+    pub fn wait(folder: &Path, push: bool, limit: Duration) -> Result<Self> {
+        let began = Instant::now();
+        loop {
+            match Self::acquire(folder, push) {
+                Err(e) if e.is::<Running>() && began.elapsed() < limit => {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                other => return other,
+            }
+        }
+    }
+
     pub fn acquire(folder: &Path, push: bool) -> Result<Self> {
         if !folder.try_exists()? {
             ensure!(!push, "local source does not exist");
@@ -823,12 +984,7 @@ impl SyncLock {
                 .truncate(false)
                 .open(path)
         };
-        let running = || {
-            anyhow!(
-                "another Jalantol sync is already running for {}",
-                folder.display()
-            )
-        };
+        let running = || anyhow::Error::new(Running(folder.display().to_string()));
         let file = open(&crate::state::create(&root)?.join("sync.lock"))?;
         fs2::FileExt::try_lock_exclusive(&file).map_err(|_| running())?;
         let path = root.join(LOCK_FILE);
@@ -1148,6 +1304,33 @@ impl Peer {
         self.list_with(path, ("tree", true))
     }
 
+    /// Calls `heard` once connected and for every change in the share, until
+    /// it says stop or the stream ends. False: the host has no such stream.
+    pub fn changes(&self, mut heard: impl FnMut() -> bool) -> Result<bool> {
+        let request = self.client.get(format!("{}/events", self.url));
+        let response = request
+            .bearer_auth(&*self.token)
+            .timeout(crate::watch::STREAM)
+            .send()
+            .map_err(unreachable)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !response.status().is_success() {
+            return Err(failed(response));
+        }
+        if !heard() {
+            return Ok(true);
+        }
+        for line in io::BufRead::lines(io::BufReader::new(response)) {
+            // Pings keep the stream open; only `data:` lines are changes.
+            if line?.starts_with("data:") && !heard() {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     fn chunks(&self, path: &str) -> Result<Chunks> {
         let req = self
             .client
@@ -1196,6 +1379,7 @@ impl Peer {
             share_uid: first.share_uid.clone(),
             folder: first.folder.clone(),
             write: first.write,
+            empty: first.empty.clone(),
             ..Listing::default()
         };
         let mut pending = vec![(String::new(), first)];
@@ -1204,6 +1388,7 @@ impl Peer {
         while let Some((dir, listing)) = pending.pop() {
             out.skipped += listing.skipped;
             out.unreadable.extend(listing.unreadable);
+            out.special.extend(listing.special);
             if listing.tree.is_some() && listing.tree.as_ref() == mine.get(&dir) {
                 same_below(&dir, &mut out.entries);
                 continue;
@@ -1509,11 +1694,15 @@ impl Peer {
             let rel = entry.path.strip_prefix(&inside);
             entry.path = rel.context("the host listed another folder")?.to_owned();
         }
+        all.empty = std::mem::take(&mut all.empty)
+            .into_iter()
+            .filter_map(|dir| Some(dir.strip_prefix(&inside)?.to_owned()))
+            .collect();
         if all.skipped > 0 {
             eprintln!("Hidden or unsupported entries skipped: {}", all.skipped);
         }
         for path in &all.unreadable {
-            eprintln!("UNREADABLE  {path}  (in use, vanished or changing; skipped)");
+            eprintln!("UNREADABLE  {path}  (no permission, in use or changing; skipped)");
         }
         fs::create_dir_all(&dest).with_context(|| format!("create {}", dest.display()))?;
         let root = dest.canonicalize()?;
@@ -3221,6 +3410,42 @@ impl Peer {
         Ok(())
     }
 
+    /// Makes empty folders on this computer (`here`) or on the share. Returns
+    /// those that could not be made.
+    fn make_folders(&self, root: &Path, dirs: &[String], here: bool) -> Result<Vec<String>> {
+        let mut missed = vec![];
+        let mut failed = |dir: &str, e: &anyhow::Error| {
+            eprintln!("FAILED  {dir}/  ({e:#})");
+            missed.push(dir.to_owned());
+        };
+        if here {
+            for dir in dirs {
+                if let Err(e) = files::resolve(root, dir).and_then(|d| Ok(fs::create_dir_all(d)?)) {
+                    failed(dir, &e);
+                }
+            }
+            return Ok(missed);
+        }
+        for some in dirs.chunks(500) {
+            let items = some.iter().map(|dir| {
+                let item = Item {
+                    path: dir.clone(),
+                    size: 0,
+                    hash: String::new(),
+                    dir: true,
+                };
+                (item, vec![])
+            });
+            let made = self.put_batch(items.collect(), &How::default())?;
+            for (dir, result) in some.iter().zip(made) {
+                if let Err(e) = result {
+                    failed(dir, &e);
+                }
+            }
+        }
+        Ok(missed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn reconcile(
         &self,
@@ -3279,10 +3504,18 @@ impl Peer {
             eprintln!("Note: {why}. The deletions below would not run.");
         }
         let (state, previous) = self.history(root, &remote, dry)?;
+        let unknown = [Unknown::of(&local), Unknown::of(&remote)];
+        let empty = [local.empty.clone(), remote.empty.clone()];
+        let unreadable = unreadable(&local, &remote);
         let (local, local_meta) = hashes(local)?;
         let (remote, remote_meta) = hashes(remote)?;
         let paths: BTreeSet<_> = local.keys().chain(remote.keys()).collect();
-        let clashes = colliding(paths.iter().map(|p| p.as_str()));
+        let clashes = colliding(
+            paths
+                .iter()
+                .map(|p| p.as_str())
+                .chain(empty.iter().flatten().map(String::as_str)),
+        );
         let mut next = Hashes::new();
         let mut jobs = vec![];
         let mut deletions = vec![];
@@ -3298,6 +3531,15 @@ impl Peer {
             let baseline = previous.get(path);
             let here = local.get(path);
             let there = remote.get(path);
+            // Not deleted: this side could not read it, or has a link there.
+            if (here.is_none() && unknown[0].covers(path))
+                || (there.is_none() && unknown[1].covers(path))
+            {
+                if let Some(b) = baseline {
+                    next.insert(path.clone(), b.clone());
+                }
+                continue;
+            }
             if !(here.is_some() && there.is_some()) && collides(path, &clashes) {
                 if !json_out {
                     println!("CONFLICT  {path}  (name differs only by case or Unicode form)");
@@ -3438,6 +3680,51 @@ impl Peer {
                 size: fsize,
             });
         }
+        for (path, hash) in &previous {
+            let gone = !local.contains_key(path) && !remote.contains_key(path);
+            if gone && !path.ends_with('/') && unknown.iter().any(|u| u.covers(path)) {
+                next.insert(path.clone(), hash.clone());
+            }
+        }
+        let folders = if self.features().rmdir {
+            let trashed = |here: bool| {
+                let on_side = deletions.iter().filter(move |d| d.here == here);
+                on_side.map(|d| d.path.as_str()).collect()
+            };
+            let side = |i: usize, files, here| Side {
+                files,
+                empty: &empty[i],
+                unknown: &unknown[i],
+                trashed: trashed(here),
+            };
+            let sides = [side(0, &local, true), side(1, &remote, false)];
+            FolderPlan::new(&previous, &sides, options.delete, &clashes)
+        } else {
+            // An older host does not tell which of its folders are empty.
+            let kept = previous.keys().filter_map(|k| k.strip_suffix('/'));
+            FolderPlan {
+                keep: kept.map(str::to_owned).collect(),
+                ..FolderPlan::default()
+            }
+        };
+        for (action, dirs) in [
+            ("GET", &folders.make[0]),
+            ("SEND", &folders.make[1]),
+            ("DELETE", &folders.remove[0]),
+            ("DELETE", &folders.remove[1]),
+        ] {
+            for dir in dirs {
+                plan.push(format!("{action}  {dir}/  (empty folder)"));
+                if json_out {
+                    json_items.push(serde_json::json!({
+                        "action": action,
+                        "path": format!("{dir}/"),
+                        "size": 0,
+                        "note": "(empty folder)",
+                    }));
+                }
+            }
+        }
         for (list, here) in [(&options.keep_local, true), (&options.keep_remote, false)] {
             for (i, path) in list.iter().enumerate() {
                 if !used.contains(&(here, i)) {
@@ -3460,7 +3747,16 @@ impl Peer {
                 + deletions.iter().filter(|d| d.here != push).count()
         };
         let allowed = check_change(max_change, "in this folder", changes(false), local.len())
-            .and_then(|()| check_change(max_change, "on the share", changes(true), remote.len()));
+            .and_then(|()| check_change(max_change, "on the share", changes(true), remote.len()))
+            .and_then(|()| {
+                let deleted = |here: bool| deletions.iter().filter(|d| d.here == here).count();
+                if max_change.is_some() {
+                    return Ok(());
+                }
+                let (here, there) = ("in this folder", "on the share");
+                check_deletions(there, here, deleted(true), local.len(), remote.is_empty())?;
+                check_deletions(here, there, deleted(false), remote.len(), local.is_empty())
+            });
         if allowed.is_err() && !dry {
             return allowed;
         }
@@ -3491,6 +3787,29 @@ impl Peer {
                     failures.push(d.path.clone());
                     next.insert(d.path.clone(), d.baseline.clone());
                 }
+            }
+            let marker = |dir: &str| (format!("{dir}/"), String::new());
+            next.extend(folders.keep.iter().map(|d| marker(d)));
+            for dir in &folders.remove[0] {
+                // A folder that still holds something, such as hidden files, stays.
+                let gone = files::resolve(root, dir).and_then(|d| Ok(fs::remove_dir(d)?));
+                if gone.is_err() {
+                    next.extend([marker(dir)]);
+                }
+            }
+            for dir in &folders.remove[1] {
+                if self.trash(dir, FOLDER).is_err() {
+                    next.extend([marker(dir)]);
+                }
+            }
+            for (dirs, here) in [(&folders.make[0], true), (&folders.make[1], false)] {
+                let missed = self.make_folders(root, dirs, here)?;
+                next.extend(
+                    dirs.iter()
+                        .filter(|d| !missed.contains(d))
+                        .map(|d| marker(d)),
+                );
+                failures.extend(missed.into_iter().map(|d| format!("{d}/")));
             }
             let progress = Mutex::new((next, Instant::now()));
             let saving = AtomicBool::new(false);
@@ -3549,6 +3868,7 @@ impl Peer {
                     "receive_bytes": receive_bytes,
                     "deleted": deletions.len(),
                     "conflicts": conflict_paths,
+                    "unreadable": unreadable,
                     "failures": failures,
                     "items": json_items,
                     "moved_bytes": moved,
@@ -3573,6 +3893,7 @@ impl Peer {
             if !failures.is_empty() {
                 summary += &format!(", {} failed", failures.len());
             }
+            summary += &not_read(&unreadable);
             if dry && send_bytes.saturating_add(receive_bytes) > 0 {
                 summary += &format!(
                     " ({} total)",
@@ -3689,6 +4010,7 @@ impl Peer {
         if let Some(rules) = ignore_ref {
             let before = remote.entries.len();
             remote.entries.retain(|e| !rules.is_ignored(&e.path, e.dir));
+            remote.empty.retain(|dir| !rules.is_ignored(dir, true));
             excluded_remote += before - remote.entries.len();
             if excluded_remote > 0 {
                 eprintln!("Excluded {excluded_remote} remote entries via ignore rules");
@@ -3705,7 +4027,9 @@ impl Peer {
         }
         for (side, list) in [("local", &local.unreadable), ("remote", &remote.unreadable)] {
             for path in list {
-                eprintln!("UNREADABLE  {side}  {path}  (in use, vanished or changing; skipped)");
+                eprintln!(
+                    "UNREADABLE  {side}  {path}  (no permission, in use or changing; skipped)"
+                );
             }
         }
         let result = if let Some(options) = two_way {
@@ -3736,11 +4060,26 @@ impl Peer {
         max_change: Option<u8>,
         json_out: bool,
     ) -> Result<()> {
+        let unreadable = unreadable(&local, &remote);
         let (src, dst) = if push {
             (local, remote)
         } else {
             (remote, local)
         };
+        let unknown = Unknown::of(&dst);
+        // An older host does not tell which of its folders are empty.
+        let mut folders = src.empty.clone();
+        if push && !self.features().rmdir {
+            folders.clear();
+        }
+        let there: HashSet<String> = dst
+            .entries
+            .iter()
+            .flat_map(|e| ancestors(&e.path))
+            .chain(dst.empty.iter().map(String::as_str))
+            .chain(dst.empty.iter().flat_map(|d| ancestors(d)))
+            .map(str::to_owned)
+            .collect();
         let mut hashes = BTreeMap::new();
         for entry in dst.entries {
             hashes.insert(entry.path, entry.hash.context("missing destination hash")?);
@@ -3765,6 +4104,11 @@ impl Peer {
             let old = hashes.get(&path);
             if old == Some(&hash) {
                 same += 1;
+                continue;
+            }
+            // The destination has something there that it cannot read.
+            if old.is_none() && unknown.covers(&path) {
+                skipped += 1;
                 continue;
             }
             if old.is_none() && collides(&path, &clashes) {
@@ -3798,6 +4142,23 @@ impl Peer {
                 size: entry.size,
             });
         }
+        folders.retain(|dir| {
+            files::validate(dir).is_ok()
+                && !there.contains(dir)
+                && !hashes.contains_key(dir)
+                && !unknown.covers(dir)
+                && !collides(dir, &clashes)
+        });
+        for dir in &folders {
+            plan.push(format!("ADD  {dir}/  (empty folder)"));
+            if json_out {
+                json_items.push(serde_json::json!({
+                    "action": "ADD",
+                    "path": format!("{dir}/"),
+                    "size": 0,
+                }));
+            }
+        }
         let allowed = check_change(
             max_change,
             if push {
@@ -3828,11 +4189,16 @@ impl Peer {
         }
         let began = Instant::now();
         let before_moved = MOVED.load(Ordering::Relaxed);
-        let failures = if dry_run {
+        let mut failures = if dry_run {
             vec![]
         } else {
             self.run(root, &jobs, cache, json_out, |_| {})
         };
+        let copied = jobs.len() - failures.len();
+        if !dry_run {
+            let missed = self.make_folders(root, &folders, !push)?;
+            failures.extend(missed.into_iter().map(|d| format!("{d}/")));
+        }
         let total_bytes: u64 = jobs.iter().map(|j| j.size).fold(0u64, u64::saturating_add);
         if json_out {
             let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before_moved);
@@ -3841,10 +4207,11 @@ impl Peer {
                 serde_json::json!({
                     "mode": if push { "push" } else { "pull" },
                     "dry_run": dry_run,
-                    "copied": if dry_run { jobs.len() } else { jobs.len() - failures.len() },
+                    "copied": if dry_run { jobs.len() } else { copied },
                     "total_bytes": total_bytes,
                     "identical": same,
                     "skipped": skipped,
+                    "unreadable": unreadable,
                     "failures": failures,
                     "items": json_items,
                     "moved_bytes": moved,
@@ -3855,9 +4222,10 @@ impl Peer {
             let mut summary = if dry_run {
                 format!("Plan: {} to copy", jobs.len())
             } else {
-                format!("Sync: {} copied", jobs.len() - failures.len())
+                format!("Sync: {copied} copied")
             };
             summary += &format!(", {same} identical, {skipped} skipped");
+            summary += &not_read(&unreadable);
             if !failures.is_empty() {
                 summary += &format!(", {} failed", failures.len());
             }
