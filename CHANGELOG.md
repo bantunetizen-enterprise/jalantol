@@ -59,6 +59,129 @@ Release notes for each tagged version. Older releases are described on the
 - `get` says why it cannot: no such file, or a folder where a file is needed.
   A share that ended at its download limit is reported as that.
 
+### Fixed after a review of the whole app
+
+Sync:
+
+- **Fixed: a synced folder on a disk that was not connected was made again and
+  filled with a copy of the whole share.** A folder that was synced before is
+  no longer recreated ("is its disk connected?"), and a two-way sync stops
+  with exit code 5 before copying everything back to a side that is suddenly
+  empty. `--max-change 100` lets it through once.
+- A file renamed only in case (`Report.pdf` → `report.pdf`) is renamed on the
+  other side too, instead of becoming a conflict that `--keep-local` could not
+  settle. A folder renamed only in case is still a conflict, and says so.
+- `sync --watch` ignores excluded and hidden files, its own writes and
+  downloads, and asks for the key only once. `--watch` with `--max-time` is
+  refused.
+- `schedules --watch` no longer reports "already running" as a failure: such a
+  run exits with code 8 and is not shown as the folder's last sync.
+- Folder listings retry while the host restarts, changed folders are compared
+  several at a time, and large downloads start right away instead of waiting
+  behind thousands of small files.
+- The summary counts what was actually sent, received and deleted. A run with
+  both conflicts and failures exits with the conflicts code. One unreadable file
+  is counted once, not once per folder above it.
+- With `--every`, conflicts and `--max-change` stops wait for the next
+  interval instead of retrying, and a sync started before Tailscale is up
+  waits for it.
+
+Google Drive backups:
+
+- **Fixed: a test restore that could not run, for example into an unplugged
+  disk, stopped all scheduled backups.** It is reported and tried again the
+  next day, and every other scheduled task runs on its own.
+- **Fixed: one file that is always being written, or whose upload waits for
+  review, left every snapshot unfinished.** It keeps its last backed-up
+  version in new snapshots.
+- **Fixed: a file saved while it was being backed up could be remembered with
+  the wrong checksum** and fail to upload for a month.
+- When the Google sign-in expires or Drive is full, uploads wait instead of
+  all going to review. They continue after **Reconnect** or once there is
+  space.
+- The tray counts uploads waiting for review as an alert, not as pending, and
+  agrees with `drive status --check`.
+- Backups that reuse a copy from a paired device keep that copy from being
+  cleaned up there. Uploads continue when someone deletes the Jalantol folder
+  in Google Drive.
+- Resuming a recovery-kit restore only continues into a folder an earlier
+  restore made, so newer files elsewhere are never replaced.
+  `restore-drive --resume` checks the SHA-256 of files already there.
+- The full recovery check no longer marks good copies as damaged because of a
+  quota or a sign-in problem. Cancelling an upload gives its share of the
+  daily limit back. Daily, weekly and monthly retention follows local time.
+- A token refresh no longer holds up every other Drive request.
+
+Shares and downloads:
+
+- **Fixed: a ZIP of a selection failed partway with "Duplicate filename"**
+  when a folder and a similarly named sibling (`photos`, `photos 2023`) were
+  both selected.
+- Shares with more than 50,000 files no longer re-read most of them on every
+  sync: the hash cache grows with the folder.
+- A large upload that arrived completely but could not be saved (the file was
+  open, or had changed) is not sent again: the retry only saves it.
+- A one-time guest link counts when the download finishes, so a dropped
+  connection no longer uses it up. A used or expired link says so instead of
+  "Invalid access key". Guest links and previews expire on time even when the
+  computer sleeps.
+- A probe of a file's last byte no longer ends a `--once` share, and devices
+  fetching a file in pieces can no longer go past `--max-downloads` together.
+- Cutting a big file into chunks no longer holds up other devices' listings,
+  and many downloads at once no longer slow uploads and sign-ins.
+- An inbox that asks first no longer turns away a sender reconnecting to
+  continue the same upload.
+- The trash names a second copy `name (deleted 2).ext`, so restoring never
+  mixes it up with a file really called `name (2).ext`. Older trash restores
+  as before.
+- Downloads carry a plain file name for tools such as `curl -OJ`, and a
+  `Last-Modified` date so players can resume big files safely.
+- A folder that no longer exists answers 404 "Folder not found".
+
+Browser page:
+
+- **A download that cannot start says why on the page**, instead of replacing
+  it and stopping uploads.
+- **Files, notes and voice notes added during an upload wait their turn**
+  instead of being lost. Cancel says what was not sent.
+- Photos shrunk with **Optimize photos** keep their folders when you upload a
+  folder.
+- A folder that was renamed or deleted on the host opens its nearest existing
+  parent instead of leaving you at the key screen.
+- Many arriving files refresh the page a few times, with one message. Your own
+  uploads no longer show as "New file arrived".
+- Audio or video paused for a while plays on where it was, and "downloads
+  left" updates as people download.
+- Search in a folder matches names only, like search in big folders. The type
+  filter, page, sort and search survive refreshes and Back.
+- Large files show how far checking is, busy hosts are waited for up to a
+  minute, and the speed after a resume is real.
+- Two grid tiles across on phones. Keyboard and screen-reader fixes for rows,
+  players and the status line.
+- The page warns before you leave during an upload, and keeps a phone's
+  screen on while it sends.
+
+Desktop app:
+
+- **Choosing a version after Preview says it runs the whole sync**, asks
+  first, and uses the options that were previewed. Keys 1, 2 and B in the
+  compare window are now Alt+1, Alt+2 and Alt+B.
+- **Changing a sync option no longer changes the background sync at once**:
+  the page shows what would change, with **Save to background sync** and
+  **Undo changes**.
+- In Indonesian, the pages no longer keep showing "Memulai berbagi…" or
+  "Memeriksa kunci…" after the step is done.
+- While the Drive agent starts or restarts, the dashboard in the desktop app
+  says so and connects by itself.
+- Favorites in the dashboard stay after it locks. **Stop sharing** asks first
+  when stopping locks everyone out.
+- "Keep all mine/theirs" also works for hundreds of conflicts on Windows.
+- Opening "Previous versions" shows the matching history at once. Errors from
+  **Show in folder** and from removing a recent folder are shown, and a link
+  too long for a QR code says so.
+- The send window checks less often when nothing is being sent, and the
+  dashboard redraws less in Indonesian.
+
 ### Sync and backup safety
 
 - **Fixed: `sync --two-way --delete` could delete files it could not read.** A
