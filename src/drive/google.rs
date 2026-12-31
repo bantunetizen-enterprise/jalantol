@@ -32,6 +32,8 @@ pub struct Google {
     ids: Mutex<Vec<String>>,
     /// Serializes `files/generateIds` refills so concurrent workers never stampede.
     fetching_ids: Mutex<()>,
+    /// Held while a new access token is fetched, so only one refresh runs.
+    refreshing: Mutex<()>,
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -51,6 +53,42 @@ pub fn retry_after(reason: &str) -> Option<i64> {
         .split_once("[after=")
         .and_then(|(_, rest)| rest.split_once(']'))
         .and_then(|(n, _)| n.parse().ok())
+}
+
+/// What a failed Drive request means for the rest of the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// A network blip, a 5xx, a rate limit: back off and try this file again.
+    Transient,
+    /// Paused, budget or coordinator: wait, the file itself is fine.
+    Hold,
+    /// The sign-in expired or was revoked: no upload can work until Reconnect.
+    SignIn,
+    /// The Drive is full: no upload can work until space is freed.
+    Full,
+    /// Something about this one file or its Drive copy.
+    File,
+}
+/// Sorts a Drive error by what it means for the other jobs. Account-wide
+/// faults stop every worker at once instead of sending each job to review.
+pub fn fault(reason: &str) -> Fault {
+    const SIGN_IN: [&str; 4] = [
+        "Google authorization expired",
+        "invalid_grant",
+        "Google token exchange failed",
+        "missing account",
+    ];
+    if reason.starts_with("retry:") {
+        Fault::Transient
+    } else if reason.starts_with("hold:") {
+        Fault::Hold
+    } else if SIGN_IN.iter().any(|m| reason.contains(m)) {
+        Fault::SignIn
+    } else if reason.contains("storageQuotaExceeded") || reason.contains("Drive is full") {
+        Fault::Full
+    } else {
+        Fault::File
+    }
 }
 
 fn valid(res: Response) -> Result<Response> {
@@ -79,6 +117,9 @@ fn valid(res: Response) -> Result<Response> {
         {
             bail!("retry: Drive rate limit{after}")
         }
+        403 if reason == "storageQuotaExceeded" => {
+            bail!("Drive is full (storageQuotaExceeded). Free space in Google Drive")
+        }
         409 => bail!("Drive HTTP 409 (exists)"),
         401 => bail!("Google authorization expired. Run drive login, then use Reconnect"),
         _ => bail!("Drive HTTP {status} ({reason})"),
@@ -100,6 +141,7 @@ impl Google {
             creating: Mutex::default(),
             ids: Mutex::default(),
             fetching_ids: Mutex::default(),
+            refreshing: Mutex::default(),
         })
     }
     /// A client for a local fake Drive: unit tests, and end-to-end tests of
@@ -119,6 +161,7 @@ impl Google {
             creating: Mutex::default(),
             ids: Mutex::default(),
             fetching_ids: Mutex::default(),
+            refreshing: Mutex::default(),
         }
     }
     /// The fake Drive's address, so a documentation fixture can point the CLI
@@ -143,38 +186,45 @@ impl Google {
         self.forget_folders();
         Ok(())
     }
-    fn access_token(&self) -> Result<zeroize::Zeroizing<String>> {
-        let mut cache = self.token.lock().unwrap();
-        if cache.0.is_empty() || Instant::now() >= cache.1 || SystemTime::now() >= cache.2 {
-            let creds = self.creds.lock().unwrap();
-            let creds = creds.as_ref().context("missing account")?;
-            cache.0 = zeroize::Zeroizing::new(creds.refresh()?);
-            let ttl = Duration::from_secs(3200);
-            cache.1 = Instant::now() + ttl;
-            cache.2 = SystemTime::now() + ttl;
-        }
-        Ok(cache.0.clone())
-    }
-    fn refresh_after_401(&self, failed_token: &str) -> Result<Option<zeroize::Zeroizing<String>>> {
-        let mut cache = self.token.lock().unwrap();
-        if cache.0.as_str() != failed_token
-            && !cache.0.is_empty()
+    /// The cached token while it is valid and is not `failed`.
+    fn cached_token(&self, failed: Option<&str>) -> Option<zeroize::Zeroizing<String>> {
+        let cache = self.token.lock().unwrap();
+        (!cache.0.is_empty()
+            && failed != Some(cache.0.as_str())
             && Instant::now() < cache.1
-            && SystemTime::now() < cache.2
-        {
-            return Ok(Some(cache.0.clone()));
+            && SystemTime::now() < cache.2)
+            .then(|| cache.0.clone())
+    }
+    /// One refresh at a time, with the network call outside the token lock:
+    /// reading a valid token, or `reconnect`, never waits for Google.
+    fn renew(&self, failed: Option<&str>) -> Result<Option<zeroize::Zeroizing<String>>> {
+        let _one = self.refreshing.lock().unwrap();
+        // Another worker may have renewed it while this one waited.
+        if let Some(t) = self.cached_token(failed) {
+            return Ok(Some(t));
         }
-        let creds = self.creds.lock().unwrap();
-        let Some(creds) = creds.as_ref() else {
-            return Ok(None);
+        let fresh = {
+            let creds = self.creds.lock().unwrap();
+            let Some(creds) = creds.as_ref() else {
+                return Ok(None);
+            };
+            creds.refresh_for()?
         };
-        cache.1 = Instant::now();
-        cache.2 = SystemTime::UNIX_EPOCH;
-        cache.0 = zeroize::Zeroizing::new(creds.refresh()?);
-        let ttl = Duration::from_secs(3200);
+        let (token, ttl) = fresh;
+        let mut cache = self.token.lock().unwrap();
+        cache.0 = zeroize::Zeroizing::new(token);
         cache.1 = Instant::now() + ttl;
         cache.2 = SystemTime::now() + ttl;
         Ok(Some(cache.0.clone()))
+    }
+    fn access_token(&self) -> Result<zeroize::Zeroizing<String>> {
+        if let Some(t) = self.cached_token(None) {
+            return Ok(t);
+        }
+        self.renew(None)?.context("missing account")
+    }
+    fn refresh_after_401(&self, failed_token: &str) -> Result<Option<zeroize::Zeroizing<String>>> {
+        self.renew(Some(failed_token))
     }
     fn request(&self, req: RequestBuilder) -> Result<Response> {
         let retry_req = req.try_clone();

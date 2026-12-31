@@ -729,13 +729,22 @@ pub fn restore_drive(
     let root = output.canonicalize()?;
     // Files are committed only once they are verified, so one already in
     // place with the recorded length came from an earlier, interrupted run.
+    // Where the upload recorded the plaintext SHA-256, that is checked too.
     let mut todo = vec![];
     let mut there = 0usize;
     for f in inv.newest.values() {
         let path = files::resolve(&root, &f.rel)?;
-        match fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() && m.len() == f.length => there += 1,
-            _ => todo.push(f.clone()),
+        let kept = match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.len() == f.length => f
+                .original
+                .as_ref()
+                .is_none_or(|want| files::hash(&path).ok().as_ref() == Some(want)),
+            _ => false,
+        };
+        if kept {
+            there += 1;
+        } else {
+            todo.push(f.clone());
         }
     }
     catalog::space(&root, todo.iter().map(|f| f.length).sum())?;

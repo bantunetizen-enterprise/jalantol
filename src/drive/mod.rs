@@ -676,6 +676,11 @@ struct Runtime {
     read_only: bool,
     keys: BTreeMap<String, zeroize::Zeroizing<String>>,
     congestion: std::sync::atomic::AtomicI64,
+    /// Until when (Unix seconds) no worker claims a job, after the sign-in
+    /// expired or Drive was full: one try per hold, not a whole queue to review.
+    account_hold: std::sync::atomic::AtomicI64,
+    /// The hold is for a full Drive: a working sign-in does not lift it.
+    held_for_space: std::sync::atomic::AtomicBool,
     /// Parsed `prefs` row; cleared whenever it is written.
     prefs: Mutex<Option<Prefs>>,
     /// Cached size of temporary files in the data directory and when it was measured.

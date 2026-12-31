@@ -580,8 +580,16 @@ impl Hub {
         if op == "cancel" {
             let data: String =
                 db.query_row("SELECT data FROM jobs WHERE id=?", [id], |r| r.get(0))?;
-            let job: Job = serde_json::from_str(&data)?;
+            drop(db);
+            let mut job: Job = serde_json::from_str(&data)?;
             job.discard_parts(self);
+            // A cancelled job gives back what it reserved of the day's budget.
+            if job.give_back(self) {
+                let _ = self.db().execute(
+                    "UPDATE jobs SET data=json_remove(data,'$.reservation') WHERE id=?",
+                    [id],
+                );
+            }
         }
         if matches!(op, "resume" | "priority") {
             self.wake_workers();
@@ -806,6 +814,104 @@ impl Hub {
             )
             .optional()?)
     }
+    /// Runs one periodic task in its own error scope, so a failing task never
+    /// stops the ones after it. Its last error is kept as `task:<name>` (shown
+    /// by `attention`) and logged once per distinct message, not every tick.
+    pub(super) fn periodic(&self, name: &str, run: impl FnOnce() -> Result<()>) {
+        let key = format!("task:{name}");
+        let before = self.config(&key).ok().flatten().unwrap_or_default();
+        match run() {
+            Ok(()) => {
+                if !before.is_empty() {
+                    let _ = self.set(&key, "");
+                    self.changed();
+                }
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if message != before {
+                    self.log(&format!("{name} failed"), &message);
+                    let _ = self.set(&key, &message);
+                    self.changed();
+                }
+            }
+        }
+    }
+    /// Drive works for this account again (an upload verified, or a check or
+    /// Reconnect succeeded): lift the queue-wide hold and bring back the jobs
+    /// that stopped only because the sign-in expired or Drive was full.
+    /// A verified upload proves both; a check or Reconnect (`space` false)
+    /// proves only the sign-in, so a hold for a full Drive stays.
+    pub(super) fn account_recovered_for(&self, space: bool) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let full = self.runtime.held_for_space.load(Relaxed);
+        if space || !full {
+            self.runtime.account_hold.store(0, Relaxed);
+            self.runtime.held_for_space.store(false, Relaxed);
+        }
+        let sign_in = "error LIKE '%Google authorization expired%' OR error LIKE '%invalid_grant%'
+               OR error LIKE '%Google token exchange failed%'";
+        let space_errors = if space {
+            " OR error LIKE '%storageQuotaExceeded%'"
+        } else {
+            ""
+        };
+        let n = self.db().execute(
+            &format!(
+                "UPDATE jobs SET state='queued',next=0,error='' WHERE state IN ('review','queued')
+                 AND ({sign_in}{space_errors})"
+            ),
+            [],
+        )?;
+        if n > 0 {
+            self.log("reconnected", &format!("{n} uploads queued again"));
+            self.wake_workers();
+            self.changed();
+        }
+        Ok(())
+    }
+    /// The sign-in works again: see `account_recovered_for`.
+    pub(super) fn account_recovered(&self) -> Result<()> {
+        self.account_recovered_for(false)
+    }
+    /// Health canary: once a month restore one small random file end to end
+    /// (download, decrypt, checksum, write) and record it. A test that cannot
+    /// start is recorded as a failed proof and tried again a day later.
+    pub(super) fn monthly_test_restore(self: &Arc<Self>) -> Result<()> {
+        let month = Local::now().format("%Y-%m").to_string();
+        if self.config("sample")?.as_ref() == Some(&month) {
+            return Ok(());
+        }
+        let retry_at = self
+            .config("sample_retry")?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if retry_at > now() {
+            // Still failed: keep saying so until the retry a day later.
+            let last = self.config("sample_error")?.unwrap_or_default();
+            ensure!(last.is_empty(), "{last}");
+            return Ok(());
+        }
+        let Some(id) = self.canary_job()? else {
+            return Ok(());
+        };
+        match self.restore_job(id, false, true) {
+            Ok(()) => {
+                self.set("sample", &month)?;
+                self.set("sample_retry", "")?;
+                self.set("sample_error", "")?;
+                Ok(())
+            }
+            Err(e) => {
+                self.set("sample_retry", &(now() + 86400).to_string())?;
+                self.set("sample_error", &e.to_string())?;
+                let proof = serde_json::json!({"at":now(),"ok":false,"test":true,
+                    "detail":format!("Test restore could not start: {e}")});
+                self.set("proven", &proof.to_string())?;
+                Err(e)
+            }
+        }
+    }
     /// Stops new uploads, lets running ones reach a checkpoint, and leaves a
     /// clean, checkpointed catalog behind.
     pub fn shutdown(&self) {
@@ -855,6 +961,11 @@ impl Hub {
             .runtime
             .stopping
             .load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .runtime
+                .account_hold
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > now()
         {
             return Ok(false);
         }
@@ -918,11 +1029,29 @@ impl Hub {
             } else {
                 reason
             };
+            let fault = google::fault(&reason);
             let delay = if reason == "hold: Daily budget reached" {
                 300
-            } else if reason.starts_with("hold:") {
+            } else if fault == google::Fault::Hold {
                 5
-            } else if reason.starts_with("retry:") {
+            } else if matches!(fault, google::Fault::SignIn | google::Fault::Full) {
+                // Every other upload would fail the same way: hold the whole
+                // queue, keep this job queued, and say why once.
+                let wait = if fault == google::Fault::SignIn {
+                    300
+                } else {
+                    900
+                };
+                self.runtime.held_for_space.store(
+                    fault == google::Fault::Full,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                self.runtime
+                    .account_hold
+                    .store(now() + wait, std::sync::atomic::Ordering::Relaxed);
+                self.set("health", &reason)?;
+                wait
+            } else if fault == google::Fault::Transient {
                 // Transient Drive errors back off up to 30 minutes; only a failure
                 // that outlives a working link ends in review (see above).
                 self.runtime
@@ -953,6 +1082,14 @@ impl Hub {
             self.runtime
                 .last_ok
                 .store(now(), std::sync::atomic::Ordering::Relaxed);
+            if self
+                .runtime
+                .account_hold
+                .swap(0, std::sync::atomic::Ordering::Relaxed)
+                != 0
+            {
+                self.account_recovered_for(true)?;
+            }
             // The link works again: bring jobs that were backing off forward.
             if j.retries == 0 {
                 self.db().execute(
@@ -1172,7 +1309,10 @@ impl Hub {
                 {
                     return;
                 }
-                let result = (|| -> Result<()> {
+                // Each periodic task runs in its own error scope: one that fails
+                // (a test restore into an unplugged disk, a full queue) must never
+                // stop the backups scheduled after it.
+                h.periodic("reconcile", || {
                     if refresh < now() {
                         refresh = now() + 300;
                         if let Err(e) = h.reconcile() {
@@ -1180,28 +1320,42 @@ impl Hub {
                             h.changed();
                         }
                     }
-                    let p = h.prefs()?;
-                    if maintenance <= now()
-                        && !h
+                    Ok(())
+                });
+                let p = match h.prefs() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("Schedule: {e}");
+                        h.flush_log();
+                        thread::park_timeout(Duration::from_secs(10));
+                        continue;
+                    }
+                };
+                if maintenance <= now()
+                    && !h
+                        .runtime
+                        .housekeeping_active
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    maintenance = now() + 900;
+                    let worker = h.clone();
+                    thread::spawn(move || {
+                        if let Err(e) = worker.housekeeping() {
+                            worker.log("maintenance", &e.to_string());
+                        }
+                        worker
                             .runtime
                             .housekeeping_active
-                            .swap(true, std::sync::atomic::Ordering::AcqRel)
-                    {
-                        maintenance = now() + 900;
-                        let worker = h.clone();
-                        thread::spawn(move || {
-                            if let Err(e) = worker.housekeeping() {
-                                worker.log("maintenance", &e.to_string());
-                            }
-                            worker
-                                .runtime
-                                .housekeeping_active
-                                .store(false, std::sync::atomic::Ordering::Release);
-                        });
-                    }
-                    if p.paused || h.config("power")?.is_some_and(|s| !s.is_empty()) {
-                        return Ok(());
-                    }
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    });
+                }
+                let held = p.paused
+                    || h.config("power")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| !s.is_empty());
+                if !held {
+                    h.periodic("retention", || {
                     if next_review <= now() {
                         next_review = now() + 3600;
                         let key = format!("{}:{}:{}", day(), p.archive_days, p.keep_models);
@@ -1230,48 +1384,58 @@ impl Hub {
                             });
                         }
                     }
-                    if p.monthly
-                        && next_audit <= now()
-                        && h.config("audit_at")?
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .unwrap_or(0)
-                            < now() - 30 * 86400
-                        && !h
-                            .runtime
-                            .audit_active
-                            .swap(true, std::sync::atomic::Ordering::AcqRel)
-                    {
-                        next_audit = now() + 3600;
-                        let audit = h.clone();
-                        thread::spawn(move || {
-                            if let Err(e) = audit.audit() {
-                                audit.log("audit failed", &e.to_string());
-                            }
-                            audit
+                    Ok(())
+                    });
+                    h.periodic("audit", || {
+                        if p.monthly
+                            && next_audit <= now()
+                            && h.config("audit_at")?
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(0)
+                                < now() - 30 * 86400
+                            && !h
                                 .runtime
                                 .audit_active
-                                .store(false, std::sync::atomic::Ordering::Release);
-                        });
-                    }
-                    if p.monthly {
-                        let month = Local::now().format("%Y-%m").to_string();
-                        if h.config("sample")?.as_ref() != Some(&month) {
-                            // Health canary: once a month restore one small random file
-                            // end to end (download, decrypt, checksum, write) and record it.
-                            if let Some(id) = h.canary_job()? {
-                                h.restore_job(id, false, true)?;
-                                h.set("sample", &month)?;
-                            }
+                                .swap(true, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            next_audit = now() + 3600;
+                            let audit = h.clone();
+                            thread::spawn(move || {
+                                if let Err(e) = audit.audit() {
+                                    audit.log("audit failed", &e.to_string());
+                                }
+                                audit
+                                    .runtime
+                                    .audit_active
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                            });
                         }
-                    }
-                    if p.autokit && next_kit <= now() && h.kit_due()? {
-                        next_kit = now() + 600;
-                        h.kit_in_background(Hub::auto_kit);
-                    }
-                    h.schedules()
-                })();
-                if let Err(e) = result {
-                    eprintln!("Schedule: {e}")
+                        Ok(())
+                    });
+                    h.periodic("test restore", || {
+                        if p.monthly {
+                            h.monthly_test_restore()?;
+                        }
+                        Ok(())
+                    });
+                    h.periodic("recovery kit", || {
+                        if p.autokit && next_kit <= now() && h.kit_due()? {
+                            next_kit = now() + 600;
+                            h.kit_in_background(Hub::auto_kit);
+                        }
+                        Ok(())
+                    });
+                    h.periodic("shared copy schedule", || {
+                        if !h.peers.is_empty() && h.config("pins_day")?.as_ref() != Some(&day()) {
+                            h.set("pins_day", &day())?;
+                            let agent = h.clone();
+                            thread::spawn(move || {
+                                agent.periodic("shared copy renewal", || agent.renew_pins());
+                            });
+                        }
+                        Ok(())
+                    });
+                    h.periodic("schedules", || h.schedules());
                 }
                 h.flush_log();
                 thread::park_timeout(Duration::from_secs(10));

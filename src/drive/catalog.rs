@@ -374,6 +374,8 @@ impl Hub {
         }
         self.set("health", "")?;
         self.set("last_check", &now().to_string())?;
+        // The sign-in works again: uploads held for it go on.
+        self.account_recovered()?;
         self.changed();
         Ok(())
     }
@@ -881,6 +883,34 @@ pub fn restore_kit(
     restore_kit_resumable(input, output, key, backup, google, pick, false)
 }
 
+/// Left in a restore's output folder until the restore finished, so `--resume`
+/// only continues into a folder a restore made and never replaces live files.
+pub(super) const RESTORE_MARK: &str = ".jalantol-restore";
+
+/// Before a restore writes into `root`: a resumed restore needs the marker an
+/// earlier run left (or an empty folder); every run leaves the marker.
+pub(super) fn begin_restore(root: &Path, resume: bool) -> Result<()> {
+    let mark = root.join(RESTORE_MARK);
+    if resume && !mark.is_file() {
+        let empty = fs::read_dir(root)?.next().is_none();
+        ensure!(
+            empty,
+            "{} was not made by an interrupted restore: restore into a new folder instead, so no newer file is replaced",
+            crate::server::shown(root)
+        );
+    }
+    fs::write(
+        &mark,
+        b"An unfinished Jalantol restore. Removed when it is done.\n",
+    )?;
+    Ok(())
+}
+
+/// The restore into `root` is complete: it is no longer resumable.
+pub(super) fn end_restore(root: &Path) {
+    let _ = fs::remove_file(root.join(RESTORE_MARK));
+}
+
 pub fn restore_kit_resumable(
     input: &Path,
     output: &Path,
@@ -1011,6 +1041,7 @@ pub fn restore_kit_resumable(
         fs::create_dir(output)?;
     }
     let root = output.canonicalize()?;
+    begin_restore(&root, resume)?;
     let mut todo = Vec::with_capacity(jobs.len());
     let (mut skipped_n, mut skipped_bytes, mut needed_bytes) = (0u64, 0u64, 0u64);
     for j in jobs {
@@ -1030,6 +1061,7 @@ pub fn restore_kit_resumable(
     }
     space(&root, needed_bytes)?;
     if todo.is_empty() {
+        end_restore(&root);
         println!("Restored and verified {n} files");
         return Ok(());
     }
@@ -1093,6 +1125,7 @@ pub fn restore_kit_resumable(
     if let Some(err) = first_err.into_inner().unwrap() {
         return Err(err);
     }
+    end_restore(&root);
     println!("Restored and verified {n} files");
     Ok(())
 }

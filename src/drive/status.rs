@@ -21,6 +21,79 @@ fn holds(db: &rusqlite::Connection) -> Result<Vec<Value>> {
         .unwrap_or_default())
 }
 
+/// What needs a person, read the same way for the tray and for
+/// `drive status --check`, so the two cannot disagree.
+pub(super) struct Attention {
+    pub review: i64,
+    pub held: Vec<Value>,
+    pub health: String,
+    pub trashed: i64,
+    pub deleted: i64,
+    /// Versions that failed a check, other than trashed or deleted ones.
+    pub flagged: i64,
+    /// Schedules with an error that is not explained by a held upload.
+    pub failing: Vec<(String, String, String)>,
+    /// Background tasks (test restore, recovery kit, …) whose last run failed.
+    pub tasks: Vec<(String, String)>,
+}
+impl Attention {
+    pub fn read(db: &rusqlite::Connection) -> Result<Self> {
+        let review: i64 =
+            db.query_row("SELECT count(*) FROM jobs WHERE state='review'", [], |r| {
+                r.get(0)
+            })?;
+        let gone = |reason: &str| -> Result<i64> {
+            Ok(db.query_row(
+                "SELECT count(*) FROM invalid WHERE reason=?",
+                [reason],
+                |r| r.get(0),
+            )?)
+        };
+        let (trashed, deleted) = (gone(catalog::TRASHED)?, gone(catalog::DELETED)?);
+        let invalid: i64 = db.query_row("SELECT count(*) FROM invalid", [], |r| r.get(0))?;
+        let held = holds(db)?;
+        let health: String = db
+            .query_row("SELECT v FROM meta WHERE k='health'", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default();
+        // A held upload also leaves its schedule with an error: counted once.
+        let failing = db
+            .prepare("SELECT source,dest,error FROM schedules WHERE error!='' ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String, String)>>>()?
+            .into_iter()
+            .filter(|(source, dest, _)| {
+                !held
+                    .iter()
+                    .any(|h| h["source"] == *source && h["dest"] == *dest)
+            })
+            .collect();
+        let tasks = db
+            .prepare("SELECT substr(k,6),v FROM meta WHERE k LIKE 'task:%' AND v!='' ORDER BY k")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        Ok(Self {
+            review,
+            held,
+            health,
+            trashed,
+            deleted,
+            flagged: invalid - trashed - deleted,
+            failing,
+            tasks,
+        })
+    }
+    /// How many separate things need a person.
+    pub fn count(&self) -> usize {
+        self.held.len()
+            + usize::from(!self.health.is_empty())
+            + usize::from(self.trashed > 0 || self.deleted > 0 || self.flagged > 0)
+            + self.failing.len()
+            + usize::from(self.review > 0)
+            + self.tasks.len()
+    }
+}
+
 fn place(h: &Value) -> String {
     let dest = h["dest"].as_str().unwrap_or_default();
     match h["source"].as_str().unwrap_or_default() {
@@ -79,18 +152,17 @@ pub fn status_with(
             })?,
         )
     };
-    let (uploading, queued, review) = (count("uploading")?, count("queued")?, count("review")?);
-    let gone = |reason: &str| -> Result<i64> {
-        Ok(db.query_row(
-            "SELECT count(*) FROM invalid WHERE reason=?",
-            [reason],
-            |r| r.get(0),
-        )?)
-    };
-    let (trashed, deleted) = (gone(catalog::TRASHED)?, gone(catalog::DELETED)?);
-    let flagged: i64 = db.query_row("SELECT count(*) FROM invalid", [], |r| r.get(0))?;
-    let flagged = flagged - trashed - deleted;
-    let held = holds(&db)?;
+    let (uploading, queued) = (count("uploading")?, count("queued")?);
+    let Attention {
+        review,
+        held,
+        health,
+        trashed,
+        deleted,
+        flagged,
+        failing,
+        tasks,
+    } = Attention::read(&db)?;
     say!("{device}");
     match &last {
         Some((at, dest, files)) => say!("  Last backup: {} ({dest}, {files} files)", when(*at)),
@@ -121,10 +193,6 @@ pub fn status_with(
     say!("  Backup copies moved to the Drive Trash outside Jalantol: {trashed}");
     say!("  Backup copies deleted from Drive outside Jalantol: {deleted}");
     say!("  Versions that failed a check: {flagged}");
-    let health: String = db
-        .query_row("SELECT v FROM meta WHERE k='health'", [], |r| r.get(0))
-        .optional()?
-        .unwrap_or_default();
     let schedules = db
         .prepare("SELECT id,source,dest,rule,next,error FROM schedules ORDER BY id")?
         .query_map([], |r| {
@@ -138,17 +206,6 @@ pub fn status_with(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // A held upload also leaves its schedule with an error: counted once.
-    let failing: Vec<(String, String, String)> = schedules
-        .iter()
-        .filter(|(_, source, dest, _, _, error)| {
-            !error.is_empty()
-                && !held
-                    .iter()
-                    .any(|h| h["source"] == *source && h["dest"] == *dest)
-        })
-        .map(|(_, source, dest, _, _, error)| (source.clone(), dest.clone(), error.clone()))
-        .collect();
     if !schedules.is_empty() {
         say!("  Schedules ({}):", schedules.len());
         for (id, source, dest, rule, next, error) in &schedules {
@@ -170,6 +227,9 @@ pub fn status_with(
     }
     for (source, dest, error) in &failing {
         say!("  Schedule for {dest} {source} failed: {error}");
+    }
+    for (task, error) in &tasks {
+        say!("  Last {task} failed: {error}");
     }
     let mut stale = false;
     if let Some(limit) = max_age {
@@ -285,6 +345,11 @@ pub fn status_with(
     if review > 0 {
         todo.push("uploads wait for review in Transfers".into());
     }
+    for (task, _) in &tasks {
+        todo.push(format!(
+            "the {task} keeps failing: see the log in the dashboard"
+        ));
+    }
     let todo_count = todo.len();
     if json_out {
         let payload = json!({
@@ -300,6 +365,10 @@ pub fn status_with(
             "failing_schedules": failing
                 .iter()
                 .map(|(source, dest, error)| json!({"source": source, "dest": dest, "error": error}))
+                .collect::<Vec<_>>(),
+            "failing_tasks": tasks
+                .iter()
+                .map(|(task, error)| json!({"task": task, "error": error}))
                 .collect::<Vec<_>>(),
             "schedules": schedules
                 .iter()

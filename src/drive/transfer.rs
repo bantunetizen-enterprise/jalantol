@@ -467,10 +467,47 @@ impl Job {
         }
         Ok(())
     }
+    /// Settles the reservation of a job that will not go on: what reached
+    /// Drive is counted, the rest goes back to the day's budget.
+    pub(super) fn give_back(&mut self, h: &Hub) -> bool {
+        let Some((ticket, start, n)) = self.reservation.take() else {
+            return false;
+        };
+        let sent = self.done.saturating_sub(start).min(n);
+        h.receipt(&ticket, sent, sent == 0);
+        true
+    }
     /// Gives back a reservation left over from an attempt that never reached Drive.
     fn release(&mut self, h: &Hub) {
         if let Some((ticket, _, _)) = self.reservation.take() {
             h.receipt(&ticket, 0, true);
+        }
+    }
+    /// The Drive folder saved for this job is gone (someone deleted
+    /// `Jalantol/<device>/…`): find or make it again and retry, instead of
+    /// failing every attempt against the dead folder.
+    fn missing_parent(
+        &mut self,
+        h: &Hub,
+        id: i64,
+        folder: &str,
+        e: anyhow::Error,
+    ) -> anyhow::Error {
+        if !e.to_string().contains("HTTP 404") {
+            return e;
+        }
+        h.google.forget_folders();
+        match h.google.folder(folder) {
+            Ok(parent) => {
+                self.parent = parent;
+                self.session.clear();
+                self.done = 0;
+                if let Err(e) = self.checkpoint(h, id) {
+                    return e;
+                }
+                anyhow::anyhow!("retry: the Drive folder for this file was gone; it was made again")
+            }
+            Err(e) => e,
         }
     }
     fn upload_small(&mut self, h: &Hub, id: i64, file: &mut fs::File, body: &Value) -> Result<()> {
@@ -627,11 +664,16 @@ impl Job {
         }
         let body = json!({"id":self.remote,"name":name,"parents":[self.parent],"mimeType":"application/octet-stream","appProperties":props});
         if total == 0 {
-            let m = h.google.create_empty(&body)?;
+            let m = match h.google.create_empty(&body) {
+                Ok(m) => m,
+                Err(e) => return Err(self.missing_parent(h, id, &place.folder, e)),
+            };
             return self.finish(h, id, m, None);
         }
         if total <= SMALL && self.session.is_empty() && self.done == 0 {
-            return self.upload_small(h, id, &mut file, &body);
+            return self
+                .upload_small(h, id, &mut file, &body)
+                .map_err(|e| self.missing_parent(h, id, &place.folder, e));
         }
         let mut session = String::new();
         if !self.session.is_empty() {
@@ -656,7 +698,10 @@ impl Job {
         }
         self.release(h);
         if session.is_empty() {
-            session = h.google.begin(&body, total)?;
+            session = match h.google.begin(&body, total) {
+                Ok(s) => s,
+                Err(e) => return Err(self.missing_parent(h, id, &place.folder, e)),
+            };
             self.session = hex::encode(auth::seal(&h.vault, session.as_bytes(), &self.remote)?);
             self.done = 0;
         }

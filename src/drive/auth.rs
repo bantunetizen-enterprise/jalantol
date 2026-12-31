@@ -356,17 +356,26 @@ fn exchange(form: &[(&str, &str)]) -> Result<Value> {
     Ok(response.json()?)
 }
 impl Credentials {
-    pub fn refresh(&self) -> Result<String> {
-        let v = exchange(&[
+    /// A new access token and how long to use it: Google's `expires_in` less
+    /// five minutes, so a token never expires in the middle of a request.
+    pub fn refresh_for(&self) -> Result<(String, std::time::Duration)> {
+        let v = self.exchange_refresh()?;
+        let token: String = v["access_token"]
+            .as_str()
+            .context("no Google access token")?
+            .into();
+        let secs = v["expires_in"]
+            .as_u64()
+            .map_or(3200, |s| s.saturating_sub(300).clamp(60, 3500));
+        Ok((token, std::time::Duration::from_secs(secs)))
+    }
+    fn exchange_refresh(&self) -> Result<Value> {
+        exchange(&[
             ("client_id", &self.client_id),
             ("client_secret", &self.client_secret),
             ("refresh_token", &self.refresh_token),
             ("grant_type", "refresh_token"),
-        ])?;
-        Ok(v["access_token"]
-            .as_str()
-            .context("no Google access token")?
-            .into())
+        ])
     }
     pub fn load(path: &Path, key: &[u8; 32]) -> Result<Self> {
         let plain = Zeroizing::new(unseal(

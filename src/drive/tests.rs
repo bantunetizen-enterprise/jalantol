@@ -30,6 +30,8 @@ struct Store {
     /// Name, parents, kind and creation order of every file and folder.
     meta: BTreeMap<String, Value>,
     created: usize,
+    /// Every upload request answers this status and Drive error reason.
+    refuse: Option<(StatusCode, &'static str)>,
 }
 impl Store {
     fn record(&mut self, id: &str, m: &Value) {
@@ -138,6 +140,15 @@ async fn simulate(
         s.files.insert(key.clone(), vec![]);
         s.finished.insert(key.clone(), true);
         return metadata(&s, &key);
+    }
+    if let Some((status, reason)) = s.refuse
+        && url.starts_with("/upload/")
+    {
+        return (
+            status,
+            Json(json!({"error":{"errors":[{"reason":reason}]}})),
+        )
+            .into_response();
     }
     if url == "/upload/drive/v3/files" && uri.query().is_some_and(|q| q.contains("multipart")) {
         *s.calls.entry("multipart").or_default() += 1;
@@ -3424,5 +3435,237 @@ fn slow_rename_encrypt_is_held_while_benign_archives_are_not() -> Result<()> {
         why.contains("looks encrypted") || why.contains("stopped looking like their type"),
         "{why}"
     );
+    Ok(())
+}
+
+#[test]
+fn drive_faults_are_sorted_by_what_they_mean_for_the_queue() {
+    use google::{Fault, fault};
+    assert_eq!(
+        fault("retry: Drive HTTP 503 (backendError)"),
+        Fault::Transient
+    );
+    assert_eq!(fault("hold: Paused"), Fault::Hold);
+    assert_eq!(
+        fault("Google authorization expired. Run drive login, then use Reconnect"),
+        Fault::SignIn
+    );
+    assert_eq!(
+        fault("Google sign-in expired or was revoked (invalid_grant). Apps …"),
+        Fault::SignIn
+    );
+    assert_eq!(
+        fault("Drive is full (storageQuotaExceeded). Free space in Google Drive"),
+        Fault::Full
+    );
+    assert_eq!(fault("Drive HTTP 404 Not Found (notFound)"), Fault::File);
+    // A scrub only calls what the bytes prove "damaged".
+    let damaged = |s: &str| reliability::damaged_copy(&anyhow::anyhow!("{s}"));
+    assert!(damaged("download checksum failed"));
+    assert!(damaged("wrong key or damaged encrypted record"));
+    assert!(!damaged("Drive HTTP 403 Forbidden (downloadQuotaExceeded)"));
+    assert!(!damaged(
+        "Google authorization expired. Run drive login, then use Reconnect"
+    ));
+    assert!(!damaged("original backup key required"));
+}
+
+#[test]
+fn a_full_drive_or_expired_sign_in_holds_the_queue_instead_of_failing_it() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let states = |h: &Hub| -> Result<Vec<String>> {
+        Ok(h.db()
+            .prepare("SELECT state FROM jobs ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    for (status, reason) in [
+        (StatusCode::FORBIDDEN, "storageQuotaExceeded"),
+        (StatusCode::UNAUTHORIZED, "authError"),
+    ] {
+        let (_tmp, h, data) = fixture(false);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(h.root.join(name), name)?;
+        }
+        h.scan("", "archive", "once", true, "")?;
+        data.lock().unwrap().refuse = Some((status, reason));
+        assert!(h.work()?);
+        // One try, then every worker waits: nothing goes to review.
+        assert!(!h.work()?, "{reason}: the queue must be held");
+        assert_eq!(states(&h)?, ["queued", "queued", "queued"], "{reason}");
+        assert!(!h.config("health")?.unwrap_or_default().is_empty());
+        // A working check proves the sign-in, not free space.
+        h.reconcile()?;
+        assert_eq!(
+            h.runtime.account_hold.load(Relaxed) > now(),
+            status == StatusCode::FORBIDDEN,
+            "{reason}"
+        );
+        // Time passes, the cause is gone, the held jobs go on.
+        data.lock().unwrap().refuse = None;
+        h.runtime.account_hold.store(1, Relaxed);
+        h.db().execute("UPDATE jobs SET next=0", [])?;
+        while h.work()? {}
+        assert_eq!(h.runtime.account_hold.load(Relaxed), 0);
+        assert_eq!(states(&h)?, ["done", "done", "done"], "{reason}");
+    }
+    // Jobs that went to review for a sign-in before this release come back
+    // after a working check (Reconnect runs one).
+    let (_tmp, h, _data) = fixture(false);
+    fs::write(h.root.join("a.txt"), "a")?;
+    h.scan("", "archive", "once", true, "")?;
+    h.db().execute(
+        "UPDATE jobs SET state='review',error='Google authorization expired. Run drive login, then use Reconnect'",
+        [],
+    )?;
+    h.reconcile()?;
+    assert_eq!(states(&h)?, ["queued"]);
+    while h.work()? {}
+    assert_eq!(states(&h)?, ["done"]);
+    Ok(())
+}
+
+#[test]
+fn a_failing_test_restore_never_stops_scheduled_backups() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    fs::write(h.root.join("small.txt"), b"proof")?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    // The restore folder is on a disk that was unplugged.
+    fs::remove_dir_all(&h.restore)?;
+    h.db().execute(
+        "INSERT INTO schedules(source,dest,rule,next) VALUES ('','archive','daily@03:00',1)",
+        [],
+    )?;
+    // The scheduler's order: the test restore first, the schedules after it.
+    h.periodic("test restore", || h.monthly_test_restore());
+    h.periodic("schedules", || h.schedules());
+    let next: i64 = h
+        .db()
+        .query_row("SELECT next FROM schedules", [], |r| r.get(0))?;
+    assert!(next > now(), "the schedule ran: {next}");
+    // The failure is on record, for the tray and `drive status --check`.
+    let tasks = status::Attention::read(&h.db())?.tasks;
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0].0, "test restore");
+    let proof: Value = serde_json::from_str(&h.config("proven")?.context("no proof")?)?;
+    assert_eq!(proof["ok"], false, "{proof}");
+    assert!(h.tray_summary()?["attention"].as_u64() >= Some(1));
+    // It is tried again a day later, not every ten seconds, and keeps saying so.
+    let retry: i64 = h.config("sample_retry")?.context("no retry")?.parse()?;
+    assert!(retry > now() + 3600);
+    assert!(h.monthly_test_restore().is_err());
+    h.periodic("test restore", || h.monthly_test_restore());
+    assert_eq!(status::Attention::read(&h.db())?.tasks.len(), 1);
+    // Back on a plugged-in disk, the next try passes and the alert clears.
+    fs::create_dir(&h.restore)?;
+    h.set("sample_retry", "1")?;
+    h.periodic("test restore", || h.monthly_test_restore());
+    assert!(status::Attention::read(&h.db())?.tasks.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_file_waiting_in_review_does_not_hold_every_snapshot_open() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    fs::write(h.root.join("a.txt"), "a")?;
+    fs::write(h.root.join("b.txt"), "b")?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    // a.txt changed and its upload ended in review.
+    fs::write(h.root.join("a.txt"), "a, changed")?;
+    h.scan("", "archive", "once", true, "")?;
+    h.db()
+        .execute("UPDATE jobs SET state='review' WHERE state='queued'", [])?;
+    fs::write(h.root.join("b.txt"), "b, changed")?;
+    h.scan("", "archive", "once", true, "")?;
+    while h.work()? {}
+    let (snap, files, unfinished): (i64, i64, bool) = h.db().query_row(
+        "SELECT s.id,(SELECT count(*) FROM members WHERE snap=s.id),
+                EXISTS(SELECT 1 FROM unfinished WHERE snap=s.id)
+         FROM snapshots s ORDER BY id DESC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert!(!unfinished);
+    assert_eq!(files, 2, "a.txt keeps its last backed-up version");
+    let ready: Option<i64> = h
+        .db()
+        .query_row("SELECT max(id) FROM ready_snapshots", [], |r| r.get(0))?;
+    assert_eq!(ready, Some(snap));
+    Ok(())
+}
+
+#[test]
+fn hashes_are_cached_only_for_files_that_held_still() -> Result<()> {
+    let (_tmp, h, _data) = fixture(false);
+    fs::write(h.root.join("doc.txt"), "the final text")?;
+    h.scan("", "archive", "once", false, "")?;
+    let f = fs::File::open(h.root.join("doc.txt"))?;
+    let st = scan::stamp(&f)?;
+    let cached: Vec<(i64, i64, String)> = h
+        .db()
+        .prepare("SELECT size,modified,hash FROM hash_cache WHERE path='doc.txt'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if st.change == 0 || st.file_id.is_empty() {
+        assert!(cached.is_empty());
+        return Ok(());
+    }
+    assert_eq!(
+        cached,
+        [(
+            st.size as i64,
+            st.modified as i64,
+            hex::encode(Sha256::digest(b"the final text"))
+        )]
+    );
+    // The cache is only written when the stamps before and after the read agree.
+    let mut moved = scan::stamp(&f)?;
+    assert!(scan::same_stamp(&st, &moved));
+    moved.modified += 1;
+    assert!(!scan::same_stamp(&st, &moved));
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_upload_gives_back_its_budget() -> Result<()> {
+    let (_tmp, h, data) = fixture(true);
+    fs::write(
+        h.root.join("big.bin"),
+        vec![7u8; transfer::CHUNK as usize * 2 + 5],
+    )?;
+    h.scan("", "archive", "once", true, "")?;
+    data.lock().unwrap().interrupt = true;
+    h.work()?;
+    let (state, j) = job(&h)?;
+    assert_eq!(state, "queued");
+    let id: i64 = h
+        .db()
+        .query_row("SELECT max(id) FROM jobs", [], |r| r.get(0))?;
+    let reserved = j.reservation.is_some();
+    h.control(id, "cancel")?;
+    assert_eq!(h.accounting()?["pending"], 0, "{}", h.accounting()?);
+    if reserved {
+        assert!(job(&h)?.1.reservation.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_restore_resumes_only_into_a_folder_a_restore_made() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tmp.path().join("Documents");
+    fs::create_dir(&live)?;
+    fs::write(live.join("report.txt"), "newer local edit")?;
+    assert!(catalog::begin_restore(&live, true).is_err());
+    // A new restore leaves its mark; an interrupted one can go on.
+    let out = tmp.path().join("Restored");
+    fs::create_dir(&out)?;
+    catalog::begin_restore(&out, false)?;
+    fs::write(out.join("a.txt"), "restored")?;
+    catalog::begin_restore(&out, true)?;
+    catalog::end_restore(&out);
+    assert!(catalog::begin_restore(&out, true).is_err());
     Ok(())
 }

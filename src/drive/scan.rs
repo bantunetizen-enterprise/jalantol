@@ -71,6 +71,10 @@ fn identity(_: &fs::File) -> Result<(u64, String)> {
 fn scan_stamp(f: &fs::File) -> Result<Stamp> {
     stamp(f)
 }
+/// Every part of two stamps agrees: the file did not change between them.
+pub(super) fn same_stamp(a: &Stamp, b: &Stamp) -> bool {
+    a.size == b.size && a.modified == b.modified && a.change == b.change && a.file_id == b.file_id
+}
 pub fn stamp(f: &fs::File) -> Result<Stamp> {
     let m = f.metadata()?;
     let (change, file_id) = identity(f).unwrap_or_default();
@@ -227,6 +231,8 @@ struct Batch {
     skipped_paths: Vec<String>,
     /// Files and folders the system did not let this scan read.
     unreadable: Vec<String>,
+    /// Files being written or already queued: their last version stands in.
+    busy: Vec<String>,
 }
 /// Whether the file system caused `e`, not the catalog or Google: then only
 /// this one file is left out.
@@ -259,7 +265,18 @@ impl Batch {
         }
     }
     fn skip(&mut self, path: &str, reason: &str) {
-        self.deferred |= reason != "excluded";
+        // A file that is always being written (a log, a mailbox) or whose upload
+        // waits in the queue keeps its last backed-up version in this snapshot,
+        // like an unreadable one, so it cannot hold every snapshot open.
+        if reason == "recently written" || reason == "already queued" {
+            if self.busy.len() < 100_000 {
+                self.busy.push(path.to_owned());
+            } else {
+                self.deferred = true;
+            }
+        } else {
+            self.deferred |= reason != "excluded";
+        }
         self.excluded += 1;
         if self.skipped_paths.len() < 100_000 {
             self.skipped_paths.push(path.to_owned());
@@ -450,6 +467,7 @@ impl Hub {
             signals: guard::Signals::default(),
             skipped_paths: vec![],
             unreadable: vec![],
+            busy: vec![],
         });
         // One time for every upload this scan plans: its backup run.
         let run = run_id();
@@ -541,14 +559,18 @@ impl Hub {
                                             hash.update(&buf[..n]);
                                         }
                                         let hash = hex::encode(hash.finalize());
-                                        if st.change != 0 && !st.file_id.is_empty() {
+                                        // Cache only a hash of a file that held still while it
+                                        // was read, under the stamp it had before the read: a
+                                        // torn read cached under the final stamp would be
+                                        // trusted for a month.
+                                        let after = scan_stamp(&f)?;
+                                        if st.change != 0
+                                            && !st.file_id.is_empty()
+                                            && same_stamp(&st, &after)
+                                        {
                                             let flush_batch = {
                                                 let mut l = learned.lock().unwrap();
-                                                l.push((
-                                                    path.clone(),
-                                                    scan_stamp(&f)?,
-                                                    hash.clone(),
-                                                ));
+                                                l.push((path.clone(), after, hash.clone()));
                                                 (l.len() >= 1000).then(|| std::mem::take(&mut *l))
                                             };
                                             if let Some(chunk) = flush_batch {
@@ -733,10 +755,14 @@ impl Hub {
         // What was backed up of them before stays part of the new snapshot. A
         // watch delta builds on the last snapshot, which has them already.
         let mut carried = std::collections::HashSet::new();
-        if delta.is_none() && !unreadable.is_empty() {
-            for (id, j) in self.last_members(source, dest, &unreadable)? {
-                carried.insert(j.path.clone());
-                b.put(j, Some(id))?;
+        let busy = std::mem::take(&mut b.busy);
+        if delta.is_none() && !(unreadable.is_empty() && busy.is_empty()) {
+            let mut wanted = unreadable.clone();
+            wanted.extend(busy);
+            for (id, j) in self.last_members(source, dest, &wanted)? {
+                if carried.insert(j.path.clone()) {
+                    b.put(j, Some(id))?;
+                }
             }
         }
         b.plan.execute_batch("COMMIT")?;

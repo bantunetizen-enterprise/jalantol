@@ -345,6 +345,7 @@ impl Hub {
                 &self.identify(),
             )?;
             *self.runtime.bridge.account.lock().unwrap() = None;
+            self.account_recovered()?;
         }
         if matches!(op, "pause" | "resume" | "stop") {
             let d = dest.as_ref().context("No active watch")?;

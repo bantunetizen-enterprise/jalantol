@@ -33,6 +33,22 @@ impl Hub {
     pub(super) fn local_matches(&self, v: &Value) -> Result<Value> {
         let hashes = v["hashes"].as_array().context("missing hashes")?;
         ensure!(hashes.len() <= 128, "too many hashes");
+        // A peer whose snapshots use objects of this device renews their pins:
+        // a file it never changes again never looks them up again, and
+        // retention here must not trash what its backups still need.
+        if let Some(pins) = v["pin"].as_array() {
+            ensure!(pins.len() <= 128, "too many pins");
+            let db = self.db();
+            let mut q = db.prepare_cached(
+                "INSERT INTO pinned SELECT ?1,NULL,?2 WHERE EXISTS(SELECT 1 FROM jobs WHERE j_remote=?1)
+                 ON CONFLICT(remote) DO UPDATE SET expires=max(coalesce(expires,0),excluded.expires) WHERE kit IS NULL",
+            )?;
+            for remote in pins.iter().filter_map(Value::as_str) {
+                if google::valid_id(remote) {
+                    q.execute(params![remote, now() + 30 * 86400])?;
+                }
+            }
+        }
         let mut found = BTreeMap::new();
         if !self.prefs()?.dedup && !(v["repair"] == true && self.prefs()?.heal) {
             return Ok(json!(found));
@@ -79,6 +95,40 @@ impl Hub {
             );
         }
         Ok(json!(found))
+    }
+    /// Objects this device's backups reuse from paired devices: asks each peer
+    /// to keep them for another 30 days. Run once a day.
+    pub(super) fn renew_pins(&self) -> Result<()> {
+        if self.peers.is_empty() {
+            return Ok(());
+        }
+        let borrowed: Vec<String> = self
+            .reader()?
+            .prepare(
+                "SELECT DISTINCT j_remote FROM jobs WHERE state IN ('done','restoring') AND j_remote!=''
+                 AND j_remote NOT IN (SELECT remote FROM managed)",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if borrowed.is_empty() {
+            return Ok(());
+        }
+        let mut failed = vec![];
+        for (name, host) in &self.peers {
+            for chunk in borrowed.chunks(128) {
+                let request = json!({"op":"matches","device":name,"hashes":[],"pin":chunk});
+                if let Err(e) = self.call(host, &request) {
+                    failed.push(format!("{name}: {e}"));
+                    break;
+                }
+            }
+        }
+        ensure!(
+            failed.is_empty(),
+            "could not renew shared copies on {}",
+            failed.join("; ")
+        );
+        Ok(())
     }
     pub(super) fn matches(&self, v: &Value, skip: Option<&str>) -> Result<Value> {
         let mut all = self.local_matches(v)?;

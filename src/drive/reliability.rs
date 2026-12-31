@@ -513,21 +513,32 @@ impl Hub {
             let j: Job = serde_json::from_str(data)?;
             let good = if self.google.meta(&j.remote)?.is_some_and(|m| j.same(&m)) {
                 match j.read_back(self, std::io::sink()) {
-                    Ok(wire) => wire == j.checksum,
+                    Ok(wire) => Some(wire == j.checksum),
+                    // Only what the bytes themselves prove counts as damage.
+                    Err(e) if damaged_copy(&e) => Some(false),
+                    // A network blip, an expired sign-in or a full quota says
+                    // nothing about the copy: stop and check again later.
                     Err(e)
-                        if e.to_string().starts_with("retry:")
+                        if google::fault(&e.to_string()) != google::Fault::File
                             || e.downcast_ref::<std::io::Error>().is_some() =>
                     {
                         return Err(e);
                     }
-                    Err(_) => false,
+                    // Something about this one file that is not damage (a
+                    // download quota, a missing older key): move on without a verdict.
+                    Err(e) => {
+                        self.log("scrub", &format!("Job {id} not checked: {e}"));
+                        None
+                    }
                 }
             } else {
-                false
+                Some(false)
             };
             let mut db = self.db();
             let tx = db.transaction()?;
-            if good {
+            if good.is_none() {
+                // No verdict: only the cursor moves.
+            } else if good == Some(true) {
                 tx.execute("DELETE FROM damage WHERE remote=?", [&j.remote])?;
                 tx.execute(
                     "DELETE FROM invalid WHERE job IN(SELECT id FROM jobs WHERE j_remote=? AND j_hash=?)",
@@ -547,7 +558,7 @@ impl Hub {
                 [id.to_string()],
             )?;
             tx.commit()?;
-            checked += 1;
+            checked += usize::from(good.is_some());
         }
         let last = rows.last().map_or(cursor, |x| x.0);
         if rows.len() < limit
@@ -732,6 +743,19 @@ impl Hub {
     }
 }
 
+/// Whether a read-back failed because of the stored bytes: a wrong checksum,
+/// a wrong length, or a frame that does not decrypt.
+pub(super) fn damaged_copy(e: &anyhow::Error) -> bool {
+    const DAMAGE: [&str; 5] = [
+        "download checksum failed",
+        "extra data after download",
+        "wrong key or damaged encrypted record",
+        "truncated encrypted record",
+        "Drive checksum mismatch",
+    ];
+    let text = format!("{e:#}");
+    google::fault(&text) == google::Fault::File && DAMAGE.iter().any(|m| text.contains(m))
+}
 fn keep_bucket(set: &mut BTreeSet<String>, key: String, limit: usize) -> bool {
     set.len() < limit && set.insert(key)
 }
@@ -763,7 +787,11 @@ impl Hub {
                 months.clear();
                 last = Some(key);
             }
-            let time = chrono::DateTime::from_timestamp(at, 0).context("Bad snapshot timestamp")?;
+            // Days, weeks and months as the person living here counts them,
+            // not UTC: at UTC+7 a 06:00 backup belongs to today, not yesterday.
+            let time = chrono::DateTime::from_timestamp(at, 0)
+                .context("Bad snapshot timestamp")?
+                .with_timezone(&chrono::Local);
             let keep = keep_bucket(&mut days, time.format("%F").to_string(), p.keep_daily)
                 | keep_bucket(&mut weeks, time.format("%G-%V").to_string(), p.keep_weekly)
                 | keep_bucket(

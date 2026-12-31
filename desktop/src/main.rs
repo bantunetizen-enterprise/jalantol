@@ -4295,6 +4295,12 @@ fn say(item: &MenuItem<tauri::Wry>, text: &str) {
 /// `op: "status"` payload so the system tray surfaces them even when the
 /// dashboard window is closed.
 fn drive_alerts(v: &Value) -> usize {
+    // Agents that count it themselves use the same reading as
+    // `drive status --check`; the rest is for older agents.
+    if let Some(n) = v["attention"].as_u64() {
+        return usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    let review = usize::from(v["review"].as_u64().unwrap_or(0) > 0);
     let info = &v["info"];
     let held = info["held"].as_array().map_or(0, Vec::len);
     let health = usize::from(!info["health"].as_str().unwrap_or_default().is_empty());
@@ -4318,7 +4324,7 @@ fn drive_alerts(v: &Value) -> usize {
                 .count()
         })
         .unwrap_or(0);
-    held + health + damaged + failing
+    held + health + damaged + failing + review
 }
 
 struct TrayItems {
@@ -4516,7 +4522,10 @@ fn monitor(
                 Ok(v) => {
                     let alerts = drive_alerts(&v);
                     state.lock().unwrap().alerts = alerts;
-                    let count = v["count"].as_u64().unwrap_or(0);
+                    // Uploads that wait for review will not retry by themselves:
+                    // they are an alert, not "pending".
+                    let review = v["review"].as_u64().unwrap_or(0);
+                    let count = v["count"].as_u64().unwrap_or(0).saturating_sub(review);
                     let uploading = v["uploading"].as_u64().unwrap_or(0);
                     let paused = v["paused"].as_bool().unwrap_or(false);
                     let drain = v["drain"].as_bool().unwrap_or(false);
@@ -4556,6 +4565,14 @@ fn monitor(
                             format!("{count} pending · {mb:.1} MB left · port {port}"),
                             format!("{count} menunggu · sisa {mb:.1} MB · port {port}"),
                         )
+                    };
+                    let base = if review > 0 {
+                        either(
+                            format!("{base} · {review} need review"),
+                            format!("{base} · {review} perlu ditinjau"),
+                        )
+                    } else {
+                        base
                     };
                     let noted = either(
                         format!("{alerts} {}", if alerts == 1 { "alert" } else { "alerts" }),
@@ -5781,6 +5798,11 @@ mod tests {
         });
         // 1 held + 1 health + 1 damaged + 1 unrelated failing schedule = 4
         assert_eq!(drive_alerts(&held), 4);
+        // Uploads waiting for review are an alert, not something "pending".
+        let review = json!({"info": {}, "schedules": [], "review": 3});
+        assert_eq!(drive_alerts(&review), 1);
+        // An agent's own count wins: it is what `drive status --check` says.
+        assert_eq!(drive_alerts(&json!({"attention": 2, "info": {}})), 2);
     }
 
     #[cfg(windows)]

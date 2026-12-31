@@ -125,42 +125,42 @@ impl Hub {
             [],
             |r| r.get(0),
         )?;
-        let (invalid, trashed, deleted): (u64, u64, u64) = db.query_row(
-            "SELECT count(*), coalesce(sum(reason=?1),0), coalesce(sum(reason=?2),0) FROM invalid",
-            [catalog::TRASHED, catalog::DELETED],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let schedules = db
-            .prepare("SELECT source,dest,error FROM schedules WHERE error!=''")?
-            .query_map([], |r| {
-                Ok(json!({
-                    "source": r.get::<_, String>(0)?,
-                    "dest": r.get::<_, String>(1)?,
-                    "error": r.get::<_, String>(2)?,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The same reading as `drive status --check`, so the tray and the
+        // command never disagree about what needs a person.
+        let attention = status::Attention::read(&db)?;
         drop(db);
         let prefs = self.prefs().ok();
         let paused = prefs.as_ref().is_some_and(|p| p.paused);
         let drain = prefs.as_ref().is_some_and(|p| p.drain);
         let power = self.config("power")?.unwrap_or_default();
-        let health = self.config("health")?.unwrap_or_default();
+        let schedules = attention
+            .failing
+            .iter()
+            .map(|(source, dest, error)| json!({"source": source, "dest": dest, "error": error}))
+            .collect::<Vec<_>>();
+        let tasks = attention
+            .tasks
+            .iter()
+            .map(|(task, error)| json!({"task": task, "error": error}))
+            .collect::<Vec<_>>();
         Ok(json!({
             "count": count,
             "uploading": uploading,
+            "review": attention.review,
             "paused": paused || drain,
             "drain": drain,
             "power": power,
+            "attention": attention.count(),
             "info": {
                 "remaining": remaining,
-                "held": self.holds()?,
-                "health": health,
-                "trashed": trashed,
-                "deleted": deleted,
-                "invalid": invalid,
+                "held": attention.held,
+                "health": attention.health,
+                "trashed": attention.trashed,
+                "deleted": attention.deleted,
+                "invalid": attention.trashed + attention.deleted + attention.flagged,
             },
             "schedules": schedules,
+            "tasks": tasks,
         }))
     }
     pub(super) fn snapshot(&self, query: &Value) -> Result<Value> {
