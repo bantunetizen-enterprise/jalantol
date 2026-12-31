@@ -190,6 +190,25 @@ fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// Drop every item that a selected folder already covers. A byte-wise sort
+/// puts `photos 2023` between `photos` and `photos/a.jpg`, so the check looks
+/// at every selected ancestor, not just the previous item.
+fn covered(items: Vec<(String, bool)>) -> Vec<(String, bool)> {
+    let folders: std::collections::HashSet<String> = items
+        .iter()
+        .filter(|(_, dir)| *dir)
+        .map(|(p, _)| p.clone())
+        .collect();
+    items
+        .into_iter()
+        .filter(|(path, _)| {
+            !path
+                .match_indices('/')
+                .any(|(at, _)| folders.contains(&path[..at]))
+        })
+        .collect()
+}
+
 fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -199,7 +218,7 @@ fn leaf(path: &str) -> &str {
 pub(super) fn page(s: &Share, q: &Params, write: bool) -> Result<Page, Failure> {
     let source = files::Source::Confined(&s.dir);
     let list = |rel: &str| files::list_from(&source, &s.root, rel, false, write, None);
-    let mut listing = list(&q.path).map_err(|_| INVALID)?;
+    let mut listing = list(&q.path).map_err(|e| listing_failure(&e))?;
     let term = q.q.to_lowercase();
     let matching =
         |e: &files::Entry| term.is_empty() || leaf(&e.path).to_lowercase().contains(&term);
@@ -391,21 +410,9 @@ pub(super) async fn archive(
             }
             raw.push((trimmed.to_owned(), meta.is_dir()));
         }
-        // Sort, deduplicate, and fold children covered by an already-selected ancestor folder.
         raw.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut items: Vec<(String, bool)> = Vec::with_capacity(raw.len());
-        for (path, is_dir) in raw {
-            if let Some((prev_path, prev_dir)) = items.last()
-                && (*prev_path == path
-                    || (*prev_dir
-                        && path.len() > prev_path.len()
-                        && path.starts_with(prev_path)
-                        && path.as_bytes()[prev_path.len()] == b'/'))
-            {
-                continue;
-            }
-            items.push((path, is_dir));
-        }
+        raw.dedup_by(|a, b| a.0 == b.0);
+        let items = covered(raw);
         let clean_paths: Vec<String> = items.iter().map(|(p, _)| p.clone()).collect();
         // Names inside the archive are relative to the deepest folder shared by all items.
         let common = common_dir_prefix(&clean_paths);
@@ -439,7 +446,8 @@ pub(super) async fn archive(
         );
         match write_zip(&s, items, strip, out) {
             Ok(()) => {
-                if let Went::Whole(Some(n)) = place.finish(true, true, 0) {
+                // The archive took its place as one whole unit of one byte.
+                if let Went::Whole(Some(n)) = place.finish(true, true, 1) {
                     s.downloaded(n, s.bytes_sent.load(Ordering::Relaxed));
                 }
             }
@@ -451,12 +459,11 @@ pub(super) async fn archive(
             }
         }
     });
-    let name = utf8_percent_encode(&format!("{name}.zip"), NON_ALPHANUMERIC).to_string();
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/zip")
         .header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename*=UTF-8''{name}"),
+            disposition("attachment", &format!("{name}.zip")),
         )
         .body(Body::from_stream(
             tokio_stream::wrappers::ReceiverStream::new(rx),
@@ -533,7 +540,24 @@ fn write_zip(
 
 #[cfg(test)]
 mod tests {
-    use super::{common_dir_prefix, natural};
+    use super::{common_dir_prefix, covered, natural};
+
+    #[test]
+    fn a_selected_folder_covers_its_files_whatever_sorts_between() {
+        let mut items: Vec<(String, bool)> = [
+            ("photos/a.jpg", false),
+            ("photos 2023", true),
+            ("photos", true),
+            ("photos-old/b.jpg", false),
+            ("photos 2023/c.jpg", false),
+        ]
+        .into_iter()
+        .map(|(p, d)| (p.to_owned(), d))
+        .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        let kept: Vec<String> = covered(items).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(kept, ["photos", "photos 2023", "photos-old/b.jpg"]);
+    }
 
     #[test]
     fn names_sort_like_people_read_them() {

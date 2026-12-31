@@ -120,11 +120,9 @@ pub fn restore(folder: &Path, path: &str) -> Result<()> {
             folder.display()
         );
     };
-    // The trash numbers a copy (`name (2).ext`) only when that day already
-    // has `name.ext`; such a copy goes back under its own name.
-    let target = numbered_original(&rel)
-        .filter(|original| found.iter().any(|(d, p, _)| d == day && p == original))
-        .unwrap_or_else(|| rel.clone());
+    let target = back_as(&root, &rel, |original| {
+        found.iter().any(|(d, p, _)| d == day && p == original)
+    })?;
     let to = files::resolve(&root, &target)?;
     ensure!(
         to.symlink_metadata().is_err(),
@@ -175,21 +173,24 @@ pub fn restore_many(folder: &Path, day: Option<&str>) -> Result<()> {
         .iter()
         .map(|(d, p, _)| (d.as_str(), p.as_str()))
         .collect();
-    // Restore original names before numbered copies (`name (2).ext`) on the same day.
+    // Restore original names before numbered copies (`name (deleted 2).ext`,
+    // or `name (2).ext` in older days) on the same day.
+    let numbered = |(d, p, _): &(String, String, u64)| {
+        copy_original(p).is_some()
+            || numbered_original(p)
+                .is_some_and(|orig| present.contains(&(d.as_str(), orig.as_str())))
+    };
     matching.sort_by(|a, b| {
-        let a_num = numbered_original(&a.1)
-            .is_some_and(|orig| present.contains(&(a.0.as_str(), orig.as_str())));
-        let b_num = numbered_original(&b.1)
-            .is_some_and(|orig| present.contains(&(b.0.as_str(), orig.as_str())));
+        let (a_num, b_num) = (numbered(a), numbered(b));
         b.0.cmp(&a.0).then(a_num.cmp(&b_num)).then(a.1.cmp(&b.1))
     });
     let mut restored = 0usize;
     let mut skipped = 0usize;
     let mut synced_dirs = std::collections::HashSet::new();
     for (d, rel, _) in matching {
-        let target = numbered_original(rel)
-            .filter(|original| present.contains(&(d.as_str(), original.as_str())))
-            .unwrap_or_else(|| rel.clone());
+        let target = back_as(&root, rel, |original| {
+            present.contains(&(d.as_str(), original))
+        })?;
         let to = files::resolve(&root, &target)?;
         if to.symlink_metadata().is_ok() {
             skipped += 1;
@@ -226,7 +227,48 @@ pub fn restore_many(folder: &Path, day: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `notes (2).md` came from `notes.md`: the trash numbers a second copy.
+/// The name `rel` from the trash goes back under. A second copy the trash
+/// numbered (`notes (deleted 2).md`) goes back as `notes.md`. Trash days from
+/// before that word was used numbered it `notes (2).md`, which a file can also
+/// really be called: that is read as a copy only when the same day has
+/// `notes.md`, and goes back under its own name when `notes.md` is taken.
+fn back_as(root: &Path, rel: &str, in_day: impl Fn(&str) -> bool) -> Result<String> {
+    if let Some(original) = copy_original(rel) {
+        return Ok(original);
+    }
+    if let Some(original) = numbered_original(rel).filter(|o| in_day(o))
+        && files::resolve(root, &original)?.symlink_metadata().is_err()
+    {
+        return Ok(original);
+    }
+    Ok(rel.to_owned())
+}
+
+/// `notes (deleted 2).md` came from `notes.md`.
+fn copy_original(rel: &str) -> Option<String> {
+    let (dir, name) = match rel.rsplit_once('/') {
+        Some((d, n)) => (Some(d), n),
+        None => (None, rel),
+    };
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let marker = format!(" ({} ", files::TRASH_COPY);
+    let open = stem.rfind(&marker)?;
+    let number = stem[open + marker.len()..].strip_suffix(')')?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) || open == 0 {
+        return None;
+    }
+    let original = format!("{}{ext}", &stem[..open]);
+    Some(match dir {
+        Some(d) => format!("{d}/{original}"),
+        None => original,
+    })
+}
+
+/// `notes (2).md` may have come from `notes.md`: the trash numbered a second
+/// copy like this before it said so.
 fn numbered_original(rel: &str) -> Option<String> {
     let (dir, name) = match rel.rsplit_once('/') {
         Some((d, n)) => (Some(d), n),
@@ -288,6 +330,42 @@ mod tests {
         assert_eq!(numbered_original("logo (12)").as_deref(), Some("logo"));
         assert_eq!(numbered_original("plan (draft).md"), None);
         assert_eq!(numbered_original("notes.md"), None);
+    }
+
+    #[test]
+    fn the_trash_says_which_names_it_numbered() {
+        assert_eq!(
+            copy_original("a/notes (deleted 2).md").as_deref(),
+            Some("a/notes.md")
+        );
+        assert_eq!(copy_original("logo (deleted 12)").as_deref(), Some("logo"));
+        assert_eq!(copy_original("notes (2).md"), None);
+        assert_eq!(copy_original(" (deleted 2).md"), None);
+        let first = files::trash_rel("a/notes.md", |_| false);
+        let second = files::trash_rel("a/notes.md", |p| p == first);
+        assert!(second.ends_with("a/notes (deleted 2).md"), "{second}");
+    }
+
+    #[test]
+    fn a_real_numbered_name_is_not_mistaken_for_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join(TRASH).join("2026-12-25");
+        fs::create_dir_all(&day).unwrap();
+        // From before the trash said `deleted`: `Report (2).pdf` may be a
+        // file of that name, deleted the same day as `Report.pdf`.
+        fs::write(day.join("Report.pdf"), b"report").unwrap();
+        fs::write(day.join("Report (2).pdf"), b"browser copy").unwrap();
+        fs::write(day.join("plan (deleted 2).md"), b"second plan").unwrap();
+        restore_many(dir.path(), None).unwrap();
+        assert_eq!(fs::read(dir.path().join("Report.pdf")).unwrap(), b"report");
+        assert_eq!(
+            fs::read(dir.path().join("Report (2).pdf")).unwrap(),
+            b"browser copy"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("plan.md")).unwrap(),
+            b"second plan"
+        );
     }
 
     #[test]

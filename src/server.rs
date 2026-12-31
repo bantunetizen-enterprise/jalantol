@@ -33,7 +33,7 @@ use std::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt},
@@ -71,8 +71,10 @@ struct MediaTicket {
     /// The key that asked for it; the ticket ends with that key.
     caller: Caller,
     path: String,
-    expires_at: Instant,
-    max_expires_at: Instant,
+    /// Wall-clock times: a computer that sleeps over the weekend must not
+    /// come back with the same time left.
+    expires_at: SystemTime,
+    max_expires_at: SystemTime,
     last_used: Instant,
 }
 
@@ -83,12 +85,30 @@ const GUEST_CONT_GRACE: Duration = Duration::from_secs(60);
 /// How the access log names whoever uses a guest link.
 const GUEST: &str = "guest link";
 
+/// The answer to a guest link that cannot be used (any more).
+const LINK_GONE: Failure = (
+    StatusCode::UNAUTHORIZED,
+    "This link was used up, has expired or was turned off",
+);
+/// A link for a limited number of downloads that is being used right now.
+const LINK_IN_USE: Failure = (
+    StatusCode::TOO_MANY_REQUESTS,
+    "This link is being downloaded right now; try again when that finishes",
+);
+
 struct GuestTicket {
     path: String,
-    expires_at: Instant,
+    /// Wall clock, so the time a computer sleeps counts too.
+    expires_at: SystemTime,
     max_downloads: Option<u32>,
+    /// Downloads that reached the end of the file.
     downloads: u32,
+    /// Downloads under way, which take a place until they end.
+    running: u32,
+    /// When the last download started or ended.
     last_download: Option<Instant>,
+    /// When the last download reached the end of the file.
+    finished_at: Option<Instant>,
     /// The device that started the last download.
     last_ip: Option<IpAddr>,
 }
@@ -98,12 +118,47 @@ impl GuestTicket {
         self.max_downloads.is_some_and(|m| self.downloads >= m)
     }
 
-    fn is_alive(&self, now: Instant) -> bool {
+    fn is_alive(&self, now: SystemTime) -> bool {
         self.expires_at > now
             && (!self.is_exhausted()
                 || self
                     .last_download
-                    .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE))
+                    .is_some_and(|t| t.elapsed() < GUEST_CONT_GRACE))
+    }
+}
+
+/// A guest download under way. It counts once it reaches the end of the
+/// file; one that stops partway, or never starts, gives its place back.
+struct GuestRun {
+    share: Shared,
+    ticket: String,
+    open: bool,
+}
+
+impl GuestRun {
+    fn finish(&mut self, whole: bool) {
+        if !std::mem::take(&mut self.open) {
+            return;
+        }
+        let mut map = self
+            .share
+            .guest_tickets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&self.ticket) {
+            entry.running = entry.running.saturating_sub(1);
+            entry.last_download = Some(Instant::now());
+            if whole {
+                entry.downloads = entry.downloads.saturating_add(1);
+                entry.finished_at = Some(Instant::now());
+            }
+        }
+    }
+}
+
+impl Drop for GuestRun {
+    fn drop(&mut self) {
+        self.finish(false);
     }
 }
 
@@ -192,6 +247,10 @@ const UPLOAD_SLOTS: u32 = 32;
 const LARGE_SLOTS: u32 = 8;
 /// Downloads of files up to this size get a digest even when it is not cached.
 const HASH_ON_DEMAND: u64 = 1 << 30;
+/// Files hashed at once before their download starts.
+const HASHING_SLOTS: usize = 2;
+/// Downloads streamed at once; the rest wait for a free one.
+const PUMP_SLOTS: usize = 96;
 const CHUNK_LISTS: usize = 8;
 
 type LockMap = Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
@@ -274,6 +333,13 @@ struct Share {
     bytes_received: std::sync::atomic::AtomicU64,
     host: String,
     scans: Arc<Semaphore>,
+    /// Chunk lists of big files have their own slot, so cutting one 50 GB
+    /// file never holds up other devices' listings.
+    chunking: Arc<Semaphore>,
+    /// Whole-file hashes made before a download starts.
+    hashing: Arc<Semaphore>,
+    /// Threads streaming downloads.
+    pumps: Arc<Semaphore>,
     archives: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
     locks: LockMap,
@@ -307,6 +373,7 @@ const CHANGED: Failure = (
     "Source changed during transfer",
 );
 const MISSING: Failure = (StatusCode::NOT_FOUND, "File unavailable");
+const NO_FOLDER: Failure = (StatusCode::NOT_FOUND, "Folder not found");
 const BUSY: Failure = (
     StatusCode::TOO_MANY_REQUESTS,
     "Too many uploads in progress; retry shortly",
@@ -411,6 +478,9 @@ pub async fn serve(
         bytes_received: Default::default(),
         host,
         scans: Arc::new(Semaphore::new(1)),
+        chunking: Arc::new(Semaphore::new(1)),
+        hashing: Arc::new(Semaphore::new(HASHING_SLOTS)),
+        pumps: Arc::new(Semaphore::new(PUMP_SLOTS)),
         archives: Arc::new(Semaphore::new(2)),
         uploads: Arc::new(Semaphore::new(UPLOAD_SLOTS as usize)),
         locks: LockMap::default(),
@@ -1372,6 +1442,16 @@ async fn share_events(
         .unwrap())
 }
 
+/// A folder that is gone answers 404, so the page can fall back to its parent;
+/// anything else (outside the share, unreadable, a file) stays 400.
+fn listing_failure(e: &anyhow::Error) -> Failure {
+    let gone = e.chain().any(|c| {
+        c.downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+    });
+    if gone { NO_FOLDER } else { INVALID }
+}
+
 async fn list(
     State(s): State<Shared>,
     Extension(caller): Extension<Caller>,
@@ -1423,7 +1503,7 @@ async fn list(
                 listing.share_uid = s.uid.clone();
                 web::Page::all(listing)
             })
-            .map_err(|_| INVALID)
+            .map_err(|e| listing_failure(&e))
     })
     .await?;
     if paged {
@@ -1482,6 +1562,7 @@ async fn browser_download(
         None,
         false,
         Count::Download,
+        None,
     )
     .await
 }
@@ -1534,7 +1615,7 @@ async fn issue_media_ticket(
     getrandom::fill(&mut raw).map_err(|_| IO_ERROR)?;
     let ticket = hex::encode(raw);
     let mime = media_mime(&verified_path);
-    let now = Instant::now();
+    let now = SystemTime::now();
     {
         let mut map = s
             .media_tickets
@@ -1556,7 +1637,7 @@ async fn issue_media_ticket(
                 path: verified_path,
                 expires_at: now + MEDIA_TICKET_TTL,
                 max_expires_at: now + MEDIA_TICKET_MAX_LIFE,
-                last_used: now,
+                last_used: Instant::now(),
             },
         );
     }
@@ -1577,18 +1658,14 @@ async fn stream_ticket(
         return Err(DENIED);
     }
     let (caller, path) = {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let mut map = s
             .media_tickets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match map.get_mut(&ticket) {
-            Some(entry)
-                if entry.expires_at > now
-                    && entry.max_expires_at > now
-                    && s.access.holds(&entry.caller.name) =>
-            {
-                entry.last_used = now;
+            Some(entry) if entry.expires_at > now && entry.max_expires_at > now => {
+                entry.last_used = Instant::now();
                 entry.expires_at = (now + MEDIA_TICKET_TTL).min(entry.max_expires_at);
                 (entry.caller.clone(), entry.path.clone())
             }
@@ -1599,6 +1676,14 @@ async fn stream_ticket(
             None => return Err(DENIED),
         }
     };
+    // Checked outside the lock: it may read the access list from disk.
+    if !s.access.holds(&caller.name) {
+        s.media_tickets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&ticket);
+        return Err(DENIED);
+    }
     crate::awake::touch();
     let mime = media_mime(&path);
     stream_inner(
@@ -1610,6 +1695,7 @@ async fn stream_ticket(
         Some(mime),
         false,
         Count::Preview,
+        None,
     )
     .await
 }
@@ -1642,7 +1728,7 @@ async fn issue_guest_link(
     let mut raw = [0u8; 24];
     getrandom::fill(&mut raw).map_err(|_| IO_ERROR)?;
     let ticket = hex::encode(raw);
-    let now = Instant::now();
+    let now = SystemTime::now();
     {
         let mut map = s
             .guest_tickets
@@ -1664,7 +1750,9 @@ async fn issue_guest_link(
                 expires_at: now + Duration::from_secs(ttl_secs),
                 max_downloads,
                 downloads: 0,
+                running: 0,
                 last_download: None,
+                finished_at: None,
                 last_ip: None,
             },
         );
@@ -1679,7 +1767,7 @@ async fn issue_guest_link(
 }
 
 async fn list_guest_links(State(s): State<Shared>) -> Json<serde_json::Value> {
-    let now = Instant::now();
+    let now = SystemTime::now();
     let mut map = s
         .guest_tickets
         .lock()
@@ -1692,7 +1780,7 @@ async fn list_guest_links(State(s): State<Shared>) -> Json<serde_json::Value> {
             serde_json::json!({
                 "ticket": ticket,
                 "path": v.path,
-                "expires_in_secs": v.expires_at.saturating_duration_since(now).as_secs(),
+                "expires_in_secs": v.expires_at.duration_since(now).unwrap_or_default().as_secs(),
                 "downloads": v.downloads,
                 "max_downloads": v.max_downloads,
                 "url": format!("/g/{ticket}"),
@@ -1758,50 +1846,49 @@ async fn guest_download(
     }
     let is_head = method == axum::http::Method::HEAD;
     let (is_tiny_probe, is_continuation) = classify_guest_range(&headers);
-    let (path, counted) = {
-        let now = Instant::now();
+    let (path, run) = {
         let mut map = s
             .guest_tickets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match map.get_mut(&ticket) {
-            Some(entry) if entry.expires_at > now => {
-                let within_grace = entry.downloads > 0
-                    && entry
-                        .last_download
-                        .is_some_and(|t| now.saturating_duration_since(t) < GUEST_CONT_GRACE)
-                    // Going on is for the device that started.
-                    && entry.last_ip == Some(ip);
-                // Only treat `Range: bytes=N-` (N > 0) as a non-counting continuation
-                // after an initial download has already been counted within the grace window.
-                let continuation = is_continuation && within_grace;
-                let counts = !is_head && !is_tiny_probe && !continuation;
-                let exhausted = entry
-                    .max_downloads
-                    .is_some_and(|max| entry.downloads >= max);
-                if exhausted {
-                    if !continuation {
-                        if entry
-                            .last_download
-                            .is_none_or(|t| now.saturating_duration_since(t) >= GUEST_CONT_GRACE)
-                        {
-                            map.remove(&ticket);
-                        }
-                        return Err(DENIED);
-                    }
-                } else if counts {
-                    entry.downloads = entry.downloads.saturating_add(1);
-                    entry.last_download = Some(now);
-                    entry.last_ip = Some(ip);
-                }
-                (entry.path.clone(), counts)
-            }
-            Some(_) => {
-                map.remove(&ticket);
-                return Err(DENIED);
-            }
-            None => return Err(DENIED),
+        let Some(entry) = map.get_mut(&ticket) else {
+            return Err(LINK_GONE);
+        };
+        if entry.expires_at <= SystemTime::now() {
+            map.remove(&ticket);
+            return Err(LINK_GONE);
         }
+        let recent = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < GUEST_CONT_GRACE);
+        let same_device = entry.last_ip == Some(ip);
+        // The rest of a download that already counted, such as the pieces
+        // a PDF viewer asks for: it never counts again.
+        let after_whole = is_continuation && same_device && recent(entry.finished_at);
+        if entry.is_exhausted() && !after_whole {
+            if !recent(entry.last_download) {
+                map.remove(&ticket);
+            }
+            return Err(LINK_GONE);
+        }
+        let counts = !is_head && !is_tiny_probe && !after_whole;
+        if counts {
+            // Somebody else may not start while the last place is taken; the
+            // same device may, since a broken download is often still open.
+            let taken = entry.downloads.saturating_add(entry.running);
+            if entry.max_downloads.is_some_and(|max| taken >= max)
+                && !(same_device && recent(entry.last_download))
+            {
+                return Err(LINK_IN_USE);
+            }
+            entry.running = entry.running.saturating_add(1);
+            entry.last_download = Some(Instant::now());
+            entry.last_ip = Some(ip);
+        }
+        let run = counts.then(|| GuestRun {
+            share: s.clone(),
+            ticket: ticket.clone(),
+            open: true,
+        });
+        (entry.path.clone(), run)
     };
     crate::awake::touch();
     let inline = q
@@ -1811,7 +1898,7 @@ async fn guest_download(
         .then(|| media_mime(&path))
         .filter(|&m| m != "application/octet-stream");
     // Guest link access always counts as a real download (never bypasses --once),
-    // except HEAD / tiny probe / active continuation chunks of the same transfer.
+    // except HEAD / tiny probe / the rest of a download that already counted.
     let caller = Caller {
         name: GUEST.into(),
         role: Role::Read,
@@ -1819,34 +1906,12 @@ async fn guest_download(
         path: None,
         left: None,
     };
-    let result = stream_inner(
-        s.clone(),
-        caller,
-        path,
-        headers,
-        is_head,
-        inline,
-        false,
-        if counted {
-            Count::Download
-        } else {
-            Count::Again
-        },
-    )
-    .await;
-    if result.is_err() && counted {
-        let mut map = s
-            .guest_tickets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = map.get_mut(&ticket) {
-            entry.downloads = entry.downloads.saturating_sub(1);
-            if entry.downloads == 0 {
-                entry.last_download = None;
-            }
-        }
-    }
-    result
+    let count = if run.is_some() {
+        Count::Download
+    } else {
+        Count::Again
+    };
+    stream_inner(s, caller, path, headers, is_head, inline, false, count, run).await
 }
 
 async fn download(
@@ -1918,12 +1983,15 @@ enum Want {
     Unsatisfiable,
 }
 
-fn wanted(headers: &HeaderMap, len: u64, etag: Option<&str>) -> Want {
+/// `etag` and `modified` are the validators this response carries; a range
+/// is only sent when `If-Range` names one of them.
+fn wanted(headers: &HeaderMap, len: u64, etag: Option<&str>, modified: Option<&str>) -> Want {
     let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
         return Want::Full;
     };
     if let Some(validator) = headers.get(header::IF_RANGE)
         && etag.is_none_or(|e| validator != e)
+        && modified.is_none_or(|m| validator != m)
     {
         return Want::Full;
     }
@@ -1952,6 +2020,14 @@ fn wanted(headers: &HeaderMap, len: u64, etag: Option<&str>) -> Want {
         },
         _ => Want::Full,
     }
+}
+
+/// The HTTP date of a file's last change, once that is over a second ago.
+fn last_modified(stamp: &Stamp) -> Option<String> {
+    let secs = stamp.mtime.div_euclid(1_000_000_000);
+    let when = chrono::DateTime::from_timestamp(secs, 0)?;
+    (stamp.mtime > 0 && chrono::Utc::now().timestamp() > secs + 1)
+        .then(|| when.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
 }
 
 fn matches(headers: &HeaderMap, etag: Option<&str>) -> bool {
@@ -2071,6 +2147,7 @@ async fn stream(
         None,
         hash_on_demand,
         Count::Download,
+        None,
     )
     .await
 }
@@ -2086,6 +2163,7 @@ async fn stream_inner(
     inline_mime: Option<&'static str>,
     hash_on_demand: bool,
     count: Count,
+    mut run: Option<GuestRun>,
 ) -> Result<Response, Failure> {
     if caller.role == Role::Drop {
         return Err(refusal(&caller));
@@ -2094,16 +2172,32 @@ async fn stream_inner(
         return Err(ONE_FILE);
     }
     let stats_share = s.clone();
+    let opened = s.clone();
     let (file, stamp, hash, path) = blocking(move || {
-        let (mut file, stamp) = open(&s, &path)?;
-        let hash = if hash_on_demand {
-            digest(&s, &path, &mut file, &stamp)
-        } else {
-            s.cache.get(&path, &stamp)
-        };
+        let (file, stamp) = open(&opened, &path)?;
+        let hash = opened.cache.get(&path, &stamp);
         Ok((file, stamp, hash, path))
     })
     .await?;
+    // Hashing a file nobody hashed yet reads it all before the first byte:
+    // only a few at a time, so they cannot use up the threads others need.
+    let (file, hash, path) = if hash.is_none() && hash_on_demand && stamp.size <= HASH_ON_DEMAND {
+        let permit = s
+            .hashing
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| IO_ERROR)?;
+        blocking(move || {
+            let _permit = permit;
+            let mut file = file;
+            let hash = digest(&s, &path, &mut file, &stamp);
+            Ok((file, hash, path))
+        })
+        .await?
+    } else {
+        (file, hash, path)
+    };
     let etag = hash.as_ref().map(|h| format!("\"sha256-{h}\""));
     if !matches(&headers, etag.as_deref()) {
         return Err((StatusCode::PRECONDITION_FAILED, "File changed"));
@@ -2128,7 +2222,14 @@ async fn stream_inner(
                 ),
             );
     }
-    let (start, length) = match wanted(&headers, len, etag.as_deref()) {
+    // Without a hash, a browser or player resuming a big file can still ask
+    // for "the rest, if it did not change" by its time. Only a time at least
+    // a second old is exact enough for that.
+    let modified = last_modified(&stamp);
+    if let Some(modified) = &modified {
+        response = response.header(header::LAST_MODIFIED, modified);
+    }
+    let (start, length) = match wanted(&headers, len, etag.as_deref(), modified.as_deref()) {
         Want::Full => (0, len),
         Want::Part(a, b) => {
             response = response
@@ -2144,12 +2245,12 @@ async fn stream_inner(
                 .unwrap());
         }
     };
-    let name = utf8_percent_encode(path.rsplit('/').next().unwrap(), NON_ALPHANUMERIC);
-    let disposition = if inline_mime.is_some() {
-        format!("inline; filename*=UTF-8''{name}")
+    let kind = if inline_mime.is_some() {
+        "inline"
     } else {
-        format!("attachment; filename*=UTF-8''{name}")
+        "attachment"
     };
+    let disposition = disposition(kind, path.rsplit('/').next().unwrap());
     let response = response
         .header(header::CONTENT_DISPOSITION, disposition)
         .header(header::CONTENT_LENGTH, length);
@@ -2158,10 +2259,19 @@ async fn stream_inner(
     }
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     let to_end = start.saturating_add(length) == len;
+    // Each download reads on a thread of its own for as long as it runs: a
+    // bounded number of them leaves threads for uploads, listings and sign-ins.
+    let pump = stats_share
+        .pumps
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| IO_ERROR)?;
     let mut place = Place::take(&stats_share, &caller, &path, (len, length), to_end, count)?;
     let idle = stats_share.idle;
     let handle = tokio::runtime::Handle::current();
     spawn_blocking(move || {
+        let _pump = pump;
         let (completed, delivered) = pump_limited(
             file,
             start,
@@ -2181,6 +2291,9 @@ async fn stream_inner(
         let note = |what, bytes| {
             stats_share.note(caller.ip, &caller.name, what, &path, Some(bytes));
         };
+        if let Some(run) = run.as_mut() {
+            run.finish(completed && to_end);
+        }
         // Counted before the log is written: the client may have the whole
         // file already and ask again.
         let view = count == Count::Preview;
@@ -2203,6 +2316,20 @@ async fn stream_inner(
             tokio_stream::wrappers::ReceiverStream::new(rx),
         ))
         .unwrap())
+}
+
+/// `Content-Disposition` naming `name`: a plain ASCII `filename` first for
+/// tools that only read that one (`curl -OJ`), then the exact UTF-8 name.
+fn disposition(kind: &str, name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .map(|c| match c {
+            ' '..='~' if c != '"' && c != '\\' && c != '%' => c,
+            _ => '_',
+        })
+        .collect();
+    let exact = utf8_percent_encode(name, NON_ALPHANUMERIC);
+    format!("{kind}; filename=\"{plain}\"; filename*=UTF-8''{exact}")
 }
 
 /// Request body reader with an idle timeout per frame and optional speed cap.
@@ -2533,10 +2660,16 @@ async fn upload(
             .ok_or((StatusCode::BAD_REQUEST, "Missing checksum"))?;
     }
     let total = q.size.unwrap_or(size);
+    // A reconnecting sender waits for its own earlier request to let go of
+    // the part before paying, or that request would still hold the allowance.
+    let writing = match q.offset {
+        Some(_) => Some(part_lock(&s, &q).await?),
+        None => None,
+    };
     let paid = toll(&s, &caller, q.offer.as_deref(), total)?;
     let mut incoming = Incoming::new(body, s.idle, s.limiter.clone());
-    let (tmp, hash) = if q.offset.is_some() {
-        receive_part(&s, &caller, &q, &mut incoming, size).await?
+    let (tmp, hash) = if let Some(writing) = writing {
+        receive_part(&s, &caller, &q, &mut incoming, size, writing).await?
     } else {
         receive_whole(&s, &caller, &q, &mut incoming, size).await?
     };
@@ -2563,6 +2696,25 @@ async fn trailer(incoming: &mut Incoming, digest: Sha256) -> Result<String, Fail
     Ok(hash)
 }
 
+/// The lock on the part file of a resumable upload. Two writers appending to
+/// one part file would corrupt it. The sender of a broken connection often
+/// returns before the host noticed the break, so wait for it a moment, then
+/// ask to retry.
+async fn part_lock(s: &Shared, q: &Params) -> Result<PathGuard, Failure> {
+    let token = q.stream.as_ref().or(q.hash.as_ref()).ok_or(INVALID)?;
+    let lock = format!("\0{}\0{}", q.path, part_name(&q.path, token));
+    let since = Instant::now();
+    loop {
+        if let Some(held) = try_lock_path(&s.locks, &lock) {
+            return Ok(held);
+        }
+        if since.elapsed() > Duration::from_secs(3) {
+            return Err((StatusCode::LOCKED, "This upload is already in progress"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Continues a resumable upload in its part file and returns it once complete.
 async fn receive_part(
     s: &Shared,
@@ -2570,6 +2722,7 @@ async fn receive_part(
     q: &Params,
     incoming: &mut Incoming,
     size: u64,
+    _writing: PathGuard,
 ) -> Result<(files::Staged, Option<String>), Failure> {
     let offset = q.offset.unwrap_or(0);
     let token = q.stream.clone().or(q.hash.clone()).ok_or(INVALID)?;
@@ -2581,20 +2734,6 @@ async fn receive_part(
     }
     let at = Arc::new(prepare(s, caller, q, size).await?);
     let part = part_name(&q.path, &token);
-    // Two writers appending to one part file would corrupt it.
-    // The sender of a broken connection often returns before the host noticed
-    // the break, so wait for it a moment, then ask to retry.
-    let lock = format!("\0{}\0{part}", q.path);
-    let since = Instant::now();
-    let _writing = loop {
-        if let Some(held) = try_lock_path(&s.locks, &lock) {
-            break held;
-        }
-        if since.elapsed() > Duration::from_secs(3) {
-            return Err((StatusCode::LOCKED, "This upload is already in progress"));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
     // An open part file is never swept, however long the upload runs.
     let _live = files::Live::new(&part);
     let (target, name) = (at.clone(), part.clone());
@@ -2658,7 +2797,7 @@ async fn receive_part(
     };
     incoming.finish().await?;
     blocking(move || {
-        let tmp = at.adopt(&part).map_err(|_| IO_ERROR)?;
+        let mut tmp = at.adopt(&part).map_err(|_| IO_ERROR)?;
         let hash = match hash {
             Some(hash) => hash,
             None => tmp.hash().map_err(|_| IO_ERROR)?,
@@ -2666,6 +2805,9 @@ async fn receive_part(
         if !streamed && hash != token {
             return Err(CHANGED);
         }
+        // All of it is here and checked: if the destination is in use or
+        // changed, the retry finds the whole part and only commits it.
+        tmp.keep_unpublished();
         Ok((tmp, Some(hash)))
     })
     .await
@@ -3075,7 +3217,7 @@ async fn chunk_list(
     Query(q): Query<Params>,
 ) -> Result<Json<files::Chunks>, Failure> {
     let permit = s
-        .scans
+        .chunking
         .clone()
         .acquire_owned()
         .await
@@ -3249,7 +3391,7 @@ mod tests {
 
     #[test]
     fn ranges() {
-        let r = |v: &str| wanted(&headers(&[(header::RANGE, v)]), 10, Some("\"e\""));
+        let r = |v: &str| wanted(&headers(&[(header::RANGE, v)]), 10, Some("\"e\""), None);
         assert_eq!(r("bytes=2-4"), Want::Part(2, 4));
         assert_eq!(r("bytes=2-"), Want::Part(2, 9));
         assert_eq!(r("bytes=-3"), Want::Part(7, 9));
@@ -3259,9 +3401,37 @@ mod tests {
         assert_eq!(r("bytes=0-1,4-5"), Want::Full);
         assert_eq!(r("items=1-2"), Want::Full);
         let stale = headers(&[(header::RANGE, "bytes=2-"), (header::IF_RANGE, "\"old\"")]);
-        assert_eq!(wanted(&stale, 10, Some("\"e\"")), Want::Full);
+        assert_eq!(wanted(&stale, 10, Some("\"e\""), None), Want::Full);
         let fresh = headers(&[(header::RANGE, "bytes=2-"), (header::IF_RANGE, "\"e\"")]);
-        assert_eq!(wanted(&fresh, 10, Some("\"e\"")), Want::Part(2, 9));
+        assert_eq!(wanted(&fresh, 10, Some("\"e\""), None), Want::Part(2, 9));
+        // A file without a known hash resumes by its time.
+        let date = "Tue, 01 Dec 2026 10:00:00 GMT";
+        let dated = headers(&[(header::RANGE, "bytes=2-"), (header::IF_RANGE, date)]);
+        assert_eq!(wanted(&dated, 10, None, Some(date)), Want::Part(2, 9));
+        assert_eq!(wanted(&dated, 10, None, None), Want::Full);
+        let older = headers(&[
+            (header::RANGE, "bytes=2-"),
+            (header::IF_RANGE, "Mon, 30 Nov 2026 10:00:00 GMT"),
+        ]);
+        assert_eq!(wanted(&older, 10, None, Some(date)), Want::Full);
+        let stamp = Stamp {
+            size: 1,
+            mtime: 1_764_583_200_000_000_000,
+            id: 0,
+            change: 0,
+        };
+        assert_eq!(
+            last_modified(&stamp).as_deref(),
+            Some("Mon, 01 Dec 2025 10:00:00 GMT")
+        );
+    }
+
+    #[test]
+    fn downloads_name_the_file_for_every_tool() {
+        assert_eq!(
+            disposition("attachment", "Laporan \"Q4\" é.pdf"),
+            "attachment; filename=\"Laporan _Q4_ _.pdf\"; filename*=UTF-8''Laporan%20%22Q4%22%20%C3%A9%2Epdf"
+        );
         assert!(matches(
             &headers(&[(header::IF_MATCH, "\"a\", \"e\"")]),
             Some("\"e\"")

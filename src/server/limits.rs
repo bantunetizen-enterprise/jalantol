@@ -27,6 +27,9 @@ const LIMIT_REACHED: Failure = (
 /// Files with pieces under way that are remembered, and for how long.
 const PIECES_CAP: usize = 4096;
 const PIECES_FOR: Duration = Duration::from_secs(3600);
+/// A device that got pieces of a file this recently is still fetching it, and
+/// holds a place on a share with a download limit.
+const PIECES_HOLD: Duration = Duration::from_secs(120);
 
 /// How a request for a file is counted.
 #[derive(Clone, Copy, PartialEq)]
@@ -70,6 +73,8 @@ struct Pieces {
     sent: u64,
     unlogged: u64,
     at: Instant,
+    /// Pieces of a download, not of a preview, which holds its own place.
+    download: bool,
 }
 
 /// What a finished request amounts to.
@@ -160,12 +165,25 @@ impl Place {
             if done >= *limit {
                 return Err(LIMIT_REACHED);
             }
+            // Devices fetching a file in pieces hold places too, or two of them
+            // could each get to 90% while neither ever had one.
+            let key = place.key();
+            let fetching = inner
+                .pieces
+                .iter()
+                .filter(|(k, p)| {
+                    **k != key && p.download && p.sent > 0 && p.at.elapsed() < PIECES_HOLD
+                })
+                .count() as u64;
+            let mine = inner.pieces.contains_key(&key);
             if to_end || nearly(want, size) {
-                if done + inner.running >= *limit {
+                if done + inner.running + fetching >= *limit {
                     return Err(LAST_RUNNING);
                 }
                 inner.running += 1;
                 place.slot = true;
+            } else if !mine && done + inner.running + fetching >= *limit {
+                return Err(LAST_RUNNING);
             }
         }
         if caller.left.is_some() {
@@ -210,9 +228,13 @@ impl Place {
         {
             let mut inner = self.share.limits.lock();
             let key = self.key();
+            let before = inner.pieces.get(&key).map_or(0, |p| p.sent);
             // A player often reads only the end of a file, so for a preview the
             // last byte says nothing: it is a copy once most of it was read.
-            if self.count == Count::Preview || !(completed && to_end) {
+            // Neither does it for a download that got just the last bytes, like
+            // `bytes=-1`: that is a copy once most of the file left.
+            let whole = completed && to_end && nearly(before.saturating_add(sent), self.size);
+            if self.count == Count::Preview || !whole {
                 if inner.pieces.len() >= PIECES_CAP {
                     inner.pieces.retain(|_, p| p.at.elapsed() < PIECES_FOR);
                     if inner.pieces.len() >= PIECES_CAP {
@@ -224,7 +246,9 @@ impl Place {
                     sent: 0,
                     unlogged: 0,
                     at: Instant::now(),
+                    download: false,
                 });
+                pieces.download |= self.count == Count::Download;
                 pieces.at = Instant::now();
                 pieces.sent = pieces.sent.saturating_add(sent);
                 pieces.unlogged = pieces.unlogged.saturating_add(sent);

@@ -15,7 +15,7 @@ use std::{
     io::Write,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError, mpsc},
+    sync::{Arc, Mutex, PoisonError, mpsc},
     time::{Duration, Instant},
 };
 
@@ -141,7 +141,8 @@ pub fn state_dir() -> Result<PathBuf> {
 pub struct Access {
     /// `None` when there is no place to keep state: only the share's key works.
     base: Option<PathBuf>,
-    seen: Mutex<(Option<files::Stamp>, Book)>,
+    /// Shared, so a request that only looks does not copy the whole list.
+    seen: Mutex<(Option<files::Stamp>, Arc<Book>)>,
 }
 
 impl Access {
@@ -170,9 +171,9 @@ impl Access {
 
     /// The current list, read again only when its file changed, so revoking a
     /// key works at once on a running share.
-    pub fn book(&self) -> Book {
+    pub fn book(&self) -> Arc<Book> {
         let Some(path) = self.file("json") else {
-            return Book::default();
+            return Arc::default();
         };
         let stamp = files::Stamp::of_path(&path).ok();
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -182,7 +183,7 @@ impl Access {
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
-            *seen = (stamp, book);
+            *seen = (stamp, Arc::new(book));
         }
         seen.1.clone()
     }
@@ -279,9 +280,10 @@ impl Access {
         let hash = digest(key);
         self.book()
             .grants
-            .into_iter()
+            .iter()
             .find(|g| g.hash == hash)
             .filter(|g| !g.expired() && g.address.is_none_or(|a| IpAddr::V4(a) == ip))
+            .cloned()
     }
 
     /// True while the device key `name` works; the share's own key has no name.

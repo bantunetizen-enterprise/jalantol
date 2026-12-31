@@ -350,7 +350,15 @@ pub struct HashCache {
     entries: std::sync::RwLock<HashMap<String, Cached>>,
     file: Option<PathBuf>,
     dirty: AtomicBool,
+    /// Most entries kept. It grows with the folder, so a big share never
+    /// forgets hashes it needs again on the next sync.
+    limit: std::sync::atomic::AtomicUsize,
 }
+
+/// Entries any cache may keep, however small its folder looked so far.
+const CACHE_ENTRIES: usize = 1_000_000;
+/// Entries no cache keeps, about 1 GB of memory.
+const CACHE_CEILING: usize = 4_000_000;
 
 impl HashCache {
     pub fn memory() -> Self {
@@ -358,6 +366,7 @@ impl HashCache {
             entries: std::sync::RwLock::default(),
             file: None,
             dirty: AtomicBool::new(false),
+            limit: CACHE_ENTRIES.into(),
         }
     }
 
@@ -369,10 +378,12 @@ impl HashCache {
             .filter(|c| c.v == 1)
             .map(|c| c.entries)
             .unwrap_or_default();
+        let limit = entries.len().clamp(CACHE_ENTRIES, CACHE_CEILING);
         Self {
             entries: std::sync::RwLock::new(entries),
             file: Some(file),
             dirty: AtomicBool::new(false),
+            limit: limit.into(),
         }
     }
 
@@ -437,7 +448,6 @@ impl HashCache {
     }
 
     pub fn put(&self, rel: &str, stamp: Stamp, hash: String) {
-        const MAX_ENTRIES: usize = 50_000;
         if !stamp.settled() {
             return;
         }
@@ -446,9 +456,11 @@ impl HashCache {
             .get(rel)
             .is_none_or(|c| c.stamp != stamp || c.hash != hash)
         {
-            if map.len() >= MAX_ENTRIES && !map.contains_key(rel) {
-                // Evict excess entries to bound memory on long-lived shares.
-                let drop_count = map.len() - (MAX_ENTRIES * 9 / 10);
+            let limit = self.limit.load(Ordering::Relaxed);
+            if map.len() >= limit && !map.contains_key(rel) {
+                // Only past every file a full scan saw, plus a quarter: a
+                // tenth goes, the next full scan keeps exactly what exists.
+                let drop_count = map.len() - (limit * 9 / 10);
                 let keys: Vec<String> = map.keys().take(drop_count).cloned().collect();
                 for k in keys {
                     map.remove(&k);
@@ -460,12 +472,22 @@ impl HashCache {
     }
 
     #[cfg(test)]
+    fn with_limit(self, limit: usize) -> Self {
+        self.limit.store(limit, Ordering::Relaxed);
+        self
+    }
+
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.map().len()
     }
 
     /// Drop entries for files that no longer exist (after a full scan).
     fn retain(&self, keep: &HashSet<String>) {
+        // Room for every file of the folder and for it to grow by a quarter.
+        let room = keep.len().saturating_add(keep.len() / 4);
+        self.limit
+            .fetch_max(room.min(CACHE_CEILING), Ordering::Relaxed);
         let mut map = self.map();
         let before = map.len();
         map.retain(|k, _| keep.contains(k));
@@ -1440,10 +1462,18 @@ pub struct Staged {
     dir: Arc<cap_std::fs::Dir>,
     name: String,
     file: Option<File>,
+    /// A completed resumable part stays when it could not be published, so a
+    /// retry only has to commit it instead of sending it all again.
+    keep: bool,
     _live: Live,
 }
 
 impl Staged {
+    /// Leave the file in place if it is dropped without being published.
+    pub fn keep_unpublished(&mut self) {
+        self.keep = true;
+    }
+
     pub fn as_file(&self) -> &File {
         self.file
             .as_ref()
@@ -1458,7 +1488,7 @@ impl Staged {
 impl Drop for Staged {
     fn drop(&mut self) {
         self.file.take();
-        if !self.name.is_empty() {
+        if !self.name.is_empty() && !self.keep {
             let _ = self.dir.remove_file(&self.name);
         }
     }
@@ -1561,6 +1591,7 @@ impl Anchor {
                         _live: Live::new(&name),
                         name,
                         file: Some(file.into_std()),
+                        keep: false,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {}
@@ -1577,6 +1608,7 @@ impl Anchor {
             dir: self.dir.clone(),
             name: name.to_owned(),
             file: Some(file),
+            keep: false,
             _live: Live::new(name),
         })
     }
@@ -1660,6 +1692,8 @@ impl Anchor {
                         && let Ok(file) = self.dir.open(&name)
                         && hash_file(&mut file.into_std()).is_ok_and(|h| h == hash)
                     {
+                        // Already there: this copy goes, even a kept part.
+                        staged.keep = false;
                         return Ok(name);
                     }
                 }
@@ -1736,6 +1770,8 @@ pub fn mark_received(path: &Path) {
 /// the share or the synced folder, by date. Its name starts with a dot, so it
 /// is never listed or synced; empty it when you no longer need what is in it.
 pub const TRASH: &str = ".jalantol-trash";
+/// The word in the name of a second copy of a file in one day of the trash.
+pub const TRASH_COPY: &str = "deleted";
 
 /// Days a removed file stays in the trash before it is emptied on its own.
 pub const TRASH_DAYS: i64 = 30;
@@ -1796,7 +1832,8 @@ pub fn empty_trash_confined(root: &cap_std::fs::Dir, days: i64) -> usize {
 }
 
 /// `TRASH/YYYY-MM-DD/rel` for a file removed today, numbered like
-/// `name (2).ext` when `taken` says that place is already used.
+/// `name (deleted 2).ext` when `taken` says that place is already used. The
+/// word tells the trash's own numbering from a file really called `name (2).ext`.
 pub fn trash_rel(rel: &str, taken: impl Fn(&str) -> bool) -> String {
     let day = chrono::Local::now().format("%Y-%m-%d");
     let first = format!("{TRASH}/{day}/{rel}");
@@ -1809,7 +1846,7 @@ pub fn trash_rel(rel: &str, taken: impl Fn(&str) -> bool) -> String {
         _ => (name, ""),
     };
     (2..)
-        .map(|n| format!("{dir}/{stem} ({n}){ext}"))
+        .map(|n| format!("{dir}/{stem} ({TRASH_COPY} {n}){ext}"))
         .find(|p| !taken(p))
         .expect("a free name")
 }
@@ -2233,6 +2270,30 @@ mod tests {
         fs::remove_file(root.join("sub/two"))?;
         list_cached(&root, "", true, false, Some(&cache))?;
         assert_eq!(cache.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_cache_grows_with_the_folder() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().canonicalize()?;
+        for n in 0..20 {
+            let path = root.join(format!("f{n}"));
+            fs::write(&path, n.to_string())?;
+            age(&path, 60);
+        }
+        // Too small for the folder at first: the first full scan loses some.
+        let cache = HashCache::memory().with_limit(8);
+        list_cached(&root, "", true, false, Some(&cache))?;
+        assert!(cache.len() < 20);
+        // After it, every file fits, so the next scans keep them all.
+        list_cached(&root, "", true, false, Some(&cache))?;
+        assert_eq!(cache.len(), 20);
+        let path = root.join("f20");
+        fs::write(&path, "new")?;
+        age(&path, 60);
+        list_cached(&root, "", true, false, Some(&cache))?;
+        assert_eq!(cache.len(), 21);
         Ok(())
     }
 

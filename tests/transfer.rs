@@ -288,6 +288,21 @@ fn browser_and_read_only() {
             401
         );
     }
+    // A folder that is gone is 404, so the page can go up a level; a path
+    // that is not allowed stays 400.
+    for (query, status) in [
+        ("path=Gone", 404),
+        ("path=Gone&limit=50", 404),
+        ("path=../up", 400),
+        ("path=Hi%20there.txt&limit=50", 400),
+    ] {
+        let res = c
+            .get(format!("{}/list?{query}", s.1))
+            .bearer_auth(KEY)
+            .send()
+            .unwrap();
+        assert_eq!(res.status(), status, "{query}");
+    }
     let url = format!("{}/download", s.1);
     for (key, status) in [("bad", 401), (KEY, 200)] {
         let res = c
@@ -619,18 +634,6 @@ fn interrupted_uploads_resume() {
     let have = offset();
     assert!(have > 0 && have <= 1_200_000, "{have}");
     assert!(!host.path().join("up").exists());
-    let put = |offset: u64, body: Vec<u8>| {
-        c.put(format!(
-            "{}/file?path=up&hash={hash}&size={}&offset={offset}",
-            s.1,
-            data.len()
-        ))
-        .bearer_auth(KEY)
-        .body(body)
-        .send()
-        .unwrap()
-        .status()
-    };
     // The host refuses an offset ahead of it from the headers alone and closes
     // the connection, so a client still writing the body may only see a broken
     // pipe. Send the headers and a first byte, then read the answer.
@@ -651,7 +654,36 @@ fn interrupted_uploads_resume() {
     let _ = socket.read_to_string(&mut answer);
     assert!(answer.starts_with("HTTP/1.1 416"), "{answer}");
     drop(socket);
-    assert_eq!(put(have, data[have as usize..].to_vec()), 201);
+    // All of it arrives, but the file it replaces is not what the sender
+    // expected: the part stays, so the retry only has to commit it.
+    fs::write(host.path().join("up"), "before").unwrap();
+    let wrong = sha(b"something else");
+    let refused = c
+        .put(format!(
+            "{}/file?path=up&hash={hash}&size={}&offset={have}&old={wrong}",
+            s.1,
+            data.len()
+        ))
+        .bearer_auth(KEY)
+        .body(data[have as usize..].to_vec())
+        .send()
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    assert_eq!(offset(), data.len() as u64);
+    let commit = c
+        .put(format!(
+            "{}/file?path=up&hash={hash}&size={}&offset={}&old={}",
+            s.1,
+            data.len(),
+            data.len(),
+            sha(b"before")
+        ))
+        .bearer_auth(KEY)
+        .header("Content-Length", "0")
+        .body(Vec::new())
+        .send()
+        .unwrap();
+    assert_eq!(commit.status(), 201);
     assert_eq!(fs::read(host.path().join("up")).unwrap(), data);
     assert!(temps(host.path()).is_empty());
 }
@@ -1250,7 +1282,7 @@ fn two_way_delete_moves_deletions_to_the_trash() {
     server.run(cwd, "sync", &args, true);
     fs::remove_file(folder.join("gone-here")).unwrap();
     server.run(cwd, "sync", &args, true);
-    assert_eq!(trashed(remote), ["gone-here", "gone-here (2)"]);
+    assert_eq!(trashed(remote), ["gone-here", "gone-here (deleted 2)"]);
 }
 
 /// What cannot be read, or became a link, is not a deletion: neither side may
@@ -1782,6 +1814,15 @@ fn serve_once_stops_after_first_download() {
         .unwrap();
     assert_eq!(part.status(), 206);
     assert_eq!(part.text().unwrap(), "once");
+    // Nor does a probe of the last byte, although it reaches the end.
+    let tail = c
+        .get(format!("{url}/file?path=one.txt"))
+        .bearer_auth(KEY)
+        .header("Range", "bytes=-1")
+        .send()
+        .unwrap();
+    assert_eq!(tail.status(), 206);
+    assert_eq!(tail.text().unwrap(), "y");
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         child.try_wait().unwrap().is_none(),
@@ -1795,7 +1836,7 @@ fn serve_once_stops_after_first_download() {
         .json()
         .unwrap();
     assert_eq!(st["downloads"], 0);
-    assert_eq!(st["bytes_sent"], 4);
+    assert_eq!(st["bytes_sent"], 5);
 
     // Completing the full download triggers --once cleanly.
     let body = c
@@ -2294,6 +2335,33 @@ fn drop_only_blocks_overwrite_and_delta_guest_management_and_cli_json_flags() {
     assert_eq!(cont.text().unwrap(), "istin");
     let second_dl = c.get(format!("{}{once_url}", share.1)).send().unwrap();
     assert_eq!(second_dl.status(), 401);
+
+    // A download that stops partway does not use up a one-time link: it
+    // counts once it reaches the end of the file.
+    let partial_link: serde_json::Value = c
+        .post(format!("{}/guest-link", share.1))
+        .bearer_auth(KEY)
+        .json(&serde_json::json!({"path": "secret.txt", "ttl_secs": 300, "max_downloads": 1}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let partial_url = partial_link["url"].as_str().unwrap();
+    let first_part = c
+        .get(format!("{}{partial_url}", share.1))
+        .header("Range", "bytes=0-5")
+        .send()
+        .unwrap();
+    assert_eq!(first_part.status(), 206);
+    assert_eq!(first_part.text().unwrap(), "existi");
+    let whole = c.get(format!("{}{partial_url}", share.1)).send().unwrap();
+    assert_eq!(whole.status(), 200);
+    assert_eq!(whole.text().unwrap(), "existing-secret");
+    let used = c.get(format!("{}{partial_url}", share.1)).send().unwrap();
+    assert_eq!(used.status(), 401);
+    assert!(used.text().unwrap().contains("used up"));
 
     // Range: bytes=1- before any initial download MUST count toward max_downloads (no Range bypass).
     let range_link: serde_json::Value = c
