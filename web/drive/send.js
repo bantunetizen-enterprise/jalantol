@@ -205,6 +205,13 @@ const says = {
     j.renamed?.length && "Saved as " + j.renamed.join(", ")].filter(Boolean).join(" · "),
   sending: j => size(j.done) + " of " + size(j.bytes) + (j.speed ? " · " + size(j.speed) + "/s · " + time((j.bytes - j.done) / j.speed) : ""),
 };
+// Sets a text only when it changed. Comparing with the page would not do:
+// lang.js has translated what is there, so it never equals the English.
+function put(node, text) {
+  if (node.dataset.text === text) return;
+  node.dataset.text = text;
+  node.textContent = text;
+}
 function row(job) {
   let r = rows.get(job.id);
   if (!r) {
@@ -215,14 +222,14 @@ function row(job) {
     rows.set(job.id, r);
   }
   const running = ["sending", "asking", "queued", "away"].includes(job.state), done = job.state === "done";
-  r.name.textContent = job.name + " → " + job.host;
-  r.note.textContent = says[job.state](job);
+  put(r.name, job.name + " → " + job.host);
+  put(r.note, says[job.state](job));
   r.bar.hidden = job.state !== "sending";
   r.bar.max = Math.max(1, job.bytes);
   r.bar.value = job.done || 0;
   r.bar.setAttribute("aria-label", job.name);
   const act = (button, text, cmd) => {
-    if (button.textContent !== text) button.textContent = text;
+    put(button, text);
     button.onclick = () => invoke(cmd, { id: job.id }).catch(e => tell(String(e))).then(jobs);
   };
   r.act.hidden = done && !job.shown;
@@ -256,17 +263,32 @@ el("older").onclick = () => { full = !full; jobs(); };
 el("clearDone").onclick = () => invoke("send_clear").then(jobs).catch(e => tell(String(e)));
 async function jobs() {
   let all = await invoke("send_jobs");
+  pace(all.some(j => MOVING.includes(j.state)));
   el("transfers").hidden = !all.length;
   const old = all.filter(j => j.state === "done");
   el("clearDone").hidden = !old.length;
   el("older").hidden = old.length <= SHOWN;
-  el("older").textContent = full ? "Show less" : "Show " + (old.length - SHOWN) + " older";
+  put(el("older"), full ? "Show less" : "Show " + (old.length - SHOWN) + " older");
   if (!full) all = all.filter(j => !old.slice(SHOWN).includes(j));
   const boxes = all.map(row);
   for (const id of rows.keys()) if (!all.some(j => j.id === id)) rows.delete(id);
   if (boxes.length !== el("jobs").children.length || boxes.some((b, i) => el("jobs").children[i] !== b)) el("jobs").replaceChildren(...boxes);
 }
-setInterval(() => { if (!document.hidden) jobs().catch(() => {}); }, 1000);
+// Every second while something moves, every five when all is still.
+const MOVING = ["sending", "asking", "queued", "soon"];
+let pollTimer = 0, pollFast = true;
+function pace(fast) {
+  if (pollTimer && fast === pollFast) return;
+  pollFast = fast;
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    pollTimer = 0;
+    if (!document.hidden) await jobs().catch(() => {});
+    if (!pollTimer) pace(pollFast);
+  }, fast ? 1000 : 5000);
+}
+pace(true);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) jobs().catch(() => {}); });
 
 /* The right-click entry. */
 async function menu() {

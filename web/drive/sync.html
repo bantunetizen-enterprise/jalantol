@@ -48,6 +48,11 @@
 <button id="viewLog" hidden>View log</button></div>
 <label class="check" id="onChangeRow"><input type="checkbox" id="onChange" checked>Also soon after a change, while Jalantol is open</label>
 <small id="scheduleState" aria-live="polite">Runs while you are signed in, even with Jalantol closed. Needs the key saved above.</small>
+<div id="scheduleDraft" class="schedule-draft" hidden>
+<p>The background sync still runs with its saved settings. Changed here:</p>
+<ul id="scheduleDiff" aria-label="Changes to the background sync"></ul>
+<div class="actions"><button id="scheduleUndo" type="button">Undo changes</button><button id="scheduleSave" type="button" class="primary">Save to background sync</button></div>
+</div>
 <details id="trashBox"><summary>Trash (<code>.jalantol-trash</code>)</summary>
 <p class="hint">Deleted files from two-way sync stay here for 30 days before clearing automatically.</p>
 <button id="checkTrash">Check trash</button>
@@ -92,9 +97,9 @@
     <figure><figcaption>Share</figcaption><img id="compareRemoteImg" alt="Share version"></figure>
   </div>
   <div class="compare-actions">
-    <button type="button" id="compareKeepBoth">Keep both</button>
-    <button type="button" id="compareKeepLocal" class="primary">Keep mine</button>
-    <button type="button" id="compareKeepRemote">Keep theirs</button>
+    <button type="button" id="compareKeepBoth" aria-keyshortcuts="Alt+B">Keep both</button>
+    <button type="button" id="compareKeepLocal" class="primary" aria-keyshortcuts="Alt+1">Keep mine</button>
+    <button type="button" id="compareKeepRemote" aria-keyshortcuts="Alt+2">Keep theirs</button>
   </div>
 </dialog>
 <script src="theme.js"></script><script src="lang-drive.js"></script><script src="lang.js"></script><script src="sound.js"></script><script src="sync.js"></script></body></html>

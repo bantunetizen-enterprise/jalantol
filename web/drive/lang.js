@@ -592,6 +592,9 @@ function node(n) {
   for (const name of attributes) if (n.hasAttribute(name)) put(n.getAttribute(name), (t) => n.setAttribute(name, t));
   n.childNodes.forEach(node);
 }
+// For a fragment before it goes in the page (drive.js patch()): translated
+// first, it matches the translated page, so nothing is redrawn twice.
+window.jtTranslate = lang === "id" ? (root) => root.childNodes.forEach(node) : () => {};
 function start() {
   document.documentElement.lang = lang;
   // The desktop app writes its notifications in the same language.

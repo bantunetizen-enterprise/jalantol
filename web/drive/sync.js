@@ -3,13 +3,18 @@ const el = id => document.getElementById(id);
 const invoke = window.__TAURI__.core.invoke;
 const tr = window.jtSay || (text => text);
 let busy = false, watching = null, hasResult = false;
+// The options and kind of the result on screen: its conflict buttons act on
+// exactly what was previewed or run, not on whatever the form says now.
+let resultOptions = null, resultDry = false;
+// The message as set, or as lang.js translated it: either one is still ours.
+const still = (now, text) => now === text || now === tr(text);
 async function task(text, run) {
   if (busy) return;
   busy = true;
   // Stop stays usable while a sync runs.
   document.querySelectorAll("button:not(#stop),input,select").forEach(b => b.disabled = true);
   el("message").textContent = text;
-  try { await run(); if (el("message").textContent === text) el("message").textContent = ""; }
+  try { await run(); if (still(el("message").textContent, text)) el("message").textContent = ""; }
   catch (e) { el("message").textContent = String(e); }
   finally {
     busy = false;
@@ -73,6 +78,8 @@ function sanitizeKey(raw) {
 }
 function clearStaleResult() {
   hasResult = false;
+  resultOptions = null;
+  resultDry = false;
   el("result").hidden = true;
   el("conflicts").replaceChildren();
   if (el("bulkConflicts")) { el("bulkConflicts").replaceChildren(); el("bulkConflicts").hidden = true; }
@@ -152,8 +159,10 @@ function renderPreviewBuckets(outText, dry) {
   box.replaceChildren(...nodes);
   box.hidden = !nodes.length;
 }
-function show(title, result, banner = "", dry = false, showChips = false) {
+function show(title, result, banner = "", dry = false, showChips = false, opts = options()) {
   hasResult = true;
+  resultOptions = opts;
+  resultDry = dry;
   el("result").hidden = false;
   el("resultTitle").textContent = title;
   if (el("safetyBanner")) {
@@ -175,14 +184,10 @@ function show(title, result, banner = "", dry = false, showChips = false) {
     bulk.replaceChildren();
     bulk.hidden = conflictList.length < 2;
     if (conflictList.length >= 2) {
-      for (const [side, label] of [["local", "Keep all mine"], ["remote", "Keep all theirs"]]) {
+      for (const side of ["local", "remote"]) {
         const btn = document.createElement("button");
-        btn.textContent = label;
-        btn.onclick = () => task(`Keeping ${side === "local" ? "this computer's" : "the share's"} versions for all conflicts…`, async () => {
-          watch();
-          try { report(await invoke("run_sync", { options: options(), dry: false, keep: side, paths: conflictList }), false); }
-          finally { unwatch(); }
-        });
+        btn.textContent = keepLabel(side, true);
+        btn.onclick = () => settle(side, conflictList);
         bulk.append(btn);
       }
     }
@@ -201,24 +206,64 @@ function show(title, result, banner = "", dry = false, showChips = false) {
       item.append(cmpBtn);
       const openBtn = document.createElement("button");
       openBtn.textContent = "Show in folder";
-      openBtn.onclick = () => invoke("reveal_path", { path: el("folder").value, rel: path }).catch(() => {});
+      openBtn.onclick = () => invoke("reveal_path", { path: el("folder").value, rel: path }).catch(e => { el("message").textContent = String(e); });
       item.append(openBtn);
     }
-    for (const [side, label] of [["local", "Keep mine"], ["remote", "Keep theirs"]]) {
+    for (const side of ["local", "remote"]) {
       const button = document.createElement("button");
-      button.textContent = label;
+      button.textContent = keepLabel(side, false);
       button.title = side === "local" ? "Use this computer's version on both sides" : "Use the share's version on both sides";
-      button.onclick = () => task(`Keeping ${side === "local" ? "this computer's" : "the share's"} version…`, async () => {
-        watch();
-        try { report(await invoke("run_sync", { options: options(), dry: false, keep: side, path }), false); }
-        finally { unwatch(); }
-      });
+      button.onclick = () => settle(side, [path]);
       item.append(button);
     }
     list.append(item);
   }
 }
-function report(result, dry) {
+// On a preview, choosing a version runs the real sync: the buttons say so.
+function keepLabel(side, all) {
+  const label = (all ? "Keep all " : "Keep ") + (side === "local" ? "mine" : "theirs");
+  return resultDry ? label + " and run the sync now" : label;
+}
+// Asks first when the result was a preview: settling runs the whole sync,
+// with everything the preview listed, not only the chosen files.
+function runsWholeSync() {
+  return !resultDry || confirm(tr("This runs the whole sync now, not only the conflicts: everything the preview lists is also sent, received or moved to the trash. Continue?"));
+}
+// The command line of one run has room for this many characters of paths
+// (Windows allows about 32,000 in all); longer lists run in turns.
+const KEEP_ROOM = 24000;
+function keepBatches(paths) {
+  const batches = [];
+  let batch = [], used = 0;
+  for (const p of paths) {
+    const cost = p.length + 20;
+    if (batch.length && used + cost > KEEP_ROOM) { batches.push(batch); batch = []; used = 0; }
+    batch.push(p);
+    used += cost;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+async function keepRun(opts, side, paths) {
+  let result = null;
+  for (const batch of keepBatches(paths)) {
+    result = await invoke("run_sync", { options: opts, dry: false, keep: side, ...(batch.length === 1 ? { path: batch[0] } : { paths: batch }) });
+    // Conflicts left for later turns end a run with code 7; anything else stops.
+    if (!result.ok && result.code !== 7) break;
+  }
+  return result;
+}
+function settle(side, paths) {
+  if (!paths.length || !runsWholeSync()) return;
+  const opts = resultOptions || options();
+  const whose = side === "local" ? "this computer's" : "the share's";
+  return task(paths.length === 1 ? `Keeping ${whose} version…` : `Keeping ${whose} versions for all conflicts…`, async () => {
+    watch();
+    try { report(await keepRun(opts, side, paths), false, opts); }
+    finally { unwatch(); }
+  });
+}
+function report(result, dry, opts = options()) {
   const conflicts = (result.conflicts || []).length;
   const stoppedByLimit = !dry && !result.ok && (result.code === 5 || /more than --max-change/.test(result.err || ""));
   const title = dry ? "What a sync would do"
@@ -231,7 +276,7 @@ function report(result, dry) {
     ? "Stopped before writing anything: too many files would be overwritten or deleted at once (possible ransomware or folder damage). Click Preview and open a few files first; if the change is expected, raise Safety limit or set it to Off for one run."
     : unread ? `${unread} files or folders could not be read. Both sides keep what they have of them.`
     : "";
-  show(title, result, banner, dry, true);
+  show(title, result, banner, dry, true, opts);
   el("status").textContent = dry ? "Preview" : result.ok ? "In sync" : stoppedByLimit ? "Stopped by safety limit" : conflicts ? "Needs a choice" : "Sync failed";
   if (!dry) {
     if (result.ok) window.jtSound?.play("complete", "Jalantol sync completed.");
@@ -354,14 +399,14 @@ async function refresh() {
     if (el("syncPresets")) { el("syncPresets").replaceChildren(); el("syncPresets").hidden = true; }
     if (el("tailscaleHosts")) el("tailscaleHosts").replaceChildren();
     hasResult = false;
+    resultOptions = null;
+    resultDry = false;
     shown = false;
     return;
   }
   loadSyncPresets();
   syncedFolders();
   if (el("tailscaleHosts") && !el("tailscaleHosts").children.length) loadTailscaleDevices();
-  if (state.running) watch();
-  else if (state.last && !shown) { shown = true; report(state.last, !!state.last.dry); }
   if (state.saved && !el("host").value && !el("folder").value) {
     const s = state.saved;
     el("host").value = s.host;
@@ -378,13 +423,16 @@ async function refresh() {
     await scheduleState();
     await keyState();
   }
-  if (el("status").textContent.startsWith("Checking")) el("status").textContent = "Ready";
+  if (state.running) watch();
+  else if (state.last && !shown) { shown = true; report(state.last, !!state.last.dry); }
+  if (still(el("status").textContent, "Checking this computer…")) el("status").textContent = "Ready";
 }
 async function scheduleState() {
   const seq = ++scheduleSeq;
   el("hourly").checked = false;
   if (el("viewLog")) el("viewLog").hidden = true;
-  committed = snapshot();
+  committed = null;
+  paintDraft();
   const defaultHint = "Runs while you are signed in, even with Jalantol closed. Needs the key saved above.";
   if (!el("host").value.trim() || !el("folder").value) {
     el("scheduleState").textContent = defaultHint;
@@ -394,10 +442,11 @@ async function scheduleState() {
     const text = await invoke("sync_schedule", { options: options(), action: "status" });
     if (seq !== scheduleSeq) return;
     el("hourly").checked = true;
-    committed = snapshot();
+    committed = keptCommitted() || snapshot();
     if (el("viewLog")) el("viewLog").hidden = false;
     const last = text.split("\n").find(l => l.startsWith("Last sync:"));
     el("scheduleState").textContent = "Runs in the background while you are signed in. " + (last || "");
+    paintDraft();
   } catch {
     if (seq !== scheduleSeq) return;
     el("hourly").checked = false;
@@ -575,11 +624,12 @@ function renderDiffPane(pre, rows, onlyDiff, otherRows = null) {
   }
   pre.replaceChildren(frag);
 }
+let compareHunks = 0;
 async function openCompare(path) {
   const dlg = el("compareModal");
   if (!dlg) return;
   await task(`Comparing ${path}…`, async () => {
-    const info = await invoke("compare_conflict", { options: options(), path });
+    const info = await invoke("compare_conflict", { options: resultOptions || options(), path });
     el("compareTitle").textContent = "Compare · " + info.path;
     const fmtAhead = (sec) => {
       const a = Math.abs(Math.round(sec));
@@ -617,6 +667,7 @@ async function openCompare(path) {
       const diff = computeLineDiff(info.local_text, info.remote_text);
       let hunkLines = [], hunkIdx = -1;
       const updateDiffPos = () => {
+        compareHunks = hunkLines.length;
         if (el("compareDiffPos")) {
           el("compareDiffPos").textContent = hunkLines.length
             ? (hunkIdx >= 0 ? `${hunkIdx + 1} / ${hunkLines.length}` : `${hunkLines.length} diff${hunkLines.length === 1 ? "" : "s"}`)
@@ -670,6 +721,7 @@ async function openCompare(path) {
       drawDiff();
       grid.hidden = false;
     } else {
+      compareHunks = 0;
       el("compareLocal").textContent = "";
       el("compareRemote").textContent = "";
       if (diffBar) diffBar.hidden = true;
@@ -688,22 +740,29 @@ async function openCompare(path) {
       }
     }
     const resolve = (side) => {
+      if (!runsWholeSync()) return;
       dlg.close();
+      const opts = resultOptions || options();
       task(`Keeping ${side === "local" ? "this computer's" : "the share's"} version…`, async () => {
         watch();
-        try { report(await invoke("run_sync", { options: options(), dry: false, keep: side, path }), false); }
+        try { report(await invoke("run_sync", { options: opts, dry: false, keep: side, path }), false, opts); }
         finally { unwatch(); }
       });
     };
+    el("compareKeepLocal").textContent = keepLabel("local", false);
+    el("compareKeepRemote").textContent = keepLabel("remote", false);
     if (el("compareKeepBoth")) {
+      el("compareKeepBoth").textContent = resultDry ? "Keep both and run the sync now" : "Keep both";
       el("compareKeepBoth").onclick = () => {
+        if (!runsWholeSync()) return;
         dlg.close();
+        const opts = resultOptions || options();
         task("Copying your version and keeping both…", async () => {
-          const copyRel = await invoke("keep_both_conflict", { options: options(), path });
+          const copyRel = await invoke("keep_both_conflict", { options: opts, path });
           watch();
           try {
-            const res = await invoke("run_sync", { options: options(), dry: false, keep: "remote", path });
-            report(res, false);
+            const res = await invoke("run_sync", { options: opts, dry: false, keep: "remote", path });
+            report(res, false, opts);
             if (res?.ok && !(res.conflicts?.length)) {
               el("message").textContent = `Saved your copy as ${copyRel} and kept the share's version.`;
             } else {
@@ -721,7 +780,7 @@ async function openCompare(path) {
   });
   // Re-apply Prev/Next diff disabled state after `task()` re-enables page buttons.
   if (el("compareModal")?.open) {
-    const empty = el("compareDiffPos")?.textContent === "Identical preview";
+    const empty = !compareHunks;
     if (el("comparePrevDiff")) el("comparePrevDiff").disabled = empty;
     if (el("compareNextDiff")) el("compareNextDiff").disabled = empty;
   }
@@ -769,7 +828,8 @@ async function loadSyncPresets() {
     del.setAttribute("aria-label", `Remove preset ${p.host} ${folderBase}`);
     del.textContent = "×";
     del.onclick = async () => {
-      await invoke("delete_sync_preset", { host: p.host, folder: p.folder }).catch(() => {});
+      try { await invoke("delete_sync_preset", { host: p.host, folder: p.folder }); }
+      catch (e) { el("message").textContent = String(e); return; }
       loadSyncPresets();
     };
     chip.append(pick, del);
@@ -828,9 +888,11 @@ el("compareModal")?.addEventListener("keydown", e => {
   if (tag === "INPUT" || tag === "TEXTAREA") return;
   if (e.key === "ArrowUp" && el("comparePrevDiff") && !el("comparePrevDiff").disabled) { e.preventDefault(); el("comparePrevDiff").click(); }
   else if (e.key === "ArrowDown" && el("compareNextDiff") && !el("compareNextDiff").disabled) { e.preventDefault(); el("compareNextDiff").click(); }
-  else if (e.key === "1" && el("compareKeepLocal")) { e.preventDefault(); el("compareKeepLocal").click(); }
-  else if (e.key === "2" && el("compareKeepRemote")) { e.preventDefault(); el("compareKeepRemote").click(); }
-  else if ((e.key === "b" || e.key === "B") && el("compareKeepBoth")) { e.preventDefault(); el("compareKeepBoth").click(); }
+  // Choosing runs a sync: only with Alt, so a stray key does not.
+  else if (!e.altKey || e.ctrlKey || e.metaKey) return;
+  else if (e.code === "Digit1" && el("compareKeepLocal")) { e.preventDefault(); el("compareKeepLocal").click(); }
+  else if (e.code === "Digit2" && el("compareKeepRemote")) { e.preventDefault(); el("compareKeepRemote").click(); }
+  else if (e.code === "KeyB" && el("compareKeepBoth")) { e.preventDefault(); el("compareKeepBoth").click(); }
 });
 el("compareModal")?.addEventListener("close", () => {
   if (!el("compareModal")?.open) clearCompareModal();
@@ -866,9 +928,10 @@ trackUnlisten(window.__TAURI__?.event?.listen?.("jalantol:status", ({ payload })
 if (el("compareClose")) el("compareClose").onclick = () => el("compareModal")?.close();
 // The run reports its result through `watch`, also after leaving the page.
 async function sync(dry) {
+  const opts = options();
   watch();
   try {
-    report(await invoke("run_sync", { options: options(), dry }), dry);
+    report(await invoke("run_sync", { options: opts, dry }), dry, opts);
     loadSyncPresets().catch(() => {});
   } finally { shown = true; unwatch(); }
 }
@@ -881,17 +944,23 @@ el("hourly").onchange = () => task("", async () => {
   try {
     const said = await invoke("sync_schedule", { options: options(), action: on ? "on" : "off" });
     syncedFolders();
-    if (on) committed = snapshot();
+    committed = on ? snapshot() : null;
+    keepCommitted(committed);
     if (el("viewLog")) el("viewLog").hidden = !on;
     el("scheduleState").textContent = on ? said.split("\n").slice(0, 2).join(" ") : "Not synced in the background.";
   } catch (e) {
     el("hourly").checked = !on;
     throw e;
+  } finally {
+    paintDraft();
   }
 });
+// What the background sync of this host and folder runs with, as last saved
+// from this page. Changing the form does not change it; Save does.
 let committed = null;
 function snapshot() {
-  return { mode: mode(), delete: el("delete").checked, replace: el("replace").checked,
+  const m = mode();
+  return { mode: m, delete: m === "two-way" && el("delete").checked, replace: m !== "two-way" && el("replace").checked,
     maxChange: el("maxChange")?.value || "30", interval: el("interval")?.value || "1h",
     watch: el("onChange").checked, excludeJunk: !!el("excludeJunk")?.checked, limitMb: el("syncLimit")?.value || "0" };
 }
@@ -899,8 +968,8 @@ function restoreSnapshot(snap) {
   if (!snap) return;
   const radio = document.querySelector(`input[name=mode][value="${snap.mode}"]`);
   if (radio) radio.checked = true;
-  el("delete").checked = snap.delete;
-  el("replace").checked = snap.replace;
+  el("delete").checked = !!snap.delete;
+  el("replace").checked = !!snap.replace;
   if (el("maxChange")) el("maxChange").value = snap.maxChange;
   if (el("interval")) el("interval").value = snap.interval;
   el("onChange").checked = snap.watch;
@@ -908,29 +977,96 @@ function restoreSnapshot(snap) {
   if (el("syncLimit")) el("syncLimit").value = snap.limitMb || "0";
   ready();
 }
-function updateScheduleIfOn() {
+// The saved settings are kept per schedule under a hash of host and folder,
+// so this page knows them again next time without keeping the path itself.
+function scheduleKey() {
+  let h = 0x811c9dc5;
+  for (const c of normalizeHost(el("host").value) + "\n" + el("folder").value) h = Math.imul(h ^ c.codePointAt(0), 16777619) >>> 0;
+  return "jtSchedule" + h.toString(16);
+}
+function keptCommitted() {
+  try { const v = JSON.parse(localStorage.getItem(scheduleKey()) || "null"); return v && typeof v === "object" ? v : null; }
+  catch { return null; }
+}
+function keepCommitted(snap) {
+  try { snap ? localStorage.setItem(scheduleKey(), JSON.stringify(snap)) : localStorage.removeItem(scheduleKey()); } catch {}
+}
+const draftNames = {
+  mode: "Mode", delete: "Sync deletions", replace: "Replace files that differ", maxChange: "Safety limit",
+  interval: "How often", watch: "Also soon after a change", excludeJunk: "Skip OS & build junk", limitMb: "Speed limit",
+};
+const modeNames = { "two-way": "Two-way", get: "Copy from the share", push: "Send to the share" };
+function draftValue(key, value) {
+  if (key === "mode") return modeNames[value] || value;
+  if (typeof value === "boolean") return value ? "On" : "Off";
+  const select = { maxChange: "maxChange", interval: "interval", limitMb: "syncLimit" }[key];
+  const option = select && [...(el(select)?.options || [])].find(o => o.value === String(value));
+  // The option's own words, in English: lang.js translates them as it shows them.
+  return option?.dataset.text || option?.textContent || String(value);
+}
+// What Save would change in the background sync.
+function draftChanges() {
+  if (!el("hourly").checked || !committed) return [];
+  const now = snapshot();
+  return Object.keys(draftNames).filter(k => String(now[k]) !== String(committed[k])).map(k => [k, committed[k], now[k]]);
+}
+function paintDraft() {
+  const box = el("scheduleDraft");
+  if (!box) return;
+  const changes = draftChanges();
+  box.hidden = !changes.length;
+  el("scheduleDiff").replaceChildren(...changes.map(([k, was, now]) => {
+    const li = document.createElement("li");
+    const name = document.createElement("strong"), from = document.createElement("span"), to = document.createElement("span");
+    name.textContent = draftNames[k];
+    from.textContent = draftValue(k, was);
+    to.textContent = draftValue(k, now);
+    li.append(name, ": ", from, " → ", to);
+    return li;
+  }));
+}
+// Options that decide what a run does: a result shown for other ones is stale.
+function outcomeChanged() {
+  clearStaleResult();
   ready();
-  if (!el("hourly").checked) { committed = snapshot(); return; }
-  const prev = committed;
-  task("Updating schedule…", async () => {
-    try {
+  paintDraft();
+}
+function timingChanged() {
+  ready();
+  paintDraft();
+}
+if (el("scheduleSave")) {
+  el("scheduleSave").onclick = () => {
+    const changes = draftChanges();
+    if (!changes.length) return;
+    // These run unattended, without a preview: ask before they do.
+    const risky = changes.some(([k]) => ["mode", "delete", "replace", "maxChange"].includes(k));
+    if (risky && !confirm(tr("The background sync will run with these settings, without a preview. Save them?"))) return;
+    task("Updating schedule…", async () => {
       const said = await invoke("sync_schedule", { options: options(), action: "on" });
       syncedFolders();
       el("scheduleState").textContent = said.split("\n").slice(0, 2).join(" ");
       committed = snapshot();
-    } catch (e) {
-      restoreSnapshot(prev);
-      throw e;
-    }
-  });
+      keepCommitted(committed);
+      paintDraft();
+    });
+  };
 }
-if (el("interval")) el("interval").onchange = updateScheduleIfOn;
-el("onChange").onchange = updateScheduleIfOn;
-if (el("maxChange")) el("maxChange").onchange = updateScheduleIfOn;
-if (el("excludeJunk")) el("excludeJunk").onchange = updateScheduleIfOn;
-if (el("syncLimit")) el("syncLimit").onchange = updateScheduleIfOn;
-el("delete").onchange = updateScheduleIfOn;
-el("replace").onchange = updateScheduleIfOn;
+if (el("scheduleUndo")) {
+  el("scheduleUndo").onclick = () => {
+    restoreSnapshot(committed);
+    outcomeChanged();
+  };
+}
+// The English words of each option, before lang.js translates them.
+for (const id of ["maxChange", "interval", "syncLimit"]) for (const o of el(id)?.options || []) o.dataset.text = o.textContent;
+if (el("interval")) el("interval").onchange = timingChanged;
+el("onChange").onchange = timingChanged;
+if (el("syncLimit")) el("syncLimit").onchange = timingChanged;
+if (el("maxChange")) el("maxChange").onchange = outcomeChanged;
+if (el("excludeJunk")) el("excludeJunk").onchange = outcomeChanged;
+el("delete").onchange = outcomeChanged;
+el("replace").onchange = outcomeChanged;
 if (el("viewLog")) {
   el("viewLog").onclick = () => task("Reading background sync log…", async () => {
     const text = await invoke("sync_log", { options: options() });
@@ -991,7 +1127,7 @@ el("unlock").onclick = () => task("Waiting for this computer's sign-in…", asyn
   await refresh();
 });
 for (const id of ["host", "key"]) el(id).addEventListener("input", ready);
-document.querySelectorAll("input[name=mode]").forEach(r => r.onchange = updateScheduleIfOn);
+document.querySelectorAll("input[name=mode]").forEach(r => r.onchange = outcomeChanged);
 // Using this page counts as activity for the inactivity lock, as on Share.
 let pinged = 0;
 for (const type of ["pointerdown", "keydown"]) addEventListener(type, () => {
@@ -1072,7 +1208,6 @@ function lastSync(text) {
   if (cause) { const more = document.createElement("span"); more.className = "sync-cause"; more.textContent = cause; e.append(more); }
   return e;
 }
-window.addEventListener("focus", () => { if (!busy) syncedFolders().catch(() => {}); });
 async function syncedFolders() {
   const seq = ++syncedSeq;
   const all = el("locked").hidden ? await invoke("synced_folders").catch(() => []) : [];

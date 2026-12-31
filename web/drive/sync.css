@@ -62,3 +62,9 @@
 @media(max-width:680px){.compare-meta,.compare-grid{grid-template-columns:1fr}}
 #synced .sync-warn{color:var(--ochre)}
 .sync-cause{display:block;overflow-wrap:anywhere}
+.schedule-draft{margin-top:var(--space-3);padding:var(--space-3);border:1px solid var(--ochre);border-radius:var(--radius);background:var(--soft);font-size:var(--text-sm)}
+.schedule-draft[hidden]{display:none}
+.schedule-draft p{margin:0}
+.schedule-draft ul{margin:var(--space-2) 0 0;padding-left:var(--space-4)}
+.schedule-draft li{overflow-wrap:anywhere}
+.schedule-draft .actions{margin-top:var(--space-3)}

@@ -1,7 +1,18 @@
 "use strict";
 // The desktop bridge never puts the agent's owner key in a web page or URL.
 if (nativeDrive) {
+  // A connecting screen, not a key prompt: the app signs in by itself.
   $("owner").value = "desktop";
+  $("owner").closest(".tools").hidden = true;
+  $("gate").querySelector("p.muted").textContent = "Connecting to the Drive agent on this computer…";
+  const submit = $("login").querySelector("button.primary");
+  submit.textContent = "Try again now";
+  submit.type = "button";
+  submit.onclick = () => { nativeTries = 0; signIn("desktop"); };
+  const setupLink = document.createElement("a");
+  setupLink.href = "setup.html";
+  setupLink.textContent = "Open desktop setup";
+  submit.after(setupLink);
   $("login").dispatchEvent(new Event("submit", {cancelable:true}));
   const setup = document.createElement("button");
   setup.textContent = "Desktop settings";

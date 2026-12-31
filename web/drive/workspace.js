@@ -10,6 +10,8 @@ function prefill() {
     history.replaceState(null, "", location.pathname);
     $("search").value = args.get("find");
     go("History");
+    // go() only draws what is loaded; the search needs the filtered history.
+    refreshSoon();
     return;
   }
   if (!args.has("source")) return;
@@ -1295,14 +1297,18 @@ $("main").addEventListener(
       device = d?.device,
       id = +el.dataset.snap;
     if (op === "source") $("new").click();
-    if (op === "monthly") {
-      if (await saveSettings({ monthly: true })) notify("Monthly test restore on · one random small file each month");
-      return refresh();
-    }
-    if (op === "autokit") {
-      if (await saveSettings({ autokit: true })) notify("Recovery kit on Drive on · a kit follows each new snapshot");
-      return refresh();
-    }
+    // Guarded: a second click would save again with the old revision and
+    // report a change "on another screen".
+    if (op === "monthly")
+      return guard(el, async () => {
+        if (await saveSettings({ monthly: true })) notify("Monthly test restore on · one random small file each month");
+        await refresh();
+      });
+    if (op === "autokit")
+      return guard(el, async () => {
+        if (await saveSettings({ autokit: true })) notify("Recovery kit on Drive on · a kit follows each new snapshot");
+        await refresh();
+      });
     if (op === "layout") {
       view = view === "list" ? "grid" : "list";
       localStorage.jtView = view;
@@ -1377,7 +1383,7 @@ $("main").addEventListener(
     if (op === "timer")
       modal(
         "Pause options",
-        '<select id="minutes">' +
+        '<label for="minutes">Pause for</label><select id="minutes">' +
           options(["15 minutes", "30 minutes", "60 minutes", "After active files", "Resume"]) +
           "</select>",
         "Apply",

@@ -98,6 +98,7 @@ function patch(container, html) {
   container._jtHtml = html;
   container._jtSignature = undefined;
   template.innerHTML = html;
+  window.jtTranslate?.(template.content);
   morphChildren(container, template.content);
   template.innerHTML = "";
   return true;
@@ -668,7 +669,12 @@ $("login").onsubmit = (e) => {
   hideOwnerKey();
   return signIn(sanitizeOwnerKey($("owner").value));
 };
+let signingIn = false;
 async function signIn(credential) {
+  // One attempt at a time: a click during a retry's wait replaces the wait.
+  if (signingIn) return;
+  signingIn = true;
+  clearTimeout(nativeTimer);
   owner = credential;
   $("gate").classList.add("loading");
   $("failure").textContent = "Connecting…";
@@ -686,8 +692,21 @@ async function signIn(credential) {
   } catch (err) {
     owner = "";
     $("gate").classList.remove("loading");
+    if (nativeDrive) return nativeRetry(err);
     $("failure").textContent = err.message;
+  } finally {
+    signingIn = false;
   }
+}
+// The desktop app has no owner key to type: while its agent starts or
+// restarts, say so and try again by itself, a little later each time.
+let nativeTries = 0,
+  nativeTimer = null;
+function nativeRetry(err) {
+  clearTimeout(nativeTimer);
+  const wait = Math.min(30, 2 ** Math.min(nativeTries++, 5));
+  $("failure").textContent = "Waiting for the Drive agent (" + err.message + "). Trying again in " + wait + " s.";
+  nativeTimer = setTimeout(() => signIn("desktop"), wait * 1000);
 }
 if (!nativeDrive) {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -708,11 +727,15 @@ function go(t) {
   if (tab === "Storage" && t !== "Storage") dropStorageCache();
   if (tab === "Activity log" && t !== "Activity log") onlyWarnLogs = false;
   if (["Files", "History"].includes(tab) && !["Files", "History"].includes(t)) clearThumbnails();
+  // Another page starts at its first page, not where the last one was left.
+  const paged = tab !== t && offset !== 0;
+  if (tab !== t) offset = 0;
   tab = t;
   document.body.classList.remove("mobileMenu");
   $("collapse")?.setAttribute("aria-expanded", "false");
   filter = "All";
   render();
+  if (paged && overview) refreshSoon();
 }
 if (nativeDrive) {
   document.addEventListener("click", (e) => {
@@ -770,7 +793,7 @@ $("reset").onclick = async () => {
   if (typeof clearThumbnails === "function") clearThumbnails();
   if (typeof dropStorageCache === "function") dropStorageCache();
   try { sessionStorage.removeItem("jtClear"); } catch {}
-  try { localStorage.removeItem("jtRecent"); localStorage.removeItem("jtFav"); } catch {}
+  // Favorites and Recent stay: they are device:id pairs, no paths or names.
   try {
     await api("lock", {}, { timeout: 10000 });
   } catch {

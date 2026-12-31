@@ -556,6 +556,8 @@ const { createInterface } = require("node:readline");
     assert(await desktop.locator("#qrBox").isHidden());
     assert.equal(await desktop.inputValue("#link"), "");
     assert(!(await desktop.content()).includes("ab".repeat(24)));
+    // Stopping asks first: the key may not be kept, which locks everyone out.
+    desktop.once("dialog", d => d.accept());
     await desktop.click("#lockedStop");
     await desktop.waitForSelector("#lockedStop[hidden]", {state:"attached"});
     assert(!sharing);
@@ -645,6 +647,14 @@ const { createInterface } = require("node:readline");
     for (let i = 0; i < 50 && !scheduled; i++) await desktop.waitForTimeout(100);
     assert(scheduled);
     await desktop.waitForSelector("#hourly:enabled");
+    // Changing an option leaves the background sync as it is until Save,
+    // which says what would change.
+    await desktop.uncheck("#delete");
+    await desktop.waitForSelector("#scheduleDraft:not([hidden])");
+    assert.match(await desktop.textContent("#scheduleDiff"), /Sync deletions: On → Off/);
+    await desktop.click("#scheduleUndo");
+    await desktop.waitForSelector("#scheduleDraft[hidden]", { state: "attached" });
+    assert(await desktop.isChecked("#delete"));
     await desktop.click("#viewLog");
     await desktop.getByText(/Finished: ok/).waitFor();
     await desktop.click("#trashBox summary");

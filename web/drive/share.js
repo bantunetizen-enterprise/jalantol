@@ -5,12 +5,14 @@ let busy = false, windows = false, filled = false, refreshing = false, lastNotic
 // The send window opens this page with a folder to share or a file to link.
 const wanted = new URLSearchParams(location.hash.slice(1));
 history.replaceState(null, "", location.pathname);
+// The message as set, or as lang.js translated it: either one is still ours.
+const still = (now, text) => now === text || now === (window.jtSay || (t => t))(text);
 async function task(text, run) {
   if (busy) return;
   busy = true;
   document.querySelectorAll("button,input,select").forEach(b => b.disabled = true);
   el("message").textContent = text;
-  try { await run(); if (el("message").textContent === text) el("message").textContent = ""; }
+  try { await run(); if (still(el("message").textContent, text)) el("message").textContent = ""; }
   catch (e) { el("message").textContent = String(e); }
   finally {
     busy = false;
@@ -40,8 +42,10 @@ const base = path => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
 function firewall() {
   el("firewall").hidden = !(windows && el("tailscale").checked);
 }
+let current = null;
 function show(state) {
   const share = state.running;
+  current = share || null;
   windows = !!state.windows;
   starting = !!state.starting;
   el("status").textContent = state.locked ? "Locked" : share ? (share.tailscale ? "Sharing on Tailscale" : "Sharing on this computer")
@@ -330,10 +334,14 @@ el("start").onclick = () => task("Starting the share…", async () => {
   await refresh();
   await loadSharePresets();
 });
-el("stop").onclick = el("lockedStop").onclick = () => task("Letting open transfers finish…", async () => {
-  await invoke("stop_share");
-  await refresh();
-});
+el("stop").onclick = el("lockedStop").onclick = () => {
+  // Without a kept key, the next share has a new one: everybody is locked out.
+  if (!current?.keep && !confirm(tr("Stop sharing? The next share gets a new key, so every device that has this one loses access."))) return;
+  task("Letting open transfers finish…", async () => {
+    await invoke("stop_share");
+    await refresh();
+  });
+};
 el("unlock").onclick = () => task("Waiting for this computer's sign-in…", async () => {
   await invoke("unlock");
   await refresh();
@@ -349,7 +357,7 @@ el("chooseLink").onclick = () => task("", async () => { const f = await invoke("
 el("makeLink").onclick = () => task("", async () => {
   if (!el("linkFile").value) throw "Choose a file first.";
   el("link").value = await invoke("make_link", { file: el("linkFile").value, expires: el("linkFor").value, downloads: Number(el("linkCount").value) || null });
-  el("linkQr").innerHTML = window.qrSvg?.(el("link").value, "QR code of the link") || "";
+  el("linkQr").innerHTML = window.qrSvg?.(el("link").value, "QR code of the link") || "<small>Link is too long for a QR code. Use Copy instead.</small>";
   el("linkMade").hidden = false;
 });
 el("copyLink").onclick = () => copy("link");
@@ -615,7 +623,8 @@ async function loadSharePresets() {
     del.setAttribute("aria-label", "Remove preset " + base(p.folder || ""));
     del.textContent = "×";
     del.onclick = async () => {
-      await invoke("delete_share_preset", { folder: p.folder }).catch(() => {});
+      try { await invoke("delete_share_preset", { folder: p.folder }); }
+      catch (e) { el("message").textContent = String(e); return; }
       loadSharePresets();
     };
     chip.append(pick, del);

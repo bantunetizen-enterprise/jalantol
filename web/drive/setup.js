@@ -8,7 +8,8 @@ async function task(text, run) {
   busy=true;
   document.querySelectorAll("button,input,select").forEach(b=>b.disabled=true);
   el("message").textContent=text;
-  try {await run();if(el("message").textContent===text)el("message").textContent="";}
+  // lang.js may have translated the message meanwhile; it is still this one.
+  try {await run();const now=el("message").textContent;if(now===text||now===tr(text))el("message").textContent="";}
   catch(e){
     el("message").textContent=String(e);
     // The message is below a long form.
