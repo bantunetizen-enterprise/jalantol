@@ -329,7 +329,8 @@ enum Action {
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
         /// Stop a run that takes longer, e.g. 12h; the next run continues it.
-        #[arg(long, value_name = "TIME", value_parser = runlog::duration, conflicts_with = "every")]
+        #[arg(long, value_name = "TIME", value_parser = runlog::duration,
+              conflicts_with_all = ["every", "watch"])]
         max_time: Option<std::time::Duration>,
         /// Run this sync every TIME (e.g. 1h, 30m), hidden and logged: from Task
         /// Scheduler on Windows, a systemd user timer on Linux, launchd on macOS.
@@ -709,6 +710,16 @@ fn prompt_key() -> Result<Secret> {
     Ok(sanitize_key(&Secret::from(prompt::hidden()?)))
 }
 
+/// The key a client has for `host` without asking anyone: JALANTOL_TOKEN or
+/// the stored key.
+pub(crate) fn stored_key(host: &std::net::SocketAddrV4) -> Option<Secret> {
+    match std::env::var("JALANTOL_TOKEN") {
+        Ok(key) => Some(Secret::from(key.trim())),
+        Err(_) => keystore::lookup(host),
+    }
+    .filter(|key| valid_key(key).is_ok())
+}
+
 /// A client's key for `host`: JALANTOL_TOKEN, then the stored key, then a prompt.
 fn key(host: &std::net::SocketAddrV4) -> Result<Secret> {
     let key = match std::env::var("JALANTOL_TOKEN") {
@@ -766,6 +777,8 @@ fn main() -> ExitCode {
         runlog::exit::TOO_MANY_CHANGES
     } else if e.is::<client::Conflicts>() {
         runlog::exit::CONFLICTS
+    } else if e.is::<client::Running>() {
+        runlog::exit::BUSY
     } else if e.is::<runlog::NeedsAttention>() {
         runlog::exit::NEEDS_ATTENTION
     } else if client::unauthorized(&e) {
@@ -1228,10 +1241,6 @@ fn run(action: Action) -> Result<()> {
             } else {
                 Some(client::SyncLock::acquire(&folder, push)?)
             };
-            let changes =
-                watch.then(|| watch::Changes::new(&host, &folder, push || two_way, !push));
-            let mut peer = Peer::new(host)?;
-            peer.set_limit(limit);
             let options = client::TwoWay {
                 delete,
                 keep_local: keep_paths(&folder, keep_local)?,
@@ -1239,6 +1248,10 @@ fn run(action: Action) -> Result<()> {
             };
             let two_way = two_way.then_some(&options);
             let mut failures = 0u32;
+            // Made in the loop: when this starts with the computer, Tailscale
+            // may not be up yet, and a repeated sync waits for it.
+            let mut peer: Option<Peer> = None;
+            let mut changes: Option<watch::Changes> = None;
             loop {
                 runlog::keep_log_small();
                 if runlog::stamped() {
@@ -1247,17 +1260,49 @@ fn run(action: Action) -> Result<()> {
                 if json {
                     runlog::set_quiet(true);
                 }
-                let result = peer.sync(
-                    &folder,
-                    push,
-                    replace,
-                    dry_run,
-                    two_way,
-                    max_change,
-                    &exclude,
-                    exclude_junk,
-                    json,
-                );
+                let mut unmade = None;
+                if peer.is_none() {
+                    match Peer::new(host.clone()) {
+                        Ok(mut made) => {
+                            made.set_limit(limit);
+                            peer = Some(made);
+                        }
+                        Err(e) if every.is_none() || !client::unreachable_error(&e) => {
+                            return Err(e);
+                        }
+                        Err(e) => unmade = Some(e),
+                    }
+                }
+                if let (true, None, Some(peer)) = (watch, &changes, &peer) {
+                    // The share's events are read with the key the sync uses,
+                    // so it is never asked for a second time.
+                    let listen = (!push).then(|| {
+                        let (host, key) = (host.clone(), peer.key());
+                        Box::new(move || Peer::with_key(&host, key.clone())) as watch::Listener
+                    });
+                    let root = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+                    let rules = files::IgnoreRules::load(&root, &exclude, exclude_junk);
+                    changes = Some(watch::Changes::new(
+                        &folder,
+                        push || two_way.is_some(),
+                        listen,
+                        rules,
+                    ));
+                }
+                let result = match &peer {
+                    Some(peer) => peer.sync(
+                        &folder,
+                        push,
+                        replace,
+                        dry_run,
+                        two_way,
+                        max_change,
+                        &exclude,
+                        exclude_junk,
+                        json,
+                    ),
+                    None => Err(unmade.unwrap_or_else(|| anyhow::anyhow!("cannot reach {host}"))),
+                };
                 if runlog::stopping() {
                     return Err(runlog::TimedOut.into());
                 }
@@ -1266,10 +1311,18 @@ fn run(action: Action) -> Result<()> {
                     Err(e) if every.is_none() => return Err(e),
                     // Retrying with a key the host refuses cannot succeed.
                     Err(e) if client::unauthorized(&e) => return Err(e),
+                    // Someone has to look, and trying sooner does not help.
+                    Err(e) if e.is::<client::Conflicts>() || e.is::<client::TooManyChanges>() => {
+                        failures = 0;
+                        eprintln!("[{}] Sync needs attention: {e:#}", runlog::now());
+                    }
                     Err(e) => {
                         failures = failures.saturating_add(1);
                         eprintln!("[{}] Sync failed: {e:#}", runlog::now());
                     }
+                }
+                if let (Some(changes), Some(peer)) = (&changes, &peer) {
+                    changes.settle(&peer.take_wrote());
                 }
                 let Some(interval) = every else { return Ok(()) };
                 let wait = backoff(interval.as_secs(), failures);

@@ -474,6 +474,120 @@ fn check_deletions(
     Ok(())
 }
 
+/// A two-way sync where one side is suddenly empty, as when its disk is not
+/// connected, would copy everything back to it: onto the disk it is mounted
+/// on, instead of the one it belongs on.
+fn check_restores(side: &str, source: &str, restores: usize, gone: bool) -> Result<()> {
+    if gone && restores >= 2 {
+        return Err(TooManyChanges(format!(
+            "stopped before writing anything: all {restores} files {side} are gone since the last sync, so they would be copied back from {source}. Check that it is complete, for example that its disk is connected. If they should come back, run once with --max-change 100"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// How often a sync writes its history while files arrive: a history of a
+/// million files is over 100 MB, and writing it should not be most of the work.
+fn save_every(files: usize) -> Duration {
+    Duration::from_secs(2 + (files / 10_000) as u64)
+}
+
+/// How to settle these conflicts, for the end of a run.
+fn settle_hint(conflicts: &[String], clashing: &[String]) -> String {
+    let choosable: Vec<&String> = conflicts.iter().filter(|p| !clashing.contains(p)).collect();
+    let mut hint = match choosable.first() {
+        Some(p) if choosable.len() == 1 => format!(
+            "make both versions the same, keep both under different names, or choose one with --keep-local \"{p}\" or --keep-remote \"{p}\""
+        ),
+        Some(p) => format!(
+            "make both versions the same, keep both under different names, or choose one with --keep-local \"{p}\" / --keep-remote \"{p}\" (or \".\" for all)"
+        ),
+        None => String::new(),
+    };
+    if let Some(p) = clashing.first() {
+        if !hint.is_empty() {
+            hint += ". ";
+        }
+        hint += &format!(
+            "Names that differ only by case or Unicode form, such as \"{p}\", cannot be kept side by side: rename or remove one of them"
+        );
+    }
+    hint
+}
+
+/// A file renamed on one side so that only its case or Unicode form
+/// changed, as from `Report.pdf` to `report.pdf`. On a disk that does not
+/// tell such names apart, the two cannot be side by side; the rename is
+/// made on the other side too.
+struct CaseRename {
+    from: String,
+    to: String,
+    /// The rename is made on this computer (it was renamed on the share).
+    here: bool,
+    /// What the side that still has `from` has there: what both agreed on.
+    hash: String,
+    /// What the renamed side has at `to`, and its size.
+    theirs: String,
+    size: u64,
+}
+
+/// The [`CaseRename`]s among `paths`: two names in the same folder that
+/// fold to the same, the old one as both last agreed on and still unchanged
+/// on one side, the new one only on the other side.
+fn case_renames(
+    paths: &BTreeSet<&String>,
+    previous: &BTreeMap<String, String>,
+    local: &BTreeMap<String, String>,
+    remote: &BTreeMap<String, String>,
+    clashes: &HashSet<String>,
+) -> Vec<CaseRename> {
+    if clashes.is_empty() {
+        return vec![];
+    }
+    let mut groups: HashMap<String, Vec<&String>> = HashMap::new();
+    for path in paths.iter().filter(|p| clashes.contains(p.as_str())) {
+        groups.entry(files::fold(path)).or_default().push(path);
+    }
+    let folder = |p: &str| p.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+    let mut out = vec![];
+    for names in groups.values() {
+        let [a, b] = names.as_slice() else { continue };
+        if folder(a) != folder(b) {
+            continue;
+        }
+        let (from, to) = match (previous.get(*a), previous.get(*b)) {
+            (Some(_), None) => (*a, *b),
+            (None, Some(_)) => (*b, *a),
+            _ => continue,
+        };
+        let agreed = &previous[from];
+        let rename = |here: bool| {
+            let (kept, renamed) = if here {
+                (local, remote)
+            } else {
+                (remote, local)
+            };
+            (kept.get(from) == Some(agreed)
+                && !kept.contains_key(to.as_str())
+                && !renamed.contains_key(from.as_str()))
+            .then(|| renamed.get(to.as_str()).cloned())
+            .flatten()
+            .map(|theirs| CaseRename {
+                from: from.clone(),
+                to: to.clone(),
+                here,
+                hash: agreed.clone(),
+                theirs,
+                size: 0,
+            })
+        };
+        out.extend(rename(true).or_else(|| rename(false)));
+    }
+    out.sort_by(|x, y| x.from.cmp(&y.from));
+    out
+}
+
 /// Stops a run before it changes more than `limit` percent of the files on
 /// one side: a source that changed that much at once may be damaged, and a
 /// sync would spread the damage.
@@ -646,6 +760,23 @@ pub struct Peer {
     /// The folder of the share that paths are relative to, for `get` of a
     /// folder; unset for the whole share.
     base: std::sync::OnceLock<String>,
+    /// What the last sync wrote, so `--watch` does not take it for a change.
+    wrote: Mutex<Wrote>,
+}
+
+/// Paths a sync wrote or removed: in the local folder, and on the share.
+#[derive(Default)]
+pub struct Wrote {
+    pub here: HashSet<String>,
+    pub share: HashSet<String>,
+}
+
+/// A change the share's event stream told about.
+pub enum Change {
+    /// A file or folder arrived at, or was removed from, this path.
+    At(String),
+    /// Something changed, it does not say what.
+    Unknown,
 }
 
 /// An HTTP error status from the peer.
@@ -947,7 +1078,7 @@ pub struct SyncLock {
 
 /// Another sync of the same folder is running.
 #[derive(Debug)]
-struct Running(String);
+pub struct Running(String);
 impl fmt::Display for Running {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "another Jalantol sync is already running for {}", self.0)
@@ -970,9 +1101,21 @@ impl SyncLock {
         }
     }
 
+    /// Whether another sync of `folder` holds its lock now. Makes nothing.
+    pub fn busy(folder: &Path) -> bool {
+        let Ok(root) = folder.canonicalize() else {
+            return false;
+        };
+        let Ok(file) = File::open(crate::state::folder(&root).join("sync.lock")) else {
+            return false;
+        };
+        fs2::FileExt::try_lock_exclusive(&file).is_err()
+    }
+
     pub fn acquire(folder: &Path, push: bool) -> Result<Self> {
         if !folder.try_exists()? {
             ensure!(!push, "local source does not exist");
+            refuse_missing(folder)?;
             fs::create_dir_all(folder)?;
         }
         let root = folder.canonicalize()?;
@@ -1009,6 +1152,54 @@ impl Drop for SyncLock {
             drop(file);
         }
     }
+}
+
+/// Where the state of `folder` would be kept if it existed: the canonical
+/// path it had, as far as the folders above it still tell.
+fn missing_root(folder: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(folder).ok()?;
+    let mut rest = vec![];
+    let mut at = abs.as_path();
+    loop {
+        if let Ok(real) = at.canonicalize() {
+            return Some(rest.iter().rev().fold(real, |p, name| p.join(name)));
+        }
+        rest.push(at.file_name()?.to_owned());
+        match at.parent() {
+            Some(up) => at = up,
+            None => break,
+        }
+    }
+    // A drive that is not there at all, such as an unplugged E:.
+    if cfg!(windows) {
+        return Some(PathBuf::from(format!(r"\\?\{}", abs.display())));
+    }
+    Some(abs)
+}
+
+/// A folder that was synced before and is gone now is most likely on a disk
+/// that is not connected: making it again would fill the disk it is mounted
+/// on with a copy of the whole share, or make it look as if everything was
+/// deleted.
+fn refuse_missing(folder: &Path) -> Result<()> {
+    let Some(root) = missing_root(folder) else {
+        return Ok(());
+    };
+    let state = crate::state::folder(&root);
+    let synced = fs::read_dir(&state).is_ok_and(|mut names| {
+        names.any(|n| {
+            n.is_ok_and(|n| {
+                let name = n.file_name().to_string_lossy().into_owned();
+                name == "hashes.json" || name.starts_with("two-way-")
+            })
+        })
+    });
+    ensure!(
+        !synced,
+        "{} does not exist, but it was synced before: is its disk connected? To start it again here, create the folder first",
+        folder.display()
+    );
+    Ok(())
 }
 
 struct Job {
@@ -1125,7 +1316,28 @@ impl Peer {
             limiter: None,
             contact: Mutex::default(),
             base: std::sync::OnceLock::new(),
+            wrote: Mutex::default(),
         })
+    }
+
+    /// The key this client uses.
+    pub fn key(&self) -> Secret {
+        self.token.clone()
+    }
+
+    /// What the syncs since the last call wrote.
+    pub fn take_wrote(&self) -> Wrote {
+        std::mem::take(&mut *self.wrote.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn wrote(&self, path: &str, here: bool) {
+        let mut wrote = self.wrote.lock().unwrap_or_else(PoisonError::into_inner);
+        let side = if here {
+            &mut wrote.here
+        } else {
+            &mut wrote.share
+        };
+        side.insert(path.to_owned());
     }
 
     fn contact(&self) -> std::sync::MutexGuard<'_, Contact> {
@@ -1271,16 +1483,31 @@ impl Peer {
             .query(&[("path", self.remote(path))])
     }
 
+    /// A listing, tried again while the host is busy, restarting or away, as
+    /// transfers are: a host that blinks while a big tree is compared does
+    /// not end the whole run.
+    fn listing(&self, query: &[(&str, &str)]) -> Result<Listing> {
+        let mut tries = Tries::default();
+        loop {
+            let req = self
+                .client
+                .get(format!("{}/list", self.url))
+                .bearer_auth(&*self.token)
+                .query(query);
+            let got = self.ask(req).and_then(|response| {
+                self.learn(&response);
+                Ok(response.json::<Listing>()?)
+            });
+            match got {
+                Err(e) if tries.again(self, &e) => {}
+                result => return result,
+            }
+        }
+    }
+
     fn list_with(&self, path: &str, flag: (&str, bool)) -> Result<Listing> {
-        let req = self
-            .client
-            .get(format!("{}/list", self.url))
-            .bearer_auth(&*self.token)
-            .query(&[("path", path)])
-            .query(&[flag]);
-        let response = self.ask(req)?;
-        self.learn(&response);
-        Ok(response.json()?)
+        let on = if flag.1 { "true" } else { "false" };
+        self.listing(&[("path", path), (flag.0, on)])
     }
 
     fn list(&self, path: &str, recursive: bool) -> Result<Listing> {
@@ -1288,15 +1515,8 @@ impl Peer {
     }
 
     fn list_fresh(&self, path: &str, recursive: bool) -> Result<Listing> {
-        let req = self
-            .client
-            .get(format!("{}/list", self.url))
-            .bearer_auth(&*self.token)
-            .query(&[("path", path)])
-            .query(&[("recursive", recursive), ("fresh", true)]);
-        let response = self.ask(req)?;
-        self.learn(&response);
-        Ok(response.json()?)
+        let recursive = if recursive { "true" } else { "false" };
+        self.listing(&[("path", path), ("recursive", recursive), ("fresh", "true")])
     }
 
     /// One level with Merkle folder hashes (hosts with the `tree` feature).
@@ -1304,9 +1524,10 @@ impl Peer {
         self.list_with(path, ("tree", true))
     }
 
-    /// Calls `heard` once connected and for every change in the share, until
-    /// it says stop or the stream ends. False: the host has no such stream.
-    pub fn changes(&self, mut heard: impl FnMut() -> bool) -> Result<bool> {
+    /// Calls `heard` once connected (with `None`) and for every change in the
+    /// share, until it says stop or the stream ends. Downloads are no change.
+    /// False: the host has no such stream.
+    pub fn changes(&self, mut heard: impl FnMut(Option<Change>) -> bool) -> Result<bool> {
         let request = self.client.get(format!("{}/events", self.url));
         let response = request
             .bearer_auth(&*self.token)
@@ -1319,12 +1540,27 @@ impl Peer {
         if !response.status().is_success() {
             return Err(failed(response));
         }
-        if !heard() {
+        if !heard(None) {
             return Ok(true);
         }
         for line in io::BufRead::lines(io::BufReader::new(response)) {
             // Pings keep the stream open; only `data:` lines are changes.
-            if line?.starts_with("data:") && !heard() {
+            let line = line?;
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let event = serde_json::from_str::<serde_json::Value>(data.trim()).ok();
+            let kind = event.as_ref().and_then(|e| e["kind"].as_str());
+            // Somebody fetched a file: the share is as it was.
+            if kind == Some("download") {
+                continue;
+            }
+            let path = event.as_ref().and_then(|e| e["path"].as_str());
+            let change = match path {
+                Some(path) => Change::At(path.to_owned()),
+                None => Change::Unknown,
+            };
+            if !heard(Some(change)) {
                 break;
             }
         }
@@ -1332,12 +1568,18 @@ impl Peer {
     }
 
     fn chunks(&self, path: &str) -> Result<Chunks> {
-        let req = self
-            .client
-            .get(format!("{}/chunks", self.url))
-            .bearer_auth(&*self.token)
-            .query(&[("path", self.remote(path))]);
-        Ok(self.ask(req)?.json()?)
+        let mut tries = Tries::default();
+        loop {
+            let req = self
+                .client
+                .get(format!("{}/chunks", self.url))
+                .bearer_auth(&*self.token)
+                .query(&[("path", self.remote(path))]);
+            match self.ask(req).and_then(|r| Ok(r.json::<Chunks>()?)) {
+                Err(e) if tries.again(self, &e) => {}
+                result => return result,
+            }
+        }
     }
 
     /// Fetch only the subtrees whose Merkle hash differs from the local tree;
@@ -1382,43 +1624,92 @@ impl Peer {
             empty: first.empty.clone(),
             ..Listing::default()
         };
-        let mut pending = vec![(String::new(), first)];
+        // Each tree listing tells what could not be read in its whole
+        // subtree, so the same locked file comes back once per level.
+        let mut unreadable = BTreeSet::new();
+        let mut special = BTreeSet::new();
+        out.skipped = first.skipped;
+        let mut level = vec![(String::new(), first)];
         let mut requests = 1;
         let mut excluded = 0usize;
-        while let Some((dir, listing)) = pending.pop() {
-            out.skipped += listing.skipped;
-            out.unreadable.extend(listing.unreadable);
-            out.special.extend(listing.special);
-            if listing.tree.is_some() && listing.tree.as_ref() == mine.get(&dir) {
-                same_below(&dir, &mut out.entries);
-                continue;
-            }
-            for entry in listing.entries {
-                files::validate(&entry.path)?;
-                ensure!(
-                    entry.path.rsplit_once('/').map_or("", |(p, _)| p) == dir,
-                    "unexpected entry {:?} in tree listing",
-                    entry.path
-                );
-                if ignore.is_some_and(|rules| rules.is_ignored(&entry.path, entry.dir)) {
-                    excluded += 1;
+        while !level.is_empty() {
+            let mut wanted = vec![];
+            for (dir, listing) in level {
+                unreadable.extend(listing.unreadable);
+                special.extend(listing.special);
+                if listing.tree.is_some() && listing.tree.as_ref() == mine.get(&dir) {
+                    same_below(&dir, &mut out.entries);
                     continue;
                 }
-                if !entry.dir {
-                    out.entries.push(entry);
-                } else if entry.hash.is_some() && entry.hash.as_ref() == mine.get(&entry.path) {
-                    same_below(&entry.path, &mut out.entries);
-                } else {
-                    let child = self.list_tree(&entry.path)?;
-                    requests += 1;
-                    pending.push((entry.path, child));
+                for entry in listing.entries {
+                    files::validate(&entry.path)?;
+                    ensure!(
+                        entry.path.rsplit_once('/').map_or("", |(p, _)| p) == dir,
+                        "unexpected entry {:?} in tree listing",
+                        entry.path
+                    );
+                    if ignore.is_some_and(|rules| rules.is_ignored(&entry.path, entry.dir)) {
+                        excluded += 1;
+                        continue;
+                    }
+                    if !entry.dir {
+                        out.entries.push(entry);
+                    } else if entry.hash.is_some() && entry.hash.as_ref() == mine.get(&entry.path) {
+                        same_below(&entry.path, &mut out.entries);
+                    } else {
+                        wanted.push(entry.path);
+                    }
                 }
             }
+            requests += wanted.len();
+            level = self.list_trees(wanted)?;
         }
+        out.unreadable = unreadable.into_iter().collect();
+        out.special = special.into_iter().collect();
+        out.entries.sort_by(|a, b| a.path.cmp(&b.path));
         if std::env::var_os("JALANTOL_DEBUG").is_some() {
             eprintln!("Merkle comparison: {requests} listing requests");
         }
         Ok((out, excluded))
+    }
+
+    /// The tree listings of `dirs`, a few at a time: one round trip each,
+    /// one after another, adds up on a tree where many folders changed.
+    fn list_trees(&self, dirs: Vec<String>) -> Result<Vec<(String, Listing)>> {
+        const AT_ONCE: usize = 8;
+        if dirs.len() < 2 {
+            return dirs
+                .into_iter()
+                .map(|dir| Ok((dir.clone(), self.list_tree(&dir)?)))
+                .collect();
+        }
+        let n = dirs.len();
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let got: Vec<Mutex<Option<Result<Listing>>>> =
+            dirs.iter().map(|_| Mutex::default()).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..AT_ONCE.min(n) {
+                scope.spawn(|| {
+                    while !failed.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(dir) = dirs.get(i) else { return };
+                        let listing = self.list_tree(dir);
+                        failed.fetch_or(listing.is_err(), Ordering::Relaxed);
+                        *got[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(listing);
+                    }
+                });
+            }
+        });
+        let mut out = Vec::with_capacity(n);
+        for (dir, slot) in dirs.into_iter().zip(got) {
+            // One that was not fetched is left after another one failed.
+            if let Some(listing) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                out.push((dir, listing?));
+            }
+        }
+        ensure!(out.len() == n, "a folder listing failed");
+        Ok(out)
     }
 
     pub fn ls(
@@ -3020,6 +3311,38 @@ impl Peer {
         let (small, rest): (Vec<&Job>, Vec<&Job>) = jobs_left
             .into_iter()
             .partition(|j| (!j.push || many_uploads) && j.size < files::SMALL);
+        // Uploads take the host's upload slots, so they stay one kind after
+        // the other. Downloads do not: a large file starts at once instead of
+        // waiting behind thousands of small ones.
+        let (small_pulls, small_pushes): (Vec<&Job>, Vec<&Job>) =
+            small.into_iter().partition(|j| !j.push);
+        let (large_pulls, large_pushes): (Vec<&Job>, Vec<&Job>) =
+            rest.into_iter().partition(|j| !j.push);
+        let work = |jobs: &[&Job], workers: usize| {
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..workers.min(jobs.len()) {
+                    scope.spawn(|| {
+                        // After --max-time, finish the file in progress and stop.
+                        while !crate::runlog::stopping()
+                            && let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                        {
+                            match self.transfer(root, job, cache) {
+                                Ok(()) => done(job),
+                                Err(e) => {
+                                    eprintln!("FAILED  {}  ({e:#})", job.path);
+                                    failures
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .push(job.path.clone());
+                                }
+                            }
+                            finished.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+        };
         std::thread::scope(|outer| {
             // Ends the progress thread immediately when workers finish (0 ms exit tail).
             struct Over<'a>(&'a (Mutex<bool>, std::sync::Condvar));
@@ -3066,32 +3389,19 @@ impl Peer {
                     }
                 });
             }
-            self.push_small(root, &new, &done, &finished, &failures);
-            let small = self.pull_small(root, small, cache, &done, &finished);
-            for (jobs, workers) in [(&small, SMALL_WORKERS), (&rest, WORKERS)] {
-                let next = AtomicUsize::new(0);
-                std::thread::scope(|scope| {
-                    for _ in 0..workers.min(jobs.len()) {
-                        scope.spawn(|| {
-                            // After --max-time, finish the file in progress and stop.
-                            while !crate::runlog::stopping()
-                                && let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed))
-                            {
-                                match self.transfer(root, job, cache) {
-                                    Ok(()) => done(job),
-                                    Err(e) => {
-                                        eprintln!("FAILED  {}  ({e:#})", job.path);
-                                        failures
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner)
-                                            .push(job.path.clone());
-                                    }
-                                }
-                                finished.fetch_add(1, Ordering::Relaxed);
-                            }
-                        });
-                    }
-                });
+            let large = outer.spawn(|| work(&large_pulls, WORKERS));
+            let uploads = outer.spawn(|| {
+                self.push_small(root, &new, &done, &finished, &failures);
+                work(&small_pushes, SMALL_WORKERS);
+                work(&large_pushes, WORKERS);
+            });
+            let small = self.pull_small(root, small_pulls, cache, &done, &finished);
+            work(&small, SMALL_WORKERS);
+            // Joined before `_over` ends the progress thread.
+            for handle in [uploads, large] {
+                if let Err(panic) = handle.join() {
+                    std::panic::resume_unwind(panic);
+                }
             }
         });
         let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before);
@@ -3398,6 +3708,43 @@ impl Peer {
         Ok((path, previous))
     }
 
+    /// Makes a [`CaseRename`] on the side that does not have it yet. Returns
+    /// what is still to be copied: the renamed file, when it was also edited,
+    /// or, on the share, which cannot rename, the file under its new name.
+    fn rename(&self, root: &Path, r: &CaseRename, cache: &HashCache) -> Result<Option<Job>> {
+        if !r.here {
+            self.trash(&r.from, &r.hash)?;
+            return Ok(Some(Job {
+                path: r.to.clone(),
+                push: true,
+                hash: r.theirs.clone(),
+                old: None,
+                size: r.size,
+            }));
+        }
+        let file = files::resolve(root, &r.from)?;
+        verify_old(cache, &r.from, &file, &r.hash)?;
+        let target = files::resolve(root, &r.to)?;
+        // On a disk that tells the names apart, something else may have
+        // arrived at the new name meanwhile: it is not replaced.
+        if target.symlink_metadata().is_ok() {
+            ensure!(
+                target.canonicalize()? == file.canonicalize()?,
+                "{} is there already",
+                r.to
+            );
+        }
+        fs::rename(&file, &target)?;
+        files::sync_parent(&target)?;
+        Ok((r.theirs != r.hash).then(|| Job {
+            path: r.to.clone(),
+            push: false,
+            hash: r.theirs.clone(),
+            old: Some(r.hash.clone()),
+            size: r.size,
+        }))
+    }
+
     /// Moves `path` into the share's trash, if it still has `hash` there.
     fn trash(&self, path: &str, hash: &str) -> Result<()> {
         self.retrying(|| {
@@ -3516,6 +3863,17 @@ impl Peer {
                 .map(|p| p.as_str())
                 .chain(empty.iter().flatten().map(String::as_str)),
         );
+        let mut renames = case_renames(&paths, &previous, &local, &remote, &clashes);
+        // A host that cannot trash cannot take the old name away.
+        renames.retain(|r| r.here || self.features().trash);
+        for r in &mut renames {
+            let meta = if r.here { &remote_meta } else { &local_meta };
+            r.size = meta.get(&r.to).map_or(0, |(size, _)| *size);
+        }
+        let renamed: HashSet<&str> = renames
+            .iter()
+            .flat_map(|r| [r.from.as_str(), r.to.as_str()])
+            .collect();
         let mut next = Hashes::new();
         let mut jobs = vec![];
         let mut deletions = vec![];
@@ -3524,10 +3882,38 @@ impl Peer {
         let mut plan = vec![];
         let mut json_items: Vec<serde_json::Value> = vec![];
         let mut conflict_paths: Vec<String> = vec![];
+        // Conflicts of names that differ only by case: no --keep settles them.
+        let mut clashing: Vec<String> = vec![];
         let mut used = HashSet::new();
         let (mut sent, mut received, mut conflicts) = (0, 0, 0);
+        // Files gone on one side that this run copies back from the other:
+        // to this computer, and to the share.
+        let mut restores = [0usize; 2];
         let restored = "deletions are not synced without --delete";
+        for rename in &renames {
+            let (side, note) = if rename.here {
+                ("here", "renamed on the share")
+            } else {
+                ("on the share", "renamed here")
+            };
+            plan.push(format!(
+                "RENAME  {}  ->  {}  ({note}; renamed {side})",
+                rename.from, rename.to
+            ));
+            if json_out {
+                json_items.push(serde_json::json!({
+                    "action": "RENAME",
+                    "path": rename.to,
+                    "from": rename.from,
+                    "size": 0,
+                    "note": note,
+                }));
+            }
+        }
         for path in paths {
+            if renamed.contains(path.as_str()) {
+                continue;
+            }
             let baseline = previous.get(path);
             let here = local.get(path);
             let there = remote.get(path);
@@ -3546,6 +3932,7 @@ impl Peer {
                 }
                 conflicts += 1;
                 conflict_paths.push(path.clone());
+                clashing.push(path.clone());
                 if let Some(b) = baseline {
                     next.insert(path.clone(), b.clone());
                 }
@@ -3599,7 +3986,10 @@ impl Peer {
                             });
                             continue;
                         }
-                        Some(b) if b == a => (push, a, None, format!("  ({deleted}; {restored})")),
+                        Some(b) if b == a => {
+                            restores[usize::from(push)] += 1;
+                            (push, a, None, format!("  ({deleted}; {restored})"))
+                        }
                         Some(_) => (
                             push,
                             a,
@@ -3727,16 +4117,21 @@ impl Peer {
         }
         for (list, here) in [(&options.keep_local, true), (&options.keep_remote, false)] {
             for (i, path) in list.iter().enumerate() {
-                if !used.contains(&(here, i)) {
+                if used.contains(&(here, i)) {
+                    continue;
+                }
+                let flag = if here {
+                    "--keep-local"
+                } else {
+                    "--keep-remote"
+                };
+                let shown = if path.is_empty() { "." } else { path };
+                if clashing.iter().any(|c| under(path, c)) {
                     eprintln!(
-                        "No conflict at {}: {} only settles conflicts",
-                        if path.is_empty() { "." } else { path },
-                        if here {
-                            "--keep-local"
-                        } else {
-                            "--keep-remote"
-                        }
+                        "{flag} cannot settle names at {shown} that differ only by case or Unicode form: rename or remove one of them, on either side"
                     );
+                } else {
+                    eprintln!("No conflict at {shown}: {flag} only settles conflicts");
                 }
             }
         }
@@ -3756,6 +4151,16 @@ impl Peer {
                 let (here, there) = ("in this folder", "on the share");
                 check_deletions(there, here, deleted(true), local.len(), remote.is_empty())?;
                 check_deletions(here, there, deleted(false), remote.len(), local.is_empty())
+            })
+            .and_then(|()| {
+                // Also with --max-change: it counts what is overwritten, and
+                // a copy back overwrites nothing.
+                if max_change == Some(100) {
+                    return Ok(());
+                }
+                let (here, there) = ("in this folder", "on the share");
+                check_restores(here, there, restores[0], local.is_empty())?;
+                check_restores(there, here, restores[1], remote.is_empty())
             });
         if allowed.is_err() && !dry {
             return allowed;
@@ -3768,11 +4173,33 @@ impl Peer {
         let began = Instant::now();
         let before_moved = MOVED.load(Ordering::Relaxed);
         let mut failures = vec![];
+        // What this run did, not what it planned.
+        let moved = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let mut removed = 0;
+        let mut renamed_ok = 0;
         if !dry {
             crate::state::create(root)?;
             let save = |map: &Hashes| -> Result<()> {
                 files::durable_write(&state, &serde_json::to_vec(map)?)
             };
+            for r in &renames {
+                match self.rename(root, r, cache) {
+                    Ok(then) => {
+                        renamed_ok += 1;
+                        self.wrote(&r.from, r.here);
+                        self.wrote(&r.to, r.here);
+                        if r.here {
+                            next.insert(r.to.clone(), r.hash.clone());
+                        }
+                        jobs.extend(then);
+                    }
+                    Err(e) => {
+                        eprintln!("FAILED  {} -> {}  ({e:#})", r.from, r.to);
+                        failures.push(r.from.clone());
+                        next.insert(r.from.clone(), r.hash.clone());
+                    }
+                }
+            }
             for d in &deletions {
                 let result = if d.here {
                     files::resolve(root, &d.path)
@@ -3782,10 +4209,16 @@ impl Peer {
                 } else {
                     self.trash(&d.path, &d.hash)
                 };
-                if let Err(e) = result {
-                    eprintln!("FAILED  {}  ({e:#})", d.path);
-                    failures.push(d.path.clone());
-                    next.insert(d.path.clone(), d.baseline.clone());
+                match result {
+                    Ok(()) => {
+                        removed += 1;
+                        self.wrote(&d.path, d.here);
+                    }
+                    Err(e) => {
+                        eprintln!("FAILED  {}  ({e:#})", d.path);
+                        failures.push(d.path.clone());
+                        next.insert(d.path.clone(), d.baseline.clone());
+                    }
                 }
             }
             let marker = |dir: &str| (format!("{dir}/"), String::new());
@@ -3802,6 +4235,9 @@ impl Peer {
                     next.extend([marker(dir)]);
                 }
             }
+            for (dirs, here) in [(&folders.remove[0], true), (&folders.remove[1], false)] {
+                dirs.iter().for_each(|dir| self.wrote(dir, here));
+            }
             for (dirs, here) in [(&folders.make[0], true), (&folders.make[1], false)] {
                 let missed = self.make_folders(root, dirs, here)?;
                 next.extend(
@@ -3809,21 +4245,26 @@ impl Peer {
                         .filter(|d| !missed.contains(d))
                         .map(|d| marker(d)),
                 );
+                for dir in dirs.iter().filter(|d| !missed.contains(d)) {
+                    self.wrote(dir, here);
+                }
                 failures.extend(missed.into_iter().map(|d| format!("{d}/")));
             }
             let progress = Mutex::new((next, Instant::now()));
             let saving = AtomicBool::new(false);
             failures.extend(self.run(root, &jobs, cache, json_out, |job| {
+                moved[usize::from(job.push)].fetch_add(1, Ordering::Relaxed);
+                self.wrote(&job.path, !job.push);
                 let snapshot = {
                     let mut guard = progress.lock().unwrap_or_else(PoisonError::into_inner);
                     let (map, saved) = &mut *guard;
                     map.insert(job.path.clone(), job.hash.clone());
                     // Snapshot under lock, then flush to disk outside the mutex so
-                    // none of the 32 workers stall behind `fsync`.
-                    if saved.elapsed() > Duration::from_secs(2)
+                    // none of the 32 workers stall behind `fsync`. A history of
+                    // many files takes long to write, so it is written less often.
+                    if saved.elapsed() > save_every(map.len())
                         && !saving.swap(true, Ordering::AcqRel)
                     {
-                        *saved = Instant::now();
                         Some(map.clone())
                     } else {
                         None
@@ -3831,6 +4272,9 @@ impl Peer {
                 };
                 if let Some(snap) = snapshot {
                     let _ = save(&snap);
+                    // Counted from when the write ended, so a slow one is not
+                    // followed by the next at once.
+                    progress.lock().unwrap_or_else(PoisonError::into_inner).1 = Instant::now();
                     saving.store(false, Ordering::Release);
                 }
             }));
@@ -3855,6 +4299,12 @@ impl Peer {
             .filter(|j| !j.push)
             .map(|j| j.size)
             .fold(0u64, u64::saturating_add);
+        let (sent, received, deleted, renamed) = if dry {
+            (sent, received, deletions.len(), renames.len())
+        } else {
+            let done = |i: usize| moved[i].load(Ordering::Relaxed);
+            (done(1), done(0), removed, renamed_ok)
+        };
         if json_out {
             let moved = MOVED.load(Ordering::Relaxed).saturating_sub(before_moved);
             println!(
@@ -3866,7 +4316,8 @@ impl Peer {
                     "received": received,
                     "send_bytes": send_bytes,
                     "receive_bytes": receive_bytes,
-                    "deleted": deletions.len(),
+                    "deleted": deleted,
+                    "renamed": renamed,
                     "conflicts": conflict_paths,
                     "unreadable": unreadable,
                     "failures": failures,
@@ -3882,11 +4333,17 @@ impl Peer {
                 format!("Sync: {sent} sent, {received} received")
             };
             if !deletions.is_empty() {
-                let n = deletions.len();
                 summary += &if dry {
-                    format!(", {n} to delete")
+                    format!(", {deleted} to delete")
                 } else {
-                    format!(", {n} deleted")
+                    format!(", {deleted} deleted")
+                };
+            }
+            if !renames.is_empty() {
+                summary += &if dry {
+                    format!(", {renamed} to rename")
+                } else {
+                    format!(", {renamed} renamed")
                 };
             }
             summary += &format!(", {}", count(conflicts, "conflict", "conflicts"));
@@ -3902,35 +4359,32 @@ impl Peer {
             }
             println!("{summary}");
             if dry && conflicts > 0 {
-                let example = conflict_paths
-                    .first()
-                    .map(|p| format!("--keep-local \"{p}\" or --keep-remote \"{p}\""))
-                    .unwrap_or_else(|| "--keep-local PATH or --keep-remote PATH".into());
-                println!("Resolve conflicts when ready by re-running with {example}");
+                println!(
+                    "Resolve conflicts when ready: {}",
+                    settle_hint(&conflict_paths, &clashing)
+                );
             }
         }
         allowed?;
-        ensure!(
-            failures.is_empty(),
-            "{} will be retried on the next sync",
-            count(failures.len(), "failed transfer", "failed transfers")
-        );
+        let failed = (!failures.is_empty()).then(|| {
+            format!(
+                "{} will be retried on the next sync",
+                count(failures.len(), "failed transfer", "failed transfers")
+            )
+        });
         if !dry && conflicts > 0 {
-            let example = conflict_paths
-                .first()
-                .map(|p| {
-                    if conflicts == 1 {
-                        format!("--keep-local \"{p}\" or --keep-remote \"{p}\"")
-                    } else {
-                        format!("--keep-local \"{p}\" / --keep-remote \"{p}\" (or \".\" for all)")
-                    }
-                })
-                .unwrap_or_else(|| "--keep-local PATH or --keep-remote PATH".into());
+            // Conflicts need someone, failures only another run: the exit
+            // code says the first, the message both.
+            let also = failed.map(|f| format!("; {f}")).unwrap_or_default();
             return Err(Conflicts(format!(
-                "{} to resolve: make both versions the same, keep both under different names, or choose one with {example}, then sync again",
-                count(conflicts, "conflict", "conflicts")
+                "{} to resolve: {}, then sync again{also}",
+                count(conflicts, "conflict", "conflicts"),
+                settle_hint(&conflict_paths, &clashing)
             ))
             .into());
+        }
+        if let Some(failed) = failed {
+            bail!("{failed}");
         }
         Ok(())
     }
@@ -3968,6 +4422,9 @@ impl Peer {
         );
         let exists = folder.try_exists()?;
         ensure!(!push || exists, "local source does not exist");
+        if !exists {
+            refuse_missing(folder)?;
+        }
         if !exists && !dry_run {
             fs::create_dir_all(folder)?;
         }
@@ -4189,14 +4646,22 @@ impl Peer {
         }
         let began = Instant::now();
         let before_moved = MOVED.load(Ordering::Relaxed);
+        // Counted as they finish: after --max-time some never started.
+        let copied = AtomicUsize::new(0);
         let mut failures = if dry_run {
             vec![]
         } else {
-            self.run(root, &jobs, cache, json_out, |_| {})
+            self.run(root, &jobs, cache, json_out, |job| {
+                copied.fetch_add(1, Ordering::Relaxed);
+                self.wrote(&job.path, !push);
+            })
         };
-        let copied = jobs.len() - failures.len();
+        let copied = copied.into_inner();
         if !dry_run {
             let missed = self.make_folders(root, &folders, !push)?;
+            for dir in folders.iter().filter(|d| !missed.contains(d)) {
+                self.wrote(dir, !push);
+            }
             failures.extend(missed.into_iter().map(|d| format!("{d}/")));
         }
         let total_bytes: u64 = jobs.iter().map(|j| j.size).fold(0u64, u64::saturating_add);
@@ -4273,6 +4738,55 @@ mod tests {
         assert!(!under("docs", "docsx/a") && !under("docs/a", "docs"));
         assert_eq!(count(1, "conflict", "conflicts"), "1 conflict");
         assert_eq!(count(0, "conflict", "conflicts"), "0 conflicts");
+    }
+
+    #[test]
+    fn only_a_rename_of_an_unchanged_file_is_a_case_rename() {
+        let map = |items: &[(&str, &str)]| -> BTreeMap<String, String> {
+            items
+                .iter()
+                .map(|(p, h)| ((*p).to_owned(), (*h).to_owned()))
+                .collect()
+        };
+        let renames = |previous, local, remote| {
+            let (previous, local, remote) = (map(previous), map(local), map(remote));
+            let paths: BTreeSet<&String> = local.keys().chain(remote.keys()).collect();
+            let clashes = colliding(paths.iter().map(|p| p.as_str()));
+            case_renames(&paths, &previous, &local, &remote, &clashes)
+                .into_iter()
+                .map(|r| (r.from, r.to, r.here))
+                .collect::<Vec<_>>()
+        };
+        let agreed = [("Foo.txt", "1")];
+        assert_eq!(
+            renames(&agreed, &[("Foo.txt", "1")], &[("foo.txt", "1")]),
+            [("Foo.txt".into(), "foo.txt".into(), true)]
+        );
+        assert_eq!(
+            renames(&agreed, &[("FOO.txt", "2")], &[("Foo.txt", "1")]),
+            [("Foo.txt".into(), "FOO.txt".into(), false)]
+        );
+        // Edited where it was not renamed: a conflict for someone to settle.
+        assert!(renames(&agreed, &[("Foo.txt", "2")], &[("foo.txt", "1")]).is_empty());
+        // Two new names, or both on one side: not a rename.
+        assert!(renames(&[], &[("Foo.txt", "1")], &[("foo.txt", "1")]).is_empty());
+        let both = [("Foo.txt", "1"), ("foo.txt", "1")];
+        assert!(renames(&agreed, &both, &[("Foo.txt", "1")]).is_empty());
+        // A folder that changed case is left as a conflict.
+        let agreed = [("Docs/a", "1")];
+        assert!(renames(&agreed, &[("Docs/a", "1")], &[("docs/a", "1")]).is_empty());
+    }
+
+    #[test]
+    fn an_empty_side_with_files_to_copy_back_stops_the_sync() {
+        assert!(check_restores("here", "on the share", 1, true).is_ok());
+        assert!(check_restores("here", "on the share", 500, false).is_ok());
+        let stopped = check_restores("here", "on the share", 2, true).unwrap_err();
+        assert!(stopped.is::<TooManyChanges>());
+        let hint = settle_hint(&["a".into(), "B".into()], &["B".into()]);
+        assert!(hint.contains("--keep-local \"a\""), "{hint}");
+        assert!(hint.contains("such as \"B\""), "{hint}");
+        assert!(save_every(1_000_000) > Duration::from_secs(60));
     }
 
     #[test]

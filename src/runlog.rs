@@ -52,6 +52,7 @@ pub fn outcome(code: u8) -> String {
         exit::TOO_MANY_CHANGES => format!("exit code {code} (stopped by --max-change)"),
         exit::NEEDS_ATTENTION => format!("exit code {code} (needs attention)"),
         exit::CONFLICTS => format!("exit code {code} (conflicts to resolve)"),
+        exit::BUSY => format!("exit code {code} (another sync was running)"),
         _ => format!("exit code {code} (failed)"),
     }
 }
@@ -95,7 +96,13 @@ pub fn last_outcome(log: &Path) -> Option<String> {
     let mut buf = Vec::with_capacity(tail as usize);
     f.read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
-    let line = text.lines().rev().find(|l| l.contains(FINISHED))?;
+    // A run that found another sync of the folder running did nothing: the
+    // outcome is that of the run that did the work.
+    let busy = outcome(exit::BUSY);
+    let line = text.lines().rev().find(|l| {
+        l.split_once(FINISHED)
+            .is_some_and(|(_, what)| !what.starts_with(&busy))
+    })?;
     let (at, what) = line.trim_start_matches('[').split_once(FINISHED)?;
     Some(match what.split_once(BECAUSE) {
         Some((what, cause)) => format!("{what} at {at}: {cause}"),
@@ -270,6 +277,9 @@ pub mod exit {
     pub const NEEDS_ATTENTION: u8 = 6;
     /// `sync --two-way`: conflicts are left for someone to resolve.
     pub const CONFLICTS: u8 = 7;
+    /// Another sync of the same folder was running, so this one did not:
+    /// no failure, the other one does the work.
+    pub const BUSY: u8 = 8;
 }
 
 /// `drive status --check` found something a person has to look at.
@@ -365,6 +375,17 @@ mod tests {
         assert_eq!(
             last_outcome(&log).as_deref(),
             Some("exit code 2 (host unreachable) at 2026-12-25 11:00:03")
+        );
+        let mut busy = fs::read_to_string(&log).unwrap();
+        busy.push_str(&format!(
+            "[2026-12-25 11:05:00{FINISHED}{}\n",
+            outcome(exit::BUSY)
+        ));
+        fs::write(&log, busy).unwrap();
+        assert_eq!(
+            last_outcome(&log).as_deref(),
+            Some("exit code 2 (host unreachable) at 2026-12-25 11:00:03"),
+            "a run that found another one running says nothing about the folder"
         );
         let line = finished(
             exit::UNREACHABLE,

@@ -2789,3 +2789,121 @@ fn archive_dedup_max_downloads_send_replace_guest_cli_and_verify() {
     };
     assert!(status.success(), "{status}");
 }
+
+/// Names in `dir`, without Jalantol's own and hidden ones.
+fn shown_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_synced_folder_that_is_gone_is_not_filled_again_from_the_other_side() {
+    let client = tempdir().unwrap();
+    let cwd = client.path();
+    let host = tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(host.path().join(name), name).unwrap();
+    }
+    let s = Server::start(host.path(), true);
+    let args = ["pair", "--two-way"];
+    s.run(cwd, "sync", &args, true);
+    assert_eq!(shown_names(&cwd.join("pair")), ["a", "b", "c"]);
+
+    // The disk it was on is not connected: nothing is made in its place.
+    fs::remove_dir_all(cwd.join("pair")).unwrap();
+    let out = s.command(cwd, "sync", &args).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("was synced before"), "{err}");
+    assert!(!cwd.join("pair").exists());
+
+    // An empty mount point instead: everything would come back. Stop.
+    fs::create_dir(cwd.join("pair")).unwrap();
+    let out = s.command(cwd, "sync", &args).output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("are gone since the last sync"), "{err}");
+    assert!(shown_names(&cwd.join("pair")).is_empty());
+    let again = ["pair", "--two-way", "--max-change", "100"];
+    s.run(cwd, "sync", &again, true);
+    assert_eq!(shown_names(&cwd.join("pair")), ["a", "b", "c"]);
+
+    // The same when the share's side is the one that is empty.
+    for name in ["a", "b", "c"] {
+        fs::remove_file(host.path().join(name)).unwrap();
+    }
+    let out = s.command(cwd, "sync", &args).output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert!(shown_names(host.path()).is_empty());
+    // A file gone on one side alone is still copied back, as before.
+    fs::write(host.path().join("a"), "a").unwrap();
+    fs::write(host.path().join("b"), "b").unwrap();
+    s.run(cwd, "sync", &args, true);
+    assert_eq!(shown_names(host.path()), ["a", "b", "c"]);
+}
+
+#[test]
+fn a_name_that_only_changed_case_is_renamed_on_the_other_side() {
+    let client = tempdir().unwrap();
+    let cwd = client.path();
+    let folder = cwd.join("pair");
+    let host = tempdir().unwrap();
+    fs::write(host.path().join("Report.txt"), "first").unwrap();
+    let s = Server::start(host.path(), true);
+    let args = ["pair", "--two-way"];
+    s.run(cwd, "sync", &args, true);
+    assert_eq!(shown_names(&folder), ["Report.txt"]);
+
+    // Renamed on the share.
+    fs::rename(
+        host.path().join("Report.txt"),
+        host.path().join("report.txt"),
+    )
+    .unwrap();
+    let out = s.run(cwd, "sync", &args, true);
+    assert!(out.contains("RENAME  Report.txt  ->  report.txt"), "{out}");
+    assert!(!out.contains("CONFLICT"), "{out}");
+    assert_eq!(shown_names(&folder), ["report.txt"]);
+    assert_eq!(
+        fs::read_to_string(folder.join("report.txt")).unwrap(),
+        "first"
+    );
+    let out = s.run(cwd, "sync", &args, true);
+    assert!(
+        out.contains("Sync: 0 sent, 0 received, 0 conflicts"),
+        "{out}"
+    );
+
+    // Renamed and edited here.
+    fs::rename(folder.join("report.txt"), folder.join("REPORT.txt")).unwrap();
+    fs::write(folder.join("REPORT.txt"), "second").unwrap();
+    let out = s.run(cwd, "sync", &args, true);
+    assert!(out.contains("1 renamed"), "{out}");
+    assert_eq!(shown_names(host.path()), ["REPORT.txt"]);
+    assert_eq!(
+        fs::read_to_string(host.path().join("REPORT.txt")).unwrap(),
+        "second"
+    );
+    let out = s.run(cwd, "sync", &args, true);
+    assert!(
+        out.contains("Sync: 0 sent, 0 received, 0 conflicts"),
+        "{out}"
+    );
+}
+
+#[test]
+fn watch_and_max_time_do_not_go_together() {
+    let cwd = tempdir().unwrap();
+    let out = Command::new(BIN)
+        .env("JALANTOL_STATE_DIR", state())
+        .current_dir(cwd.path())
+        .args(["sync", "127.0.0.1:1", "pair", "--watch", "--max-time", "1h"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"));
+}

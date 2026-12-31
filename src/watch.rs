@@ -3,11 +3,15 @@
 //! event stream. `sync --watch` does it for one folder; `schedules --watch`
 //! does it for the scheduled syncs, and tells when one needs attention.
 
-use crate::{client::Peer, runlog, schedule};
-use anyhow::{Result, ensure};
+use crate::{
+    client::{Change, Peer, Wrote},
+    files, runlog, schedule,
+};
+use anyhow::{Context, Result, ensure};
 use notify::Watcher as _;
 use std::{
-    collections::HashMap,
+    cell::Cell,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc,
@@ -25,9 +29,22 @@ const AT_MOST: Duration = Duration::from_secs(30);
 /// that died in silence is not noticed otherwise.
 pub const STREAM: Duration = Duration::from_secs(600);
 
+/// Makes a client for the share's event stream, with the key the sync uses,
+/// so it never asks for one itself.
+pub type Listener = Box<dyn Fn() -> Result<Peer> + Send>;
+
+/// One change: paths in the local folder (none: it does not say which), or
+/// a path in the share.
+enum Heard {
+    Here(Vec<String>),
+    Share(Option<String>),
+}
+
 /// Tells about changes in one folder and in the share it syncs with.
 pub struct Changes {
-    heard: Receiver<()>,
+    heard: Receiver<Heard>,
+    /// A change heard while a sync ran, that the sync did not make itself.
+    held: Cell<bool>,
     _local: Option<notify::RecommendedWatcher>,
     over: Arc<AtomicBool>,
 }
@@ -45,23 +62,72 @@ fn own(root: &Path, path: &Path) -> bool {
     names.any(|c| c.as_os_str().to_string_lossy().starts_with(".jalantol-"))
 }
 
+/// `path` as a sync names it, if a sync would look at it: not Jalantol's
+/// own files, hidden ones or what the exclude rules leave out.
+fn relevant(root: &Path, rules: &files::IgnoreRules, path: &Path) -> Option<String> {
+    if own(root, path) {
+        return None;
+    }
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Some(String::new());
+    };
+    let names: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let rel = names.join("/");
+    // The folder itself, and the rules of what to leave out.
+    if rel.is_empty() || rel == ".jalantolignore" {
+        return Some(rel);
+    }
+    if files::validate(&rel).is_err() || rules.is_ignored(&rel, path.is_dir()) {
+        return None;
+    }
+    Some(rel)
+}
+
+/// `paths` and the folders they are in, with the top folder ("").
+fn with_folders(paths: &HashSet<String>) -> HashSet<String> {
+    let mut all = paths.clone();
+    for path in paths {
+        let mut at = path.as_str();
+        while let Some((up, _)) = at.rsplit_once('/') {
+            all.insert(up.to_owned());
+            at = up;
+        }
+    }
+    if !paths.is_empty() {
+        all.insert(String::new());
+    }
+    all
+}
+
 impl Changes {
-    /// Watches `folder` when it is sent from, and the share when it is read.
-    pub fn new(host: &str, folder: &Path, push: bool, pull: bool) -> Self {
+    /// Watches `folder` when it is sent from (`push`), and the share when it
+    /// is read (`listen`). Changes `rules` leaves out do not count.
+    pub fn new(
+        folder: &Path,
+        push: bool,
+        listen: Option<Listener>,
+        rules: files::IgnoreRules,
+    ) -> Self {
         let (tell, heard) = channel();
         let over = Arc::new(AtomicBool::new(false));
-        let local = push.then(|| local(folder, tell.clone())).and_then(|w| {
-            w.inspect_err(|e| {
-                eprintln!("Changes in this folder wait for the next interval: {e:#}");
-            })
-            .ok()
-        });
-        if pull {
-            let (host, over) = (host.to_owned(), over.clone());
-            std::thread::spawn(move || listen(&host, &tell, &over));
+        let local = push
+            .then(|| local(folder, rules, tell.clone()))
+            .and_then(|w| {
+                w.inspect_err(|e| {
+                    eprintln!("Changes in this folder wait for the next interval: {e:#}");
+                })
+                .ok()
+            });
+        if let Some(make) = listen {
+            let over = over.clone();
+            std::thread::spawn(move || self::listen(&*make, &tell, &over));
         }
         Self {
             heard,
+            held: Cell::new(false),
             _local: local,
             over,
         }
@@ -70,13 +136,15 @@ impl Changes {
     /// Waits for a change and for the folder to be quiet again after it.
     /// False when `limit` passed without one.
     pub fn wait(&self, limit: Duration) -> bool {
-        match self.heard.recv_timeout(limit) {
-            Ok(()) => {}
-            Err(RecvTimeoutError::Timeout) => return false,
-            Err(RecvTimeoutError::Disconnected) => {
-                // Nothing can be watched: the interval alone counts.
-                std::thread::sleep(limit);
-                return false;
+        if !self.held.take() {
+            match self.heard.recv_timeout(limit) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => return false,
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Nothing can be watched: the interval alone counts.
+                    std::thread::sleep(limit);
+                    return false;
+                }
             }
         }
         let began = Instant::now();
@@ -84,22 +152,56 @@ impl Changes {
         while self.heard.try_recv().is_ok() {}
         true
     }
+
+    /// After a sync: the changes it made itself are no reason for another.
+    /// Others heard meanwhile still count.
+    pub fn settle(&self, wrote: &Wrote) {
+        if wrote.here.is_empty() && wrote.share.is_empty() {
+            return;
+        }
+        // What the sync wrote last may still be on its way.
+        std::thread::sleep(Duration::from_secs(1));
+        let (here, share) = (with_folders(&wrote.here), with_folders(&wrote.share));
+        while let Ok(heard) = self.heard.try_recv() {
+            let other = match heard {
+                Heard::Here(paths) => paths.is_empty() || paths.iter().any(|p| !here.contains(p)),
+                Heard::Share(Some(path)) => !share.contains(&path),
+                Heard::Share(None) => true,
+            };
+            if other {
+                self.held.set(true);
+            }
+        }
+    }
 }
 
-fn local(folder: &Path, tell: Sender<()>) -> Result<notify::RecommendedWatcher> {
+fn local(
+    folder: &Path,
+    rules: files::IgnoreRules,
+    tell: Sender<Heard>,
+) -> Result<notify::RecommendedWatcher> {
     let root = folder.canonicalize()?;
     let mut watcher = notify::recommended_watcher({
         let root = root.clone();
         move |event: notify::Result<notify::Event>| {
-            let quiet = event.is_ok_and(|e| {
-                e.kind.is_access()
-                    || (!e.need_rescan()
-                        && !e.paths.is_empty()
-                        && e.paths.iter().all(|p| own(&root, p)))
-            });
-            if !quiet {
-                let _ = tell.send(());
-            }
+            let heard = match event {
+                Ok(e) if e.kind.is_access() => return,
+                Ok(e) if e.need_rescan() || e.paths.is_empty() => vec![],
+                Ok(e) => {
+                    let paths: Vec<String> = e
+                        .paths
+                        .iter()
+                        .filter_map(|p| relevant(&root, &rules, p))
+                        .collect();
+                    // Only files that no sync looks at changed.
+                    if paths.is_empty() {
+                        return;
+                    }
+                    paths
+                }
+                Err(_) => vec![],
+            };
+            let _ = tell.send(Heard::Here(heard));
         }
     })?;
     watcher.watch(&root, notify::RecursiveMode::Recursive)?;
@@ -108,15 +210,22 @@ fn local(folder: &Path, tell: Sender<()>) -> Result<notify::RecommendedWatcher> 
 
 /// Passes on every change the share tells about, until `over`. A share that
 /// was away may have changed meanwhile, so coming back counts as a change.
-fn listen(host: &str, tell: &Sender<()>, over: &AtomicBool) {
+fn listen(make: &dyn Fn() -> Result<Peer>, tell: &Sender<Heard>, over: &AtomicBool) {
     let mut wait = 5;
     let mut first = true;
     while !over.load(Ordering::Relaxed) {
-        let heard = Peer::new(host.to_owned()).and_then(|peer| {
-            peer.changes(|| {
+        let heard = make().and_then(|peer| {
+            peer.changes(|change| {
                 wait = 5;
-                if !std::mem::take(&mut first) {
-                    let _ = tell.send(());
+                let heard = match change {
+                    Some(Change::At(path)) => Some(Heard::Share(Some(path))),
+                    Some(Change::Unknown) => Some(Heard::Share(None)),
+                    // Connected again: a change, except the first time.
+                    None => (!first).then_some(Heard::Share(None)),
+                };
+                first = false;
+                if let Some(heard) = heard {
+                    let _ = tell.send(heard);
                 }
                 !over.load(Ordering::Relaxed)
             })
@@ -141,6 +250,7 @@ pub struct State {
 
 /// What of `outcome` (see [`runlog::last_outcome`]) needs attention. A share
 /// that is off now and then is normal: only when it stays away for a day.
+/// A run that found another sync of its folder running is no problem.
 fn problem(outcome: Option<&str>, ok_since: Option<Duration>) -> String {
     let Some(outcome) = outcome else {
         return String::new();
@@ -148,6 +258,9 @@ fn problem(outcome: Option<&str>, ok_since: Option<Duration>) -> String {
     let (what, cause) = outcome.split_once(": ").unwrap_or((outcome, ""));
     if what.starts_with("ok") {
         return cause.to_owned();
+    }
+    if what.starts_with(&format!("exit code {} ", runlog::exit::BUSY)) {
+        return String::new();
     }
     let away = what.starts_with(&format!("exit code {}", runlog::exit::UNREACHABLE));
     if away && ok_since.is_some_and(|d| d < Duration::from_secs(24 * 3600)) {
@@ -219,15 +332,52 @@ pub fn schedules(child: bool) -> Result<()> {
     }
 }
 
+/// The exclude rules a scheduled sync runs with, from its arguments.
+fn rules_of(job: &schedule::Scheduled) -> files::IgnoreRules {
+    let mut patterns = vec![];
+    let mut args = job.args.iter();
+    while let Some(arg) = args.next() {
+        if let Some(pattern) = arg.strip_prefix("--exclude=") {
+            patterns.push(pattern.to_owned());
+        } else if arg == "--exclude" {
+            patterns.extend(args.next().cloned());
+        }
+    }
+    let junk = job.args.iter().any(|a| a == "--exclude-junk");
+    let root = job
+        .folder
+        .canonicalize()
+        .unwrap_or_else(|_| job.folder.clone());
+    files::IgnoreRules::load(&root, &patterns, junk)
+}
+
 /// Runs one scheduled sync after every change, until `over`.
 fn follow(job: &schedule::Scheduled, over: &AtomicBool) {
     let has = |flag: &str| job.args.iter().any(|a| a == flag);
     let push = has("--push") || has("--two-way");
-    let changes = Changes::new(&job.host, &job.folder, push, !has("--push"));
+    // A scheduled sync has its key stored: nobody is there to type one.
+    let listen: Option<Listener> = (!has("--push")).then(|| {
+        let host = job.host.clone();
+        Box::new(move || {
+            let addr = crate::devices::resolve(&host)?;
+            let key = crate::stored_key(&addr).context("no key is stored for this share")?;
+            Peer::with_key(&host, key)
+        }) as Listener
+    });
+    let changes = Changes::new(&job.folder, push, listen, rules_of(job));
     let mut rest = 10;
     while !over.load(Ordering::Relaxed) {
         if !changes.wait(Duration::from_secs(60)) || over.load(Ordering::Relaxed) {
             continue;
+        }
+        // The scheduled run of the same folder is under way: its own writes
+        // are what was heard, or it takes in the change anyway. Go after it
+        // instead of waiting for its lock.
+        while crate::client::SyncLock::busy(&job.folder) && !over.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if over.load(Ordering::Relaxed) {
+            break;
         }
         let ran = std::env::current_exe()
             .map(crate::child::command)
@@ -238,11 +388,13 @@ fn follow(job: &schedule::Scheduled, over: &AtomicBool) {
                     .stderr(std::process::Stdio::null())
                     .status()
             });
+        let code = ran.as_ref().ok().and_then(std::process::ExitStatus::code);
+        let busy = code == Some(i32::from(runlog::exit::BUSY));
         // A run that failed is not repeated at once by the next change.
         rest = match ran {
-            Ok(status) if status.success() => 10,
+            Ok(status) if status.success() || busy => 10,
             // The share coming back counts as a change, so look again soon.
-            Ok(status) if status.code() == Some(i32::from(runlog::exit::UNREACHABLE)) => 30,
+            Ok(_) if code == Some(i32::from(runlog::exit::UNREACHABLE)) => 30,
             _ => (rest * 2).clamp(30, 900),
         };
         std::thread::sleep(Duration::from_secs(rest));
@@ -258,18 +410,52 @@ pub fn check(interval: Duration) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn heard(changes: &Changes) -> bool {
+        changes.wait(Duration::from_millis(700))
+    }
+
     #[test]
     fn a_change_is_heard_once_it_is_quiet_and_own_files_are_not() -> Result<()> {
         let dir = tempfile::tempdir()?;
         std::fs::create_dir(dir.path().join("sub"))?;
-        let changes = Changes::new("127.0.0.1:1", dir.path(), true, false);
+        let rules = files::IgnoreRules::load(dir.path(), &[], false);
+        let changes = Changes::new(dir.path(), true, None, rules);
         std::thread::sleep(Duration::from_millis(300));
         while changes.heard.try_recv().is_ok() {}
         std::fs::write(dir.path().join(".jalantol-sync.lock"), "x")?;
-        assert!(!changes.wait(Duration::from_millis(700)));
+        assert!(!heard(&changes));
         std::fs::write(dir.path().join("sub").join("a.txt"), "x")?;
         assert!(changes.wait(Duration::from_secs(10)));
         assert!(!changes.wait(Duration::from_millis(300)));
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_and_hidden_files_and_own_writes_are_no_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for sub in ["node_modules", ".git", "docs"] {
+            std::fs::create_dir(dir.path().join(sub))?;
+        }
+        let rules = files::IgnoreRules::load(dir.path(), &["node_modules/".into()], false);
+        let changes = Changes::new(dir.path(), true, None, rules);
+        std::thread::sleep(Duration::from_millis(300));
+        while changes.heard.try_recv().is_ok() {}
+        std::fs::write(dir.path().join("node_modules").join("x.js"), "x")?;
+        std::fs::write(dir.path().join(".git").join("index"), "x")?;
+        assert!(!heard(&changes));
+        // What a sync wrote itself.
+        std::fs::write(dir.path().join("docs").join("got.txt"), "x")?;
+        let wrote = Wrote {
+            here: HashSet::from(["docs/got.txt".to_owned()]),
+            share: HashSet::new(),
+        };
+        changes.settle(&wrote);
+        assert!(!heard(&changes));
+        // Something else, while a sync ran.
+        std::fs::write(dir.path().join("docs").join("mine.txt"), "x")?;
+        std::thread::sleep(Duration::from_millis(300));
+        changes.settle(&wrote);
+        assert!(changes.wait(Duration::from_millis(100)));
         Ok(())
     }
 
@@ -292,5 +478,10 @@ mod tests {
             problem(Some(refused), Some(day / 9)),
             "exit code 3 (access key refused) at 2026-12-30 10:00:00"
         );
+        let busy = format!(
+            "{} at 2026-12-30 10:00:00: another Jalantol sync is already running for /x",
+            runlog::outcome(runlog::exit::BUSY)
+        );
+        assert_eq!(problem(Some(&busy), None), "");
     }
 }

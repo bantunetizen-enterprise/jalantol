@@ -125,6 +125,7 @@ function renderPreviewBuckets(outText, dry) {
     send: { title: "Sending to the share", items: [] },
     delta: { title: "Fast delta updates", items: [] },
     trash: { title: "Moving to .jalantol-trash", items: [] },
+    rename: { title: "Renamed to match the other side", items: [] },
     conflict: { title: "Conflicts (both versions kept)", items: [] },
   };
   for (const raw of outText.split(/\r?\n/)) {
@@ -133,6 +134,7 @@ function renderPreviewBuckets(outText, dry) {
     else if (/^SEND\s+/.test(l)) buckets.send.items.push(l.replace(/^SEND\s+/, ""));
     else if (/^DELTA\s+/.test(l)) buckets.delta.items.push(l.replace(/^DELTA\s+/, ""));
     else if (/^(DELETE|TRASH)\s+/.test(l)) buckets.trash.items.push(l.replace(/^(DELETE|TRASH)\s+/, ""));
+    else if (/^RENAME\s+/.test(l)) buckets.rename.items.push(l.replace(/^RENAME\s+/, ""));
     else if (/^CONFLICT\s+/.test(l)) buckets.conflict.items.push(l.replace(/^CONFLICT\s+/, ""));
   }
   const nodes = [];
