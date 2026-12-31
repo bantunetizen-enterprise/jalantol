@@ -13,7 +13,7 @@ let listing, page = 0;
 const perPage = 100;
 // Paths ticked in the current folder or search, for one ZIP download.
 const picked = new Map();
-let statusTimer = null, countdownTimer = null, catFilter = 'all';
+let statusTimer = null, countdownTimer = null, catFilter = 'all', renderedFolder = null;
 let shareView = localStorage.jtShareView === 'grid' ? 'grid' : 'list';
 let lastPickIdx = -1, kbIdx = -1;
 let lastListEtag = { query: '', etag: '' };
@@ -34,7 +34,10 @@ function applyShareAppearance() {
   const theme = localStorage.jtShareTheme || 'system';
   document.documentElement.dataset.theme = theme === 'system' ? '' : theme;
   if (el('themeBtn')) {
-    el('themeBtn').textContent = theme === 'dark' ? 'Dark' : theme === 'light' ? 'Light' : 'Auto';
+    const name = theme === 'dark' ? 'Dark' : theme === 'light' ? 'Light' : 'Auto';
+    el('themeBtn').textContent = name;
+    // Says what it is now, and that pressing it changes it.
+    el('themeBtn').setAttribute('aria-label', `Theme: ${name}. Switch theme`);
   }
   const compact = localStorage.jtShareCompact === '1';
   document.body.classList.toggle('compact', compact);
@@ -102,6 +105,63 @@ async function copyText(text) {
 function stopShareEvents() {
   sseAbort?.abort();
   sseAbort = null;
+  clearTimeout(eventTimer);
+  eventTimer = null;
+  arrivals.length = 0;
+}
+// Paths this tab is sending or sent in the last two minutes.
+const ownUploads = new Map();
+function sentFromHere(path) {
+  const now = Date.now();
+  for (const [p, at] of ownUploads) if (now - at > 120000) ownUploads.delete(p);
+  return ownUploads.has(path);
+}
+// A thousand files arriving make a few refreshes and one message, not a
+// thousand: wait for a quiet moment, but never more than 3 seconds.
+let eventTimer = null, eventFirstAt = 0;
+const arrivals = [];
+function scheduleEventRefresh() {
+  const now = Date.now();
+  if (!eventTimer) eventFirstAt = now;
+  clearTimeout(eventTimer);
+  eventTimer = setTimeout(flushEvents, Math.max(0, Math.min(800, eventFirstAt + 3000 - now)));
+}
+function flushEvents() {
+  eventTimer = null;
+  if (!key) { arrivals.length = 0; return; }
+  if (document.hidden) {
+    dirtyWhileHidden = true;
+    if (arrivals.length) arrivedPath = arrivals[arrivals.length - 1];
+    arrivals.length = 0;
+    return;
+  }
+  const busyUi = uploadBusy() || listing?.drop_only
+    || el('previewModal')?.open || el('noteModal')?.open || el('voiceModal')?.open
+    || picked.size > 0 || document.activeElement === el('filter');
+  const came = arrivals.splice(0);
+  if (came.length) {
+    const last = came[came.length - 1];
+    arrivedPath = last;
+    clearTimeout(arrivedTimer);
+    arrivedTimer = setTimeout(() => { arrivedPath = ''; }, 6000);
+    const what = came.length === 1
+      ? 'New file arrived: ' + last.split('/').pop()
+      : `${came.length} new files arrived`;
+    const openLast = () => {
+      const hit = listing?.entries?.find(e => e.path === last);
+      const k = hit && previewKind(hit);
+      if (hit && k) openPreview(hit, k);
+    };
+    if (busyUi) flashStatus(what + ' — click Refresh to update.', 5500);
+    else flashStatus(came.length === 1 ? what + ' — click to preview' : what + '.', 5500, came.length === 1 ? openLast : null);
+  }
+  if (!busyUi) load(current, true);
+}
+// Somebody downloaded a file: the count of downloads left goes down.
+function noteDownloadCount(downloads) {
+  if (!listing || listing.max_downloads == null || !Number.isFinite(downloads)) return;
+  listing.downloads_remaining = Math.max(0, listing.max_downloads - downloads);
+  updateModeText();
 }
 function startShareEvents() {
   if (!key || sseAbort) return;
@@ -129,7 +189,12 @@ function startShareEvents() {
           redirect: 'error',
           signal: ctrl.signal,
         });
-        if (res.status === 401) { forget(); return; }
+        if (res.status === 401) {
+          const why = (await res.text().catch(() => '')) || 'Invalid access key';
+          forget();
+          el('error').textContent = why + ' — the share may have restarted with a new key, or this key was turned off.';
+          return;
+        }
         if (!res.ok || !res.body) throw new Error('events unavailable');
         backoff = 1500;
         reader = res.body.getReader();
@@ -146,35 +211,21 @@ function startShareEvents() {
             if (!line) continue;
             let ev;
             try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
+            if (ev.kind === 'download') {
+              noteDownloadCount(ev.downloads);
+              continue;
+            }
             if (ev.kind === 'upload' || ev.kind === 'trash' || ev.kind === 'refresh') {
               lastListEtag = { query: '', etag: '' };
+              // What this tab sends itself is no news.
+              const news = ev.kind === 'upload' && ev.path && !sentFromHere(ev.path);
               if (document.hidden) {
                 dirtyWhileHidden = true;
-                if (ev.kind === 'upload' && ev.path) arrivedPath = ev.path;
+                if (news) arrivedPath = ev.path;
                 continue;
               }
-              const busyUi = el('upload')?.disabled || listing?.drop_only
-                || el('previewModal')?.open || el('noteModal')?.open || el('voiceModal')?.open
-                || picked.size > 0 || document.activeElement === el('filter');
-              if (ev.kind === 'upload' && ev.path) {
-                arrivedPath = ev.path;
-                clearTimeout(arrivedTimer);
-                arrivedTimer = setTimeout(() => { arrivedPath = ''; }, 6000);
-                flashStatus(
-                  busyUi
-                    ? 'New file arrived: ' + ev.path.split('/').pop() + ' — click Refresh to update.'
-                    : 'New file arrived: ' + ev.path.split('/').pop() + ' — click to preview',
-                  5500,
-                  () => {
-                    const hit = listing?.entries?.find(e => e.path === ev.path);
-                    const k = hit && previewKind(hit);
-                    if (hit && k) openPreview(hit, k);
-                  },
-                );
-              }
-              if (!busyUi) {
-                load(current, true);
-              }
+              if (news) arrivals.push(ev.path);
+              scheduleEventRefresh();
             }
           }
         }
@@ -240,13 +291,22 @@ function updateModeText() {
 function flashStatus(text, ms = 3500, onClick = null) {
   clearTimeout(statusTimer);
   const node = el('status');
-  node.textContent = text;
+  node.onclick = null;
   node.classList.toggle('clickable', !!onClick);
-  node.onclick = onClick ? () => { node.onclick = null; node.classList.remove('clickable'); onClick(); } : null;
+  if (onClick) {
+    // A button, so a keyboard reaches it as well as a mouse.
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'status-link';
+    button.textContent = text;
+    button.onclick = () => { node.classList.remove('clickable'); node.textContent = ''; onClick(); };
+    node.replaceChildren(button);
+  } else {
+    node.textContent = text;
+  }
   statusTimer = setTimeout(() => {
     if (node.textContent === text) {
       node.textContent = '';
-      node.onclick = null;
       node.classList.remove('clickable');
     }
   }, ms);
@@ -321,7 +381,11 @@ function forget() {
   clearInterval(countdownTimer);
   countdownTimer = null;
   catFilter = 'all';
+  renderedFolder = null;
   cancelled = true;
+  uploadQueue.length = 0;
+  ownUploads.clear();
+  releaseUploadWake();
   uploadAbort?.abort();
   uploadAbort = null;
   voiceStarting = false;
@@ -372,23 +436,68 @@ function forget() {
   if (el('rows')) el('rows').replaceChildren();
   if (el('failures')) el('failures').replaceChildren();
   if (el('transfers')) el('transfers').hidden = true;
-  if (el('upload')) el('upload').disabled = false;
-  if (el('takePhoto')) el('takePhoto').disabled = false;
-  if (el('uploadFolder')) el('uploadFolder').disabled = false;
-  if (el('sendNote')) el('sendNote').disabled = false;
-  if (el('recordVoice')) el('recordVoice').disabled = false;
+  setUploadButtons(false);
   hideKey();
   el('gate').hidden = false;
   el('browser').hidden = el('leave').hidden = el('link').hidden = true;
 }
 
-function download(path) {
+// A download is a form the browser follows, so an error from the host would
+// replace this page, and any upload with it. Ask first what would go wrong.
+// Taking a ticket opens the file on the host but counts no download.
+let downloadAt = 0;
+async function downloadProblem(file) {
+  if (listing && limited() && Number(listing.downloads_remaining ?? 1) <= 0) {
+    return 'This share has no downloads left.';
+  }
+  // A link may ask only who it is, and says there whether its file is still there.
+  const link = me?.path != null;
+  let res;
+  try {
+    res = file && !link
+      ? await fetch('/media-ticket', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+          redirect: 'error',
+          body: JSON.stringify({ path: file }),
+        })
+      : await fetch('/whoami', { headers: { Authorization: 'Bearer ' + key }, redirect: 'error' });
+  } catch {
+    return 'Cannot reach ' + location.host + ' — check that Tailscale is connected and jalantol serve is still running.';
+  }
+  if (res.status === 401) {
+    const why = (await res.text().catch(() => '')) || 'Invalid access key';
+    forget();
+    el('error').textContent = why;
+    return '';
+  }
+  if (res.ok) {
+    if (!link) return null;
+    const who = await res.json().catch(() => ({}));
+    return who.size == null ? 'This file is no longer there.' : null;
+  }
+  const text = await res.text().catch(() => '');
+  if (res.status === 404 || res.status === 400) return 'This file is no longer on the host. Refresh the folder.';
+  return text || 'The host cannot send this now. Try again in a moment.';
+}
+function submitDownload(form) {
+  downloadAt = Date.now();
+  form.submit();
+  form.reset();
+}
+// Says whether the download started; `say` shows why not.
+async function download(path, say = text => flashStatus(text, 6000)) {
   flashStatus('Starting download…');
+  const problem = await downloadProblem(path);
+  if (problem !== null) {
+    if (problem) say(problem);
+    return false;
+  }
   const form = el('save');
   form.elements.key.value = key;
   form.elements.path.value = path;
-  form.submit();
-  form.reset();
+  submitDownload(form);
+  return true;
 }
 
 function size(n) {
@@ -406,7 +515,11 @@ function recordSent(path, sizeBytes) {
 }
 function render(data) {
   listing = data;
-  catFilter = 'all';
+  // A refresh or another page of the same folder keeps the type filter.
+  if (renderedFolder !== current) {
+    catFilter = 'all';
+    renderedFolder = current;
+  }
   const dropOnly = !!data.drop_only;
   el('drop').hidden = !data.write;
   if (el('subTarget')) {
@@ -429,7 +542,7 @@ function render(data) {
   if (el('viewMode')) {
     el('viewMode').hidden = dropOnly;
     el('viewMode').textContent = shareView === 'grid' ? 'List' : 'Grid';
-    el('viewMode').setAttribute('aria-pressed', String(shareView === 'grid'));
+    el('viewMode').setAttribute('aria-label', shareView === 'grid' ? 'Show as list' : 'Show as grid');
   }
   if (el('catBar') && dropOnly) el('catBar').hidden = true;
   document.querySelector('.tools').hidden = dropOnly;
@@ -529,6 +642,33 @@ async function issueMediaUrl(path, signal) {
     task.finally(() => { if (ticketPending.get(path) === task) ticketPending.delete(path); });
   }
   return task;
+}
+// A ticket stops working 15 minutes after its last use, when the host
+// restarts, or when the host keeps too many. Playback that breaks then takes a
+// new one and goes on from the same place.
+function renewTicketOnError(media, pathOf) {
+  let lastTime = 0, wanted = false, tries = 0;
+  media.addEventListener('timeupdate', () => { if (media.currentTime > 0) lastTime = media.currentTime; });
+  media.addEventListener('play', () => { wanted = true; });
+  media.addEventListener('pause', () => { if (!media.error) wanted = false; });
+  media.addEventListener('playing', () => { tries = 0; });
+  media.addEventListener('emptied', () => { lastTime = 0; });
+  media.addEventListener('error', async () => {
+    const path = pathOf();
+    if (!key || !path || !media.isConnected || tries >= 2) return;
+    if (media.error?.code === 1 || !String(media.currentSrc || media.src).includes('/stream/')) return;
+    tries++;
+    const at = lastTime, play = wanted, rate = media.playbackRate;
+    ticketCache.delete(path);
+    const url = await issueMediaUrl(path).catch(() => null);
+    if (!url || !media.isConnected || pathOf() !== path) return;
+    media.addEventListener('loadedmetadata', () => {
+      try { if (at > 0) media.currentTime = at; } catch {}
+      media.playbackRate = rate;
+      if (play) media.play().catch(() => {});
+    }, { once: true });
+    media.src = url;
+  });
 }
 
 let previewUrl = null, previewSeq = 0, previewAbort = null, previewCurrentPath = null;
@@ -682,6 +822,7 @@ async function stepMini(delta, wrap = true) {
   startMiniTrack(nextPath, nextPath.split('/').pop(), url, 0, rate, true);
 }
 if (el('miniAudio')) {
+  renewTicketOnError(el('miniAudio'), () => miniCurrentPath);
   let lastMiniSave = 0;
   el('miniAudio').addEventListener('play', () => {
     el('previewBody')?.querySelectorAll('audio,video').forEach(m => { try { m.pause(); } catch {} });
@@ -729,11 +870,19 @@ if (el('miniSleep')) {
   };
 }
 if (el('miniTitle')) {
-  el('miniTitle').title = 'Click to open full audio preview';
-  el('miniTitle').onclick = () => {
+  const title = el('miniTitle');
+  title.title = 'Click to open full audio preview';
+  title.tabIndex = 0;
+  title.setAttribute('role', 'button');
+  title.onclick = () => {
     if (!miniCurrentPath || !listing?.entries) return;
     const f = listing.entries.find(e => e.path === miniCurrentPath);
     if (f) openPreview(f, 'audio');
+  };
+  title.onkeydown = e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    title.onclick();
   };
 }
 if (el('miniPrev')) el('miniPrev').onclick = () => stepMini(-1);
@@ -1205,7 +1354,8 @@ function visibleEntries() {
     : entries.filter(f => !f.dir && fileCategory(f) === catFilter);
   const term = el('filter')?.value?.trim().toLowerCase() || '';
   if (term && listing && listing.total <= perPage && !el('deep')?.checked && !lastServerFilter) {
-    out = out.filter(f => f.path.toLowerCase().includes(term));
+    // By name, as the host searches: in Photos/ every path contains "photo".
+    out = out.filter(f => f.path.split('/').pop().toLowerCase().includes(term));
   }
   return out;
 }
@@ -1544,6 +1694,7 @@ async function openPreview(file, kind, { keepSlideshow = false, agreed = false }
           audio.controls = true;
           audio.preload = 'metadata';
           audio.addEventListener('play', () => { try { el('miniAudio')?.pause(); } catch {} });
+          renewTicketOnError(audio, () => file.path);
           wirePlaybackResume(audio, file.path);
           el('previewBody').replaceChildren(audio);
           const setBoost = attachAudioVisualizer(audio, el('previewBody'));
@@ -1559,6 +1710,7 @@ async function openPreview(file, kind, { keepSlideshow = false, agreed = false }
           video.controls = true;
           video.preload = 'metadata';
           video.addEventListener('play', () => { try { el('miniAudio')?.pause(); } catch {} });
+          renewTicketOnError(video, () => file.path);
           el('previewBody').replaceChildren(video, buildMediaControls(video, fileName, streamUrl, false, file.path));
           attachMediaSession(fileName, video);
         } else {
@@ -1931,13 +2083,18 @@ function attachFindInPre(pre, rawText, actions) {
   }
 }
 
-function downloadZipPaths(paths) {
+async function downloadZipPaths(paths) {
+  if (!paths.length) return;
   flashStatus('Preparing ZIP download…', 5000);
+  const problem = await downloadProblem(null);
+  if (problem !== null) {
+    if (problem) flashStatus(problem, 6000);
+    return;
+  }
   const form = el('archive');
   form.elements.key.value = key;
   form.elements.paths.value = JSON.stringify(paths);
-  form.submit();
-  form.reset();
+  submitDownload(form);
 }
 
 const CAT_IMG = /\.(png|jpe?g|webp|gif|svg|heic|heif|bmp|tiff?)$/i;
@@ -2198,7 +2355,7 @@ function renderCompBar() {
 }
 function bindDropTarget(node, targetDir) {
   node.addEventListener('dragover', e => {
-    if (!listing?.write || el('upload')?.disabled) return;
+    if (!listing?.write) return;
     e.preventDefault();
     e.stopPropagation();
     node.classList.add('drop-hover');
@@ -2206,7 +2363,7 @@ function bindDropTarget(node, targetDir) {
   });
   node.addEventListener('dragleave', () => node.classList.remove('drop-hover'));
   node.addEventListener('drop', async e => {
-    if (!listing?.write || el('upload')?.disabled) return;
+    if (!listing?.write) return;
     e.preventDefault();
     e.stopPropagation();
     node.classList.remove('drop-hover');
@@ -2317,6 +2474,7 @@ function draw() {
       zipBtn.className = 'row-action';
       zipBtn.textContent = 'ZIP';
       zipBtn.title = 'Download folder as ZIP';
+      zipBtn.setAttribute('aria-label', `Download ${name} as ZIP`);
       zipBtn.onclick = () => downloadZipPaths([file.path]);
       item.append(zipBtn);
     } else if (kind) {
@@ -2325,6 +2483,7 @@ function draw() {
       dl.className = 'row-action';
       dl.textContent = 'Download';
       dl.title = 'Download file';
+      dl.setAttribute('aria-label', `Download ${name}`);
       dl.onclick = () => download(file.path);
       item.append(dl);
     }
@@ -2457,17 +2616,54 @@ el('deep').onchange = () => { if (el('filter').value.trim()) restart(); };
 el('next').onclick = async () => { page++; await load(current); el('filter').scrollIntoView(); };
 el('previous').onclick = async () => { page--; await load(current); el('filter').scrollIntoView(); };
 
-// The folder is part of the address, so Back and refresh keep their place.
+// The folder is part of the address, so Back and refresh keep their place:
+// #/Photos/2024?p=3&s=modified&q=beach. Names are encoded, so a ? in one
+// never reads as the start of the rest.
 function folderFromAddress() {
-  try { return location.hash.slice(2).split('/').map(decodeURIComponent).join('/'); }
-  catch { return ''; }
+  try {
+    const raw = location.hash.slice(2);
+    const at = raw.indexOf('?');
+    return (at >= 0 ? raw.slice(0, at) : raw).split('/').map(decodeURIComponent).join('/');
+  } catch { return ''; }
+}
+function viewFromAddress() {
+  const at = location.hash.indexOf('?');
+  const q = new URLSearchParams(at >= 0 ? location.hash.slice(at + 1) : '');
+  return {
+    page: Math.max(0, (parseInt(q.get('p'), 10) || 1) - 1),
+    sort: q.get('s') || '',
+    q: q.get('q') || '',
+    deep: q.get('d') === '1',
+  };
+}
+function applyView(view) {
+  page = view.page;
+  // An address without a sort keeps the one chosen, also in a subfolder.
+  const sort = el('sort');
+  if ([...sort.options].some(o => o.value === view.sort)) sort.value = view.sort;
+  el('filter').value = view.q;
+  el('deep').checked = view.deep;
+}
+function rememberView(path) {
+  const params = new URLSearchParams();
+  if (page) params.set('p', String(page + 1));
+  const sort = el('sort');
+  if (sort.value !== sort.options[0].value) params.set('s', sort.value);
+  const term = el('filter').value.trim();
+  if (term) params.set('q', term);
+  if (term && el('deep').checked) params.set('d', '1');
+  const extra = params.toString();
+  let next = path ? '#/' + path.split('/').map(encodeURIComponent).join('/') : (location.hash ? '#/' : '');
+  if (extra) next = (next || '#/') + '?' + extra;
+  if (next === location.hash) return;
+  try { history.replaceState(history.state, '', location.pathname + location.search + next); } catch {}
 }
 function browse(path) {
   const hash = '#/' + path.split('/').map(encodeURIComponent).join('/');
   if (location.hash === hash || (!path && !location.hash)) return load(path);
   location.hash = hash;
 }
-addEventListener('hashchange', () => { if (key) load(folderFromAddress()); });
+addEventListener('hashchange', () => { if (key) load(folderFromAddress(), false, viewFromAddress()); });
 
 // Asks once what the key may do. A link opens one file and shows only that.
 async function enter() {
@@ -2485,22 +2681,31 @@ async function enter() {
   el('linkNote').textContent = me.once ? 'This link works for one download.' : me.left ? `This link works for ${me.left} more downloads.` : '';
   return false;
 }
-el('linkGet').onclick = () => {
-  download(me.path);
-  if (me.once) { el('linkGet').disabled = true; el('linkNote').textContent = 'Downloading. This link is used up when the download finishes.'; }
+el('linkGet').onclick = async () => {
+  if (!me?.path) return;
+  el('linkGet').disabled = true;
+  const started = await download(me.path, text => { if (me) el('linkNote').textContent = text; });
+  if (!me) return;
+  if (started && me.once) {
+    el('linkNote').textContent = 'Downloading. This link is used up when the download finishes.';
+    return;
+  }
+  el('linkGet').disabled = false;
 };
 
-async function load(path, silent = false) {
+let listAbort = null;
+async function load(path, silent = false, view = null) {
   const seq = ++request;
   if (current !== path) {
     page = 0; el('filter').value = ''; picked.clear();
-    if (!el('upload')?.disabled && !resolvingConflict && !bulkResolving) {
+    if (!uploadBusy()) {
       el('transfers').hidden = true;
       el('failures').replaceChildren();
       el('retry').hidden = true;
       el('retry').onclick = null;
     }
   }
+  if (view) applyView(view);
   current = path;
   if (!silent) el('status').textContent = 'Loading folder…';
   try {
@@ -2511,6 +2716,7 @@ async function load(path, silent = false) {
       el('error').textContent = error.message;
       return;
     }
+    if (seq !== request) return;
     const query = new URLSearchParams({
       path, limit: perPage, offset: page * perPage, sort: el('sort').value,
       q: el('filter').value.trim(), deep: el('deep').checked
@@ -2519,10 +2725,14 @@ async function load(path, silent = false) {
     const hdrs = { Authorization: 'Bearer ' + key };
     const cachedTag = qKey === lastRenderedQuery && lastListEtag.query === qKey ? lastListEtag.etag : null;
     if (cachedTag && listing && !el('browser').hidden) hdrs['If-None-Match'] = cachedTag;
+    // Only the newest listing matters: a slow deep search before it stops.
+    listAbort?.abort();
+    const ctrl = listAbort = new AbortController();
     let res;
     try {
-      res = await fetch('/list?' + qKey, { headers: hdrs, redirect: 'error' });
-    } catch {
+      res = await fetch('/list?' + qKey, { headers: hdrs, redirect: 'error', signal: ctrl.signal });
+    } catch (error) {
+      if (ctrl.signal.aborted) return;
       throw new Error('Cannot reach ' + location.host + ' — check that Tailscale is connected and jalantol serve is still running.');
     }
     if (res.status === 401) {
@@ -2533,6 +2743,17 @@ async function load(path, silent = false) {
     }
     if (res.status === 304) {
       if (seq === request && !silent) el('status').textContent = '';
+      return;
+    }
+    // The key works, but this folder went away (renamed or deleted on the
+    // host): show the nearest folder that is still there.
+    if ((res.status === 404 || res.status === 400) && path && seq === request) {
+      const parent = path.split('/').slice(0, -1).join('/');
+      const gone = path.split('/').pop();
+      const next = parent ? '#/' + parent.split('/').map(encodeURIComponent).join('/') : '#/';
+      try { history.replaceState(history.state, '', location.pathname + location.search + next); } catch {}
+      await load(parent, silent);
+      if (key) flashStatus(`“${gone}” is no longer on the host — showing ${parent ? '“' + parent.split('/').pop() + '”' : 'the shared folder'} instead.`, 6000);
       return;
     }
     if (!res.ok) throw new Error(await res.text() || 'Connection failed');
@@ -2550,15 +2771,12 @@ async function load(path, silent = false) {
     lastRenderedQuery = qKey;
     lastServerFilter = el('filter').value.trim();
     render(data);
+    rememberView(path);
     startShareEvents();
     el('gate').hidden = true;
     el('key').value = '';
-    if (el('upload')) el('upload').disabled = false;
-  if (el('takePhoto')) el('takePhoto').disabled = false;
-  if (el('uploadFolder')) el('uploadFolder').disabled = false;
-  if (el('sendNote')) el('sendNote').disabled = false;
-  if (el('recordVoice')) el('recordVoice').disabled = false;
-  hideKey();
+    setUploadButtons(uploadBusy());
+    hideKey();
     el('browser').hidden = el('leave').hidden = false;
     if (el('phoneQrBtn')) el('phoneQrBtn').hidden = false;
     if (el('optPhotosWrap')) el('optPhotosWrap').hidden = !data.write;
@@ -2601,7 +2819,7 @@ el('connect').onsubmit = async event => {
     key = sanitizeKey(el('key').value);
     me = null;
     el('error').textContent = '';
-    await load(folderFromAddress());
+    await load(folderFromAddress(), false, viewFromAddress());
   } finally {
     if (btn) { btn.disabled = false; btn.innerHTML = origHtml; }
   }
@@ -2630,7 +2848,7 @@ if (el('viewMode')) {
     shareView = shareView === 'grid' ? 'list' : 'grid';
     try { localStorage.jtShareView = shareView; } catch {}
     el('viewMode').textContent = shareView === 'grid' ? 'List' : 'Grid';
-    el('viewMode').setAttribute('aria-pressed', String(shareView === 'grid'));
+    el('viewMode').setAttribute('aria-label', shareView === 'grid' ? 'Show as list' : 'Show as grid');
     if (listing) draw();
   };
 }
@@ -2738,7 +2956,8 @@ function stopVoiceRecording(discard = false) {
   }
 }
 async function beginVoiceCapture() {
-  if (el('upload').disabled || !canRecordVoice() || voiceStarting || voiceRec) return;
+  // Redo works during an upload too: the recording waits its turn.
+  if (!canRecordVoice() || voiceStarting || voiceRec) return;
   voiceStarting = true;
   const vBtn = el('recordVoice');
   if (vBtn) { vBtn.disabled = true; vBtn.textContent = 'Starting mic…'; }
@@ -2951,10 +3170,11 @@ if (el('previewModal')) {
 }
 // Paste screenshots directly to upload, or paste text to open the Quick Note modal.
 addEventListener('paste', event => {
-  if (el('browser').hidden || !listing?.write || el('upload').disabled || resolvingConflict || bulkResolving) return;
+  // During an upload a pasted file waits its turn.
+  if (el('browser').hidden || !listing?.write) return;
   const tag = document.activeElement?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-  if (el('previewModal')?.open || el('noteModal')?.open) return;
+  if (document.querySelector('dialog[open]')) return;
   const cd = event.clipboardData;
   if (!cd) return;
   const pastedFiles = [];
@@ -3031,6 +3251,67 @@ function duration(s) {
 
 let active = null, cancelled = false, uploadAbort = null, offerId = null;
 const activeXhrs = new Set();
+// One batch uploads at a time. Files picked, dropped or pasted, and notes or
+// voice notes sent meanwhile, wait their turn instead of being thrown away.
+let uploadRunning = false;
+const uploadQueue = [];
+const uploadBusy = () => uploadRunning || resolvingConflict || bulkResolving;
+function setUploadButtons(disabled) {
+  for (const id of ['upload', 'takePhoto', 'uploadFolder', 'sendNote', 'recordVoice']) {
+    if (el(id)) el(id).disabled = disabled;
+  }
+}
+function upload(files, dir, continuing = false) {
+  if (!listing?.write) return Promise.resolve();
+  if (!files.length) { flashStatus('No files found in the dropped selection.'); return Promise.resolve(); }
+  if (uploadBusy()) {
+    uploadQueue.push({ files, dir });
+    const n = uploadQueue.reduce((sum, q) => sum + q.files.length, 0);
+    flashStatus(`${n} ${n === 1 ? 'file waits' : 'files wait'} for the upload in progress, then ${n === 1 ? 'goes' : 'go'} next.`, 4500);
+    return Promise.resolve();
+  }
+  uploadRunning = true;
+  holdUploadWake();
+  return runUpload(files, dir, continuing).finally(() => {
+    uploadRunning = false;
+    if (key) setUploadButtons(uploadBusy());
+    nextUpload();
+  });
+}
+function nextUpload() {
+  if (uploadBusy()) return;
+  if (!key || !listing?.write || !uploadQueue.length) {
+    uploadQueue.length = 0;
+    releaseUploadWake();
+    return;
+  }
+  const { files, dir } = uploadQueue.shift();
+  upload(files, dir, true);
+}
+// Keep a phone's screen on while files go out: a sleeping phone stops them.
+let uploadWake = null;
+async function holdUploadWake() {
+  if (uploadWake || !navigator.wakeLock?.request || document.hidden) return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (!uploadBusy()) { lock.release().catch(() => {}); return; }
+    uploadWake = lock;
+    lock.addEventListener('release', () => { if (uploadWake === lock) uploadWake = null; });
+  } catch {}
+}
+function releaseUploadWake() {
+  uploadWake?.release().catch(() => {});
+  uploadWake = null;
+}
+// The browser lets go of the lock when the tab is hidden: take it again.
+document.addEventListener('visibilitychange', () => { if (!document.hidden && uploadBusy()) holdUploadWake(); });
+// Leaving or reloading the page stops every transfer. A download is a form
+// the browser follows too, so it asks nothing then.
+addEventListener('beforeunload', event => {
+  if (!key || !(uploadBusy() || activeXhrs.size) || Date.now() - downloadAt < 2000) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
 const pause = (ms, signal) => new Promise(done => {
   const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); done(); }, ms);
   const onAbort = () => { clearTimeout(t); done(); };
@@ -3092,7 +3373,13 @@ setInterval(() => {
 // from sleep or another network.
 const RECONNECT_MS = 60000;
 async function sendFile(file, path, hash, sending, onAttempt, updateBar = true) {
-  let lost = 0, best = -1, refused = 0;
+  // In flight until it ends, then remembered for two minutes.
+  ownUploads.set(path, Infinity);
+  try { return await sendFileOnce(file, path, hash, sending, onAttempt, updateBar); }
+  finally { if (key) ownUploads.set(path, Date.now()); }
+}
+async function sendFileOnce(file, path, hash, sending, onAttempt, updateBar) {
+  let lost = 0, best = -1, refused = 0, busySince = 0;
   for (let attempt = 0; ; attempt++) {
     if (cancelled) throw new Error('Cancelled');
     onAttempt?.();
@@ -3124,7 +3411,13 @@ async function sendFile(file, path, hash, sending, onAttempt, updateBar = true) 
       return;
     } catch (err) {
       if (!err.retry || cancelled) throw err;
-      if (err.status) {
+      if (err.status === 429 || err.status === 503) {
+        // The host takes a few uploads at a time and says "retry shortly":
+        // wait for a free slot as long as for a host that went away.
+        busySince ||= performance.now();
+        if (performance.now() - busySince > RECONNECT_MS) throw err;
+        el('rate').textContent = 'Waiting for a free upload slot on the host…';
+      } else if (err.status) {
         if (++refused > 3) throw err;
       } else {
         // Counted from the last time this file got further.
@@ -3164,7 +3457,8 @@ function dropPrefix() {
 }
 let resolvingConflict = false, bulkResolving = false;
 async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) {
-  if (resolvingConflict || el('upload').disabled) return;
+  // The bulk button sends its conflicts through here one by one.
+  if (resolvingConflict || uploadRunning || (bulkResolving && !opts.deferReload)) return;
   resolvingConflict = true;
   cancelled = false;
   uploadAbort = new AbortController();
@@ -3212,6 +3506,7 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) 
     el('cancel').hidden = el('progress').hidden = true;
     if (!opts.deferReload) {
       el('failures').querySelectorAll('button').forEach(b => b.disabled = false);
+      nextUpload();
     }
   }
 }
@@ -3238,7 +3533,9 @@ async function optimizePhoto(file) {
     const blob = await new Promise(r => c.toBlob(r, mime, mime === 'image/png' ? undefined : 0.85));
     if (!blob || blob.type !== mime || blob.size >= file.size) return file;
     const out = new File([blob], file.name, { type: mime, lastModified: file.lastModified });
-    if (file._rel) out._rel = file._rel;
+    // A new File has no webkitRelativePath: keep the photo's place in the folder.
+    const rel = file._rel || file.webkitRelativePath;
+    if (rel) out._rel = rel;
     return out;
   } catch {
     return file;
@@ -3246,35 +3543,45 @@ async function optimizePhoto(file) {
     bmp?.close?.();
   }
 }
-async function upload(files, dir) {
-  if (!listing?.write || el('upload').disabled || resolvingConflict || bulkResolving) return;
-  if (!files.length) { flashStatus('No files found in the dropped selection.'); return; }
+// What failed in this run of uploads, waiting ones included, for one Retry.
+const retryGroups = [];
+function offerRetry(files, dir) {
+  retryGroups.push({ files, dir });
+  el('retry').hidden = false;
+  el('retry').onclick = () => {
+    const groups = retryGroups.splice(0);
+    el('retry').hidden = true;
+    for (const g of groups) upload(g.files, g.dir);
+  };
+}
+// `continuing`: a batch that waited for the one before, whose results stay.
+async function runUpload(files, dir, continuing = false) {
   const prefix = dropPrefix();
   if (prefix === null) return;
   cancelled = false;
   uploadAbort = new AbortController();
-  const setUploadDisabled = (dis) => {
-    el('upload').disabled = dis;
-    if (el('takePhoto')) el('takePhoto').disabled = dis;
-    if (el('uploadFolder')) el('uploadFolder').disabled = dis;
-    if (el('sendNote')) el('sendNote').disabled = dis;
-    if (el('recordVoice')) el('recordVoice').disabled = dis;
-  };
+  const setUploadDisabled = setUploadButtons;
   setUploadDisabled(true);
   el('transfers').hidden = el('cancel').hidden = el('progress').hidden = false;
   el('progress').value = 0;
-  el('failures').replaceChildren();
-  el('retry').hidden = true;
-  el('retry').onclick = null;
+  if (!continuing) {
+    el('failures').replaceChildren();
+    el('retry').hidden = true;
+    el('retry').onclick = null;
+    retryGroups.length = 0;
+  }
   offerId = null;
   try { offerId = await offer(files); }
   catch (error) {
     if (!key) return;
     el('cancel').hidden = el('progress').hidden = true;
     el('progressLabel').textContent = cancelled ? 'Upload cancelled.' : 'Nothing was sent.';
-    el('failures').textContent = cancelled ? '' : error.message;
-    el('retry').hidden = false;
-    el('retry').onclick = () => upload(files, dir);
+    if (!cancelled) {
+      const p = document.createElement('div');
+      p.textContent = error.message;
+      el('failures').append(p);
+    }
+    offerRetry(files, dir);
     setUploadDisabled(false);
     return;
   }
@@ -3316,6 +3623,8 @@ async function upload(files, dir) {
   let doneBytes = 0, lastTitleAt = 0;
   // Bytes on their way, per file: several files travel at once.
   const underWay = new Map();
+  // Bytes the host had already from an earlier try: they took no time now.
+  const resumedFrom = new Map();
   const batchStart = performance.now();
   const updateBatchBar = () => {
     let moved = doneBytes;
@@ -3329,8 +3638,10 @@ async function upload(files, dir) {
     lastTitleAt = nowMs;
     document.title = `${Math.round(frac * 100)}% · Uploading · ${BASE_TITLE}`;
     const secs = (nowMs - batchStart) / 1000;
-    if (secs >= 0.5 && moved > 0) {
-      const rate = moved / secs;
+    let travelled = moved;
+    for (const n of resumedFrom.values()) travelled -= n;
+    if (secs >= 0.5 && travelled > 0) {
+      const rate = travelled / secs;
       el('rate').textContent = size(rate) + '/s · ' + duration(Math.max(0, totalBytes - moved) / rate) + ' left';
     }
   };
@@ -3391,8 +3702,8 @@ async function upload(files, dir) {
   // Large files: up to three travel at once, and the next one is checked
   // meanwhile. The checking worker reads one file at a time.
   let nextLarge = 0, checking = Promise.resolve();
-  const check = file => {
-    const turn = checking.then(() => cancelled ? null : hashFile(file));
+  const check = (file, onProg) => {
+    const turn = checking.then(() => cancelled ? null : hashFile(file, onProg));
     checking = turn.catch(() => {});
     return turn;
   };
@@ -3405,10 +3716,21 @@ async function upload(files, dir) {
       const label = () => (sent + failed.length + conflicts.length + 1) + ' of ' + files.length + ' · ' + path;
       if (!underWay.size) el('progressLabel').textContent = label() + ' · checking';
       try {
-        const hash = await check(file);
+        // Checking a big file over plain HTTP takes a while: show how far.
+        let shown = -1;
+        const hash = await check(file, frac => {
+          const pct = Math.floor(frac * 100);
+          if (pct === shown || underWay.size) return;
+          shown = pct;
+          el('progressLabel').textContent = label() + ` · checking ${pct}%`;
+        });
         if (cancelled) { failed.push(file); continue; }
         el('progressLabel').textContent = label();
-        await sendFile(file, path, hash, (_attempt, done) => { underWay.set(file, done); updateBatchBar(); }, null, false);
+        await sendFile(file, path, hash, (loaded, done) => {
+          if (!resumedFrom.has(file)) resumedFrom.set(file, done - loaded);
+          underWay.set(file, done);
+          updateBatchBar();
+        }, null, false);
         sent++;
         recordSent(path, file.size);
       } catch (error) {
@@ -3428,7 +3750,7 @@ async function upload(files, dir) {
   el('cancel').hidden = el('progress').hidden = true;
   el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to ' + (listing?.drop_only ? listing.folder : '/' + targetDir);
   const failBox = el('failures');
-  failBox.replaceChildren();
+  if (!continuing) failBox.replaceChildren();
   if (errors.length) {
     const p = document.createElement('div');
     p.textContent = errors.join('\n');
@@ -3456,7 +3778,7 @@ async function upload(files, dir) {
     bulkBtn.type = 'button';
     bulkBtn.textContent = `Upload all ${conflicts.length} as numbered copies`;
     bulkBtn.onclick = async () => {
-      if (bulkResolving || resolvingConflict) return;
+      if (uploadBusy()) return;
       bulkResolving = true;
       bulkBtn.disabled = true;
       try {
@@ -3479,6 +3801,7 @@ async function upload(files, dir) {
       } finally {
         bulkResolving = false;
         el('failures').querySelectorAll('button').forEach(b => b.disabled = false);
+        nextUpload();
       }
     };
     bulkRow.append(bulkBtn);
@@ -3502,19 +3825,14 @@ async function upload(files, dir) {
     failBox.append(row);
     conflictRows.push(item);
   }
-  if (failed.length) {
-    el('retry').hidden = false;
-    el('retry').onclick = () => upload(failed,dir);
-  }
-  el('upload').disabled = false;
-  if (el('takePhoto')) el('takePhoto').disabled = false;
-  if (el('uploadFolder')) el('uploadFolder').disabled = false;
-  if (el('sendNote')) el('sendNote').disabled = false;
-  if (el('recordVoice')) el('recordVoice').disabled = false;
+  if (failed.length) offerRetry(failed, dir);
   if (current === dir && key) await load(current);
 }
 el('cancel').onclick = () => {
   cancelled = true;
+  // Cancel stops what waits as well, and says so.
+  const waiting = uploadQueue.splice(0).reduce((n, q) => n + q.files.length, 0);
+  if (waiting) flashStatus(`Cancelled. ${waiting} waiting ${waiting === 1 ? 'file was' : 'files were'} not sent either.`, 6000);
   uploadAbort?.abort();
   stopHashing?.();
   for (const x of activeXhrs) { try { x.abort(); } catch {} }
@@ -3551,10 +3869,11 @@ async function collectDropped(items) {
 }
 document.ondragover = event => {
   event.preventDefault();
-  if (listing?.write && !el('upload').disabled) {
+  if (listing?.write) {
     el('drop').classList.add('active');
     if (el('dropOverlay')) {
-      el('dropTarget').textContent = 'Uploading into /' + (current || (listing.folder || ''));
+      el('dropTarget').textContent = (uploadBusy() ? 'Sent after the upload in progress, into /' : 'Uploading into /')
+        + (current || (listing.folder || ''));
       el('dropOverlay').hidden = false;
     }
   }
@@ -3595,8 +3914,10 @@ addEventListener('keydown', event => {
     }
     const focused = document.activeElement?.tagName;
     const inField = focused === 'INPUT' || focused === 'TEXTAREA' || focused === 'SELECT';
-    if (!inField && event.key === 'ArrowLeft') { event.preventDefault(); stepPreview(-1); return; }
-    if (!inField && event.key === 'ArrowRight') { event.preventDefault(); stepPreview(1); return; }
+    // A player's own controls seek with the arrows.
+    const onMedia = focused === 'AUDIO' || focused === 'VIDEO';
+    if (!inField && !onMedia && event.key === 'ArrowLeft') { event.preventDefault(); stepPreview(-1); return; }
+    if (!inField && !onMedia && event.key === 'ArrowRight') { event.preventDefault(); stepPreview(1); return; }
     if (!inField && (event.key === 'r' || event.key === 'R')) {
       const rb = el('previewBody')?.querySelector('[data-rotate-btn]');
       if (rb) { event.preventDefault(); rb.click(); return; }
@@ -3638,10 +3959,11 @@ addEventListener('keydown', event => {
     const items = Array.from(el('rows')?.querySelectorAll('.item') || []);
     const node = items[kbIdx];
     const activeEl = document.activeElement;
-    if (node && (activeEl === document.body || node.contains(activeEl))) {
+    // On another button of the row (ZIP, Download), Enter is that button's.
+    const row = node?.querySelector('.row');
+    if (node && (activeEl === document.body || activeEl === node || activeEl === row)) {
       event.preventDefault();
-      if (node.dataset.dir === '1') node.querySelector('.row')?.click();
-      else node.querySelector('.row')?.click();
+      row?.click();
     }
   } else if (event.key === '?' && !typing) {
     event.preventDefault();
@@ -3668,7 +3990,8 @@ if (el('helpBtn') && el('helpModal')) {
 const IDLE_MS = 30 * 60 * 1000;
 let idleTimer = null, lastActivity = Date.now();
 function isSessionBusy() {
-  if (activeXhrs.size > 0 || resolvingConflict || bulkResolving) return true;
+  // Checking a big file sends nothing yet, and what waits is not sent at all.
+  if (activeXhrs.size > 0 || uploadBusy() || uploadQueue.length) return true;
   const mini = el('miniAudio');
   if (mini && !mini.paused && !mini.ended) return true;
   const media = el('previewBody')?.querySelector('audio,video');
@@ -3696,6 +4019,9 @@ function bumpIdle() {
   if (key) idleTimer = setTimeout(lockIfIdle, IDLE_MS);
 }
 for (const ev of ['pointerdown', 'keydown']) addEventListener(ev, bumpIdle, {passive: true});
+// Reading by scrolling counts too, checked a few times a minute at most.
+const bumpIdleSoftly = () => { if (Date.now() - lastActivity > 15000) bumpIdle(); };
+for (const ev of ['wheel', 'scroll', 'touchmove']) addEventListener(ev, bumpIdleSoftly, {passive: true, capture: true});
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     if (!lockIfIdle() && dirtyWhileHidden && key) {
@@ -3705,4 +4031,4 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-if (key) { bumpIdle(); load(folderFromAddress()); }
+if (key) { bumpIdle(); load(folderFromAddress(), false, viewFromAddress()); }
