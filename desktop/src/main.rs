@@ -5572,8 +5572,16 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    /// Tests run in parallel, and each of these tries the one usual port: they
+    /// take turns. Keep the guard first, so it outlives the share and the port.
+    fn share_port_turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // A failed test must not fail the others as well.
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
     #[test]
     fn a_kept_share_does_not_move_off_its_port() {
+        let _turn = share_port_turn();
         let scratch =
             Scratch(std::env::temp_dir().join(format!("jalantol-keep-{}", std::process::id())));
         std::fs::create_dir_all(&scratch.0).unwrap();
@@ -5596,6 +5604,7 @@ mod tests {
     }
     #[test]
     fn a_desktop_share_starts_locks_and_stops() {
+        let _turn = share_port_turn();
         let Some(agent) = built_agent() else {
             eprintln!("skipped: build jalantol first");
             return;
@@ -5659,6 +5668,7 @@ mod tests {
     /// cannot accept, an unlocked one can, and the file arrives.
     #[test]
     fn an_inbox_takes_files_only_after_the_owner_accepts() {
+        let _turn = share_port_turn();
         let Some(agent) = built_agent() else {
             eprintln!("skipped: build jalantol first");
             return;
