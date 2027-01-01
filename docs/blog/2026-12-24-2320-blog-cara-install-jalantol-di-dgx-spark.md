@@ -2,8 +2,8 @@
 title: "Panduan Install Jalantol di DGX Spark (Ubuntu ARM64), dari Unduh sampai Aplikasi Desktop"
 date: 2026-12-24 23:20
 author: Tim pengembang Jalantol
-version: Jalantol 0.8.6 (catatan build dari source berlaku juga untuk 0.8.5+)
-tags: [tutorial, dgx-spark, linux, ubuntu, arm64, instalasi, tailscale, google-drive]
+version: Jalantol 0.8.7 (catatan build dari source berlaku juga untuk 0.8.5+)
+tags: [tutorial, dgx-spark, linux, ubuntu, arm64, instalasi, tailscale, google-drive, baper]
 ---
 
 # Panduan Install Jalantol di DGX Spark (Ubuntu ARM64), dari Unduh sampai Aplikasi Desktop
@@ -13,6 +13,8 @@ Halo teman-teman komunitas! 👋
 Di [panduan install Windows](2026-12-24-1506-blog-cara-install-jalantol-di-windows.md) kita memasang Jalantol di PC. Sekarang giliran **DGX Spark**. Pertanyaan yang sering muncul: *"Spark itu ARM64. Bisa dipakai nggak? Ada aplikasi desktopnya?"*
 
 Jawabannya bisa, dan ada. Hanya jalurnya dua, jadi saya jelaskan keduanya di artikel ini. Unduh, verifikasi, share, sync, dan build dari source sudah dicoba di DGX Spark sungguhan dengan Ubuntu 24.04. Langkah yang butuh `sudo`, service systemd, dan login Google headless mengikuti dokumentasi proyek.
+
+> 🔄 **Diperbarui 27 Desember 2026 untuk Jalantol 0.8.7.** Versi, tautan unduhan, dan checksum sudah diganti ke 0.8.7. Baru di artikel ini: halaman share 0.8.7 (filter kategori, **Grid**, **Preview**), opsi `serve --qr/--for/--once/--drop-only`, pemeriksaan dengan `doctor` dan `ping` ([9.1](#91-periksa-dulu-dengan-doctor-dan-ping)), dan satu bagian baru tentang **[memakai Jalantol bersama Baper di Spark](#10-pakai-bersama-baper-di-spark)**.
 
 ---
 
@@ -27,6 +29,7 @@ Jawabannya bisa, dan ada. Hanya jalurnya dua, jadi saya jelaskan keduanya di art
 7. [Backup ke Google Drive](#7-backup-ke-google-drive)
 8. [Update dan uninstall](#8-update-dan-uninstall)
 9. [Troubleshooting](#9-troubleshooting)
+10. [Pakai bersama Baper di Spark](#10-pakai-bersama-baper-di-spark)
 
 ---
 
@@ -44,7 +47,7 @@ Jawabannya bisa, dan ada. Hanya jalurnya dua, jadi saya jelaskan keduanya di art
 ```mermaid
 flowchart TD
     Q{"Mau pakai rilis stabil<br/>atau coba source terbaru?"}
-    Q -- "Rilis stabil (disarankan)" --> A["Jalur A<br/>unduh Jalantol-0.8.6-linux-arm64.tar.gz"]
+    Q -- "Rilis stabil (disarankan)" --> A["Jalur A<br/>unduh Jalantol-0.8.7-linux-arm64.tar.gz"]
     Q -- "Fitur terbaru / kontribusi" --> B["Jalur B<br/>cargo build dari source"]
     A --> C["jalantol (SSH / systemd / sync / drive)"]
     A --> D["jalantol-desktop (jika pakai monitor)"]
@@ -84,7 +87,7 @@ Unduh arsip ARM64 beserta file `.sha256`-nya dari [halaman rilis](https://github
 
 ```bash
 cd ~/Downloads
-U=https://github.com/gungunfebrianza/jalantol/releases/download/v0.8.6/Jalantol-0.8.6-linux-arm64.tar.gz
+U=https://github.com/gungunfebrianza/jalantol/releases/download/v0.8.7/Jalantol-0.8.7-linux-arm64.tar.gz
 curl -LO "$U"
 curl -LO "$U.sha256"
 ```
@@ -92,15 +95,17 @@ curl -LO "$U.sha256"
 Periksa dulu, baru ekstrak:
 
 ```bash
-sha256sum -c Jalantol-0.8.6-linux-arm64.tar.gz.sha256
-tar -xzf Jalantol-0.8.6-linux-arm64.tar.gz
-cd Jalantol-0.8.6-linux-arm64
+sha256sum -c Jalantol-0.8.7-linux-arm64.tar.gz.sha256
+tar -xzf Jalantol-0.8.7-linux-arm64.tar.gz
+cd Jalantol-0.8.7-linux-arm64
 ./jalantol --version
 ```
 
 ![Terminal: sha256sum menjawab OK, arsip diekstrak berisi Guide, jalantol, org.jalantol.policy, START-HERE.txt, lalu jalantol 0.8.1](images/2026-12-24-install-jalantol-di-dgx-spark/02-unduh-dan-ekstrak.png)
 
-*`OK` berarti file utuh. Di rilis 0.8.6 isi arsipnya juga sudah menyertakan `jalantol-desktop`. Kalau muncul `FAILED`, hapus dan unduh ulang. Tidak perlu `chmod`, karena `.tar.gz` menyimpan izin eksekusi.*
+*`OK` berarti file utuh. Gambar ini diambil dengan rilis 0.8.1 di Spark sungguhan, jadi tertulis `jalantol 0.8.1` dan arsipnya belum berisi `jalantol-desktop`; di 0.8.7 isinya sudah menyertakan `jalantol-desktop`, dan `--version` menampilkan `jalantol 0.8.7`. Kalau muncul `FAILED`, hapus dan unduh ulang. Tidak perlu `chmod`, karena `.tar.gz` menyimpan izin eksekusi.*
+
+Untuk 0.8.7, isi file `.sha256` untuk arsip `linux-arm64` adalah `c2a69516665a3cbefdbaec8a7ae7bec4daa2b945fb4b5d5d79b0d6a0d15c4d4b`. Kalau `sha256sum -c` menjawab `OK`, unduhanmu cocok dengan angka itu.
 
 Supaya bisa dipanggil dari folder mana saja (taruh keduanya di folder yang sama kalau memakai aplikasi desktop):
 
@@ -139,7 +144,26 @@ Buka alamat itu di browser perangkat lain yang satu tailnet, lalu tempel key-nya
 
 ![Halaman browser menampilkan folder checkpoints, logs, samples, config.yaml, dan README.txt](images/2026-12-24-install-jalantol-di-dgx-spark/08-browser-file.png)
 
-*Tidak perlu memasang apa pun di perangkat yang mengakses.*
+*Tidak perlu memasang apa pun di perangkat yang mengakses. Dua gambar di atas diambil dari Spark dengan rilis lama; tampilan di 0.8.7 sedikit lebih kaya, seperti di bawah ini.*
+
+![Halaman share 0.8.7 untuk folder hasil-spark: filter kategori All, Docs, Other, tombol Grid, tombol ZIP di setiap folder, dan tombol Preview di setiap file](images/2026-12-24-install-jalantol-di-dgx-spark/11-browser-file-terbaru.png)
+
+*Halaman share di 0.8.7 (diambil dengan share demo dan alamat contoh). Perhatikan **filter kategori** (All, Docs, Other) di atas daftar, tombol **Grid** untuk tampilan thumbnail, tombol **ZIP** di setiap folder, dan tombol **Preview** di setiap file yang bisa dilihat langsung (gambar, PDF, teks, audio, video). Kalau Spark kamu membagikan folder dengan banyak gambar sampel, **Grid** dan **Preview** menghemat banyak unduhan.*
+
+Beberapa opsi `serve` yang berguna di Spark, terutama lewat SSH:
+
+| Opsi | Gunanya |
+| --- | --- |
+| `--qr` | Mencetak kode QR alamat share di terminal. Pas lewat SSH: pindai dengan HP dan alamatnya langsung terbuka. |
+| `--for 2h` | Share berhenti sendiri setelah 2 jam, jadi tidak ada share yang terlupa menyala. |
+| `--once` | Share berhenti sendiri setelah **satu** unduhan selesai. |
+| `--drop-only` | Kotak surat untuk menerima file (butuh mode tulis): file yang sudah ada disembunyikan dan unduhan diblokir. |
+
+Contoh berbagi satu hasil evaluasi ke satu orang, lalu mati sendiri:
+
+```bash
+jalantol serve ~/hasil-training/laporan --tailscale --once --for 1h --qr
+```
 
 Kalau perangkat lain juga punya Jalantol, lebih enak pakai `ls` dan `sync`:
 
@@ -166,7 +190,7 @@ source ~/.cargo/env
 ```bash
 git clone https://github.com/gungunfebrianza/jalantol
 cd jalantol
-git checkout v0.8.6
+git checkout v0.8.7
 cargo build --release --locked --features tray
 cargo build --release --locked --manifest-path desktop/Cargo.toml
 cp desktop/target/release/jalantol-desktop desktop/org.jalantol.policy target/release/
@@ -174,7 +198,7 @@ cp desktop/target/release/jalantol-desktop desktop/org.jalantol.policy target/re
 
 ![Terminal: git describe v0.8.2, cargo build selesai, jalantol 0.8.2](images/2026-12-24-install-jalantol-di-dgx-spark/06-build-dari-source.png)
 
-*Waktu di screenshot adalah build ulang. Build pertama jauh lebih lama karena semua dependensi dikompilasi.*
+*Gambar ini diambil saat membangun tag v0.8.2, dan waktunya adalah build ulang. Build pertama jauh lebih lama karena semua dependensi (termasuk SQLCipher dan OpenSSL untuk fitur Drive) dikompilasi. Dengan `git checkout v0.8.7` perintahnya sama, hanya `jalantol --version` yang menampilkan `jalantol 0.8.7`.*
 
 > ⚠️ `jalantol` dan `jalantol-desktop` **harus berada di folder yang sama**. Itulah fungsi baris `cp` terakhir.
 
@@ -204,7 +228,7 @@ Ikon tray butuh dukungan AppIndicator di GNOME. Ubuntu desktop sudah menyertakan
 
 Untuk Spark yang jarang disentuh, jalankan share sebagai *systemd user service* dengan key tetap.
 
-🆕 Sejak 0.8.5–0.8.6, cukup satu perintah. Key dicetak sekali, `jalantol service status` menampilkan status systemd beserta pengecekan live port (`Listening: yes/no`), dan `jalantol service list` menampilkan semua share service yang terpasang di Spark:
+🆕 Sejak 0.8.5, cukup satu perintah. Key dicetak sekali. Sejak 0.8.7, `jalantol service status` menampilkan status systemd beserta pengecekan live port (`Listening: yes/no`), dan `jalantol service list` menampilkan semua share service yang terpasang di Spark:
 
 ```bash
 jalantol service install ~/hasil-training
@@ -334,6 +358,19 @@ Data Drive lokal ada di `~/.local/share/.jalantol`. Hapus hanya kalau kamu yakin
 | Perangkat lain tidak bisa membuka alamatnya | Pastikan memakai `--tailscale`. Kalau `ufw` aktif: `sudo ufw allow in on tailscale0 to any port 7433 proto tcp`. |
 | `401 Unauthorized` | Key lama. Setiap share baru punya key baru, kecuali memakai key tetap seperti di bagian 6. |
 | Aplikasi desktop tidak muncul lewat SSH | Butuh sesi desktop. Pakai `jalantol` di terminal saja. |
+| Tidak jelas bagian mana yang salah (Tailscale, port, key, service) | Jalankan `jalantol doctor` ([9.1](#91-periksa-dulu-dengan-doctor-dan-ping)). |
+| Baper tidak menemukan Jalantol atau bilang *Install Jalantol next to Baper or in your Cargo bin folder* | Taruh `jalantol` di samping Baper, di `~/.cargo/bin`, atau di `~/.local/bin`, lalu cek `jalantol drive companion` ([10.2](#102-backup-catatan-baper-ke-google-drive-dari-spark)). |
+
+### 9.1 Periksa dulu dengan `doctor` dan `ping`
+
+Sebelum menebak-nebak, jalankan dua perintah ini di Spark:
+
+```bash
+jalantol doctor            # Tailscale, port 7433, key tersimpan, service, dan jadwal
+jalantol ping 100.64.0.11  # latensi dan kecepatan ke share lain (ditandai kalau lewat relay lambat)
+```
+
+`doctor` juga memperingatkan kalau `jalantol` masih berada di folder unduhan (yang akan menghilang kalau folder itu dibersihkan) atau belum ada di PATH. `jalantol devices --scan` menandai perangkat di tailnet yang sedang menjalankan share Jalantol.
 
 ---
 
@@ -341,4 +378,51 @@ Sekarang Spark kamu sudah bisa berbagi hasil training ke perangkat mana pun di t
 
 ---
 
-*Diperbarui untuk Jalantol 0.8.6 (sejak 0.8.5 arsip rilis `linux-arm64` sudah menyertakan `jalantol-desktop`). Screenshot awal diambil di DGX Spark menggunakan arsip 0.8.1 dan source 0.8.2; alur perintah dan tampilannya tetap konsisten di 0.8.6. Share dan sync demo dijalankan dari Spark ke dirinya sendiri lewat `127.0.0.1`, dengan data acak; alamat, folder, dan key di screenshot terminal diganti dengan contoh. Karena lewat loopback, angka kecepatan transfer **bukan** kecepatan jaringan. Screenshot browser masih menampilkan `127.0.0.1`. Screenshot desktop diambil di layar virtual dengan profil kosong. Perintah yang memerlukan `sudo`, pemasangan paket, service systemd, dan login Google headless mengikuti dokumentasi proyek.*
+## 10. Pakai bersama Baper di Spark
+
+**Baper** adalah editor catatan Markdown dengan *live preview* (rumus, plot, diagram, flashcard, bantuan AI) buatan pengembang yang sama dengan Jalantol, dan Spark adalah tempat yang masuk akal untuk menaruh catatan eksperimen di samping hasil training. Ada tiga cara dua aplikasi ini bersentuhan di Spark, dan masing-masing berbeda tujuannya.
+
+![Alur snapshot Baper: catatan diubah Baper menjadi snapshot terenkripsi, Jalantol mengirimnya ke Google Drive, dan panah biru membawanya kembali ke folder baru](images/2026-12-24-install-jalantol-di-dgx-spark/baper-vis-jalantol-route.svg)
+
+*Alur Baper dan Jalantol (gambar dari dokumentasi Baper).*
+
+### 10.1 Menjalankan Baper di Spark
+
+Baper dibangun dengan Rust dan Tauri 2 dan bisa dibangun dari source di Debian atau Ubuntu **x64 maupun ARM64** (daftar paket dan langkahnya ada di README Baper; cek halaman rilis Baper untuk installer yang tersedia). Satu hal khusus untuk GPU NVIDIA, termasuk DGX Spark: renderer DMA-BUF milik WebKitGTK tidak bisa mengalokasikan buffer, sehingga jendela kosong. Baper mendeteksi driver NVIDIA (`/proc/driver/nvidia`) dan mengatur `WEBKIT_DISABLE_DMABUF_RENDERER=1` sendiri, dan tampilan tetap dipercepat GPU. Nilai yang kamu atur sendiri dihormati. Masalah dan solusinya sama dengan yang ada di bagian 5.3 untuk aplikasi desktop Jalantol.
+
+Dengan Baper di Spark kamu bisa menulis catatan eksperimen tepat di samping `~/hasil-training`. Untuk mengedit **satu catatan bersama** dari laptop, ada **Live Share** di Baper (**File → Live Share → Share Live…**): catatannya langsung mengalir dari Baper di Spark ke Baper di laptop, terenkripsi, tanpa server, lewat jaringan yang sama atau **Tailscale** yang sudah kamu pasang di bagian 2.
+
+### 10.2 Backup catatan Baper ke Google Drive dari Spark
+
+Baper membuat snapshot terenkripsi, Jalantol menjadi kurir ke Google Drive. Di Spark yang punya layar dan sesi desktop, caranya sama dengan [Bagian 15 panduan Windows](2026-12-24-1506-blog-cara-install-jalantol-di-windows.md#15-jalantol-dan-baper-di-windows): di Baper pilih **Project → Backup & Sync → Backup & Sync Center… → Protection settings**, buat kunci recovery Baper dan simpan **di luar Spark**, pilih **Jalantol source folder** (misalnya `~/BaperHandoff`), lalu **Set up Google Drive → Enable Drive backup**.
+
+Supaya Baper menemukan `jalantol`, taruh di salah satu lokasi yang dicarinya: di samping program Baper, `~/.cargo/bin` (hasil `cargo install --path . --locked`), atau `~/.local/bin`. Periksa dulu apakah Jalantol cocok dengan Baper:
+
+```bash
+jalantol drive companion
+# {"bridge":2,"locked":false,"managed":false,"release":"0.8.7","saved":true}
+```
+
+Angka `bridge` harus `2` (Jalantol 0.7.0 ke atas). Kalau ada salinan `jalantol` di dua tempat (misalnya `/usr/local/bin` untuk service dan `~/.local/bin` untuk Baper), pastikan **versinya sama**.
+
+Untuk Spark yang headless, atur agent sendiri seperti di bagian 7 (dengan `JALANTOL_VAULT_KEY`), dengan folder handoff sebagai sumbernya:
+
+```bash
+jalantol drive run ~/BaperHandoff --device spark --restore-dir ~/Recovered
+```
+
+Aturannya sama seperti di Windows: folder handoff dikelola Baper (jangan diedit atau dijadikan tujuan `sync`), kunci recovery Baper **tidak pernah** diberikan ke Jalantol, dan satu folder handoff hanya boleh dipantau oleh satu agent Jalantol.
+
+### 10.3 Spark sebagai salinan kedua ("DGX copy")
+
+Di **Protection settings**, Baper punya tujuan kedua bernama **Mounted DGX folder**. Ini sering disalahpahami, jadi perhatikan tiga hal:
+
+1. Baper menulis ke **folder yang sudah tersambung lewat sistem operasi** (SMB, NFS, atau SSHFS, lewat jaringan rumah atau Tailscale), lalu membaca ulang isinya untuk memverifikasi. Ia memerlukan folder pribadi yang bisa ditulis.
+2. **Share Jalantol bukan drive yang di-mount.** `jalantol serve` hanya menyediakan akses browser dan terminal; ia tidak membuat drive di File Explorer atau Finder. Jadi untuk tujuan ini kamu tetap memakai mekanisme mount biasa, dan Jalantol tidak diperlukan di jalur itu.
+3. Kalau mount terputus, snapshot lokal tetap lengkap dan salinan DGX menunggu. Sambungkan ulang, dan pemeriksaan kesehatan Baper berikutnya mencoba menyalin lagi.
+
+Satu tip yang menyambungkan keduanya: snapshot Baper terenkripsi, jadi menaruhnya di folder biasa di Spark aman dari sisi isi. Tetapi **jangan** membagikan folder tujuan itu dengan `serve --write` ke banyak orang; siapa pun yang memegang key share tulis bisa menimpa file di dalamnya. Pakai folder khusus, dan jangan campur dengan folder hasil training.
+
+---
+
+*Diperbarui untuk Jalantol 0.8.7 (sejak 0.8.5 arsip rilis `linux-arm64` sudah menyertakan `jalantol-desktop`). Screenshot awal diambil di DGX Spark menggunakan arsip 0.8.1 dan source 0.8.2; alur perintah dan tampilan terminalnya tetap konsisten di 0.8.7. Screenshot `11` (halaman share 0.8.7) diambil dengan `scripts/docs/web-share-shots.cjs` dari rilis 0.8.7 di PC, dengan folder demo dan alamat contoh `100.64.0.10`; gambar `baper-` berasal dari dokumentasi Baper. Share dan sync demo dijalankan dari Spark ke dirinya sendiri lewat `127.0.0.1`, dengan data acak; alamat, folder, dan key di screenshot terminal diganti dengan contoh. Karena lewat loopback, angka kecepatan transfer **bukan** kecepatan jaringan. Screenshot browser masih menampilkan `127.0.0.1`. Screenshot desktop diambil di layar virtual dengan profil kosong. Perintah yang memerlukan `sudo`, pemasangan paket, service systemd, dan login Google headless mengikuti dokumentasi proyek.*

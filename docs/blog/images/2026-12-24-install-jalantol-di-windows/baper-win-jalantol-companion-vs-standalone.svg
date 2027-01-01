@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 470" width="1080" height="470" role="img" aria-labelledby="title desc">
+  <title id="title">Two ways to run Jalantol with Baper on Windows: Companion Mode vs Standalone Desktop</title>
+  <desc id="desc">Comparison of the two Windows operating modes. Route A is Guided Companion Mode: drop jalantol.exe in %LOCALAPPDATA%\Programs\Jalantol, click Set up Google Drive in Baper, and Baper spawns jalantol.exe silently with CREATE_NO_WINDOW and --port 0 --companion. Route B is Standalone Jalantol Desktop: run jalantol-desktop.exe in the Windows system tray with Start with Windows enabled so Drive receipts keep refreshing even when Baper is closed. Both connect over the identical 127.0.0.1 loopback bridge (bridge revision 2) with Bearer secret and x-baper-grant.</desc>
+  <defs>
+    <marker id="arrA" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#087559"/></marker>
+    <marker id="arrB" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#2857ad"/></marker>
+    <style>
+      text{font-family:Segoe UI,Arial,sans-serif;fill:#153745}
+      .lead{font-size:15px;letter-spacing:2px;font-weight:700;fill:#087559}
+      .head{font-size:19px;font-weight:700}
+      .body{font-size:14.5px}
+      .small{font-size:13px;fill:#41606b}
+      .mono{font-family:Consolas,Menlo,monospace;font-size:12.5px;fill:#153745}
+      .pill{font-size:12px;font-weight:700;fill:#fff}
+    </style>
+  </defs>
+
+  <rect width="1080" height="470" rx="22" fill="#f6f8f5"/>
+  <text class="lead" x="32" y="40">TWO WAYS TO RUN ON WINDOWS · SAME SECURE LOOPBACK BRIDGE</text>
+
+  <!-- Route A: Guided Companion Mode -->
+  <rect x="28" y="60" width="500" height="248" rx="18" fill="#e3f6ec" stroke="#acd9c9" stroke-width="2"/>
+  <rect x="48" y="76" width="176" height="24" rx="12" fill="#087559"/><text class="pill" x="62" y="92">ROUTE A · EASIEST</text>
+  <text class="head" x="48" y="126">Guided Companion Mode</text>
+  <text class="small" x="48" y="148">Best for beginners who want one-click setup inside Baper</text>
+  <text class="body" x="48" y="180">1. Put jalantol.exe in %LOCALAPPDATA%\Programs\Jalantol</text>
+  <text class="body" x="48" y="204">2. Open Baper → Protection settings → Set up Google Drive</text>
+  <text class="body" x="48" y="228">3. Baper spawns jalantol.exe hidden (no console window)</text>
+  <text class="mono" x="48" y="260">jalantol drive run &lt;dir&gt; --port 0 --companion</text>
+  <text class="small" x="48" y="288">Baper auto-starts it when you open the project</text>
+
+  <!-- Route B: Standalone Jalantol Desktop -->
+  <rect x="552" y="60" width="500" height="248" rx="18" fill="#edf2ff" stroke="#b9ccef" stroke-width="2"/>
+  <rect x="572" y="76" width="212" height="24" rx="12" fill="#2857ad"/><text class="pill" x="586" y="92">ROUTE B · ALWAYS-ON TRAY</text>
+  <text class="head" x="572" y="126">Standalone Jalantol Desktop</text>
+  <text class="small" x="572" y="148">Best if you want background uploads &amp; visual dashboard</text>
+  <text class="body" x="572" y="180">1. Extract jalantol-desktop.exe beside jalantol.exe</text>
+  <text class="body" x="572" y="204">2. Connect Google Drive, pick D:\BaperHandoff &amp; D:\Recovered</text>
+  <text class="body" x="572" y="228">3. Enable Start with Windows + leave running in system tray</text>
+  <text class="mono" x="572" y="260">Tray app keeps Drive receipts fresh every few min</text>
+  <text class="small" x="572" y="288">Uploads finish even after you close Baper</text>
+
+  <!-- Converging arrows -->
+  <path d="M278 308 V344" fill="none" stroke="#087559" stroke-width="3" marker-end="url(#arrA)"/>
+  <path d="M802 308 V344" fill="none" stroke="#2857ad" stroke-width="3" marker-end="url(#arrB)"/>
+
+  <!-- Shared Loopback Bridge -->
+  <rect x="28" y="354" width="1024" height="92" rx="16" fill="#fff" stroke="#efb98f" stroke-width="2"/>
+  <text class="head" x="50" y="386">Shared Localhost Bridge (127.0.0.1:&lt;port&gt; · Bridge Revision 2)</text>
+  <text class="body" x="50" y="412">• Baper reads baper-agent.json, checks SHA-256 instance proof on /api/v1/health (no proxy, no redirects)</text>
+  <text class="mono" x="50" y="434">Authorization: Bearer &lt;64-hex secret&gt;  +  x-baper-grant: &lt;per-project keyring token&gt;</text>
+</svg>

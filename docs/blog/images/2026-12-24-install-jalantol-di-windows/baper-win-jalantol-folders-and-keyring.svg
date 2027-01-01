@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 560" width="1080" height="560" role="img" aria-labelledby="title desc">
+  <title id="title">Windows Folder and Credential Manager Map for Baper and Jalantol</title>
+  <desc id="desc">Exact Windows filesystem and Credential Manager layout connecting Baper and Jalantol. Top row shows the three separate user folders that must never overlap: your working project folder, the dedicated encrypted Jalantol handoff folder, and the safe restore destination folder. Middle row shows where Windows installs both apps and stores their local configuration, discovery records, and Drive confirmation receipts under AppData. Bottom row shows Windows Credential Manager keeping the Baper snapshot recovery key and per-project Jalantol grant separate from project files.</desc>
+  <defs>
+    <marker id="gArr" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#087559"/></marker>
+    <marker id="oArr" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#c2541c"/></marker>
+    <marker id="bArr" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#2857ad"/></marker>
+    <style>
+      text{font-family:Segoe UI,Arial,sans-serif;fill:#153745}
+      .lead{font-size:15px;letter-spacing:2px;font-weight:700;fill:#087559}
+      .head{font-size:18px;font-weight:700}
+      .body{font-size:14px}
+      .small{font-size:13px;fill:#41606b}
+      .mono{font-family:Consolas,Menlo,monospace;font-size:12.5px;fill:#153745}
+      .badge{font-size:12px;font-weight:700;fill:#fff}
+    </style>
+  </defs>
+
+  <rect width="1080" height="560" rx="22" fill="#f6f8f5"/>
+  <text class="lead" x="32" y="40">WINDOWS FILESYSTEM &amp; CREDENTIAL MANAGER MAP · KEEP THESE THREE FOLDERS SEPARATE</text>
+
+  <!-- Row 1: The 3 User Folders (Never Overlap!) -->
+  <rect x="28" y="58" width="320" height="148" rx="16" fill="#e3f6ec" stroke="#acd9c9" stroke-width="2"/>
+  <rect x="44" y="72" width="110" height="22" rx="11" fill="#087559"/><text class="badge" x="55" y="87">1. PROJECT</text>
+  <text class="head" x="164" y="89">Your Notes</text>
+  <text class="mono" x="44" y="120">D:\MyNotes\</text>
+  <text class="body" x="44" y="146">• Plain Markdown, Coret, PDFs</text>
+  <text class="body" x="44" y="168">• Never put recovery keys here</text>
+  <text class="small" x="44" y="191">Read-only source for snapshots</text>
+
+  <rect x="380" y="58" width="320" height="148" rx="16" fill="#fff1e6" stroke="#efb98f" stroke-width="2"/>
+  <rect x="396" y="72" width="118" height="22" rx="11" fill="#c2541c"/><text class="badge" x="407" y="87">2. HANDOFF</text>
+  <text class="head" x="524" y="89">Shared Bridge</text>
+  <text class="mono" x="396" y="120">D:\BaperHandoff\Baper-…\</text>
+  <text class="body" x="396" y="146">• Encrypted .bapsnap manifests</text>
+  <text class="body" x="396" y="168">• Encrypted objects/ab/*.bin</text>
+  <text class="small" x="396" y="191">Both apps point to D:\BaperHandoff</text>
+
+  <rect x="732" y="58" width="320" height="148" rx="16" fill="#edf2ff" stroke="#b9ccef" stroke-width="2"/>
+  <rect x="748" y="72" width="116" height="22" rx="11" fill="#2857ad"/><text class="badge" x="759" y="87">3. RESTORE</text>
+  <text class="head" x="874" y="89">Safe Landing</text>
+  <text class="mono" x="748" y="120">D:\Recovered\</text>
+  <text class="body" x="748" y="146">• Side-by-side restored copies</text>
+  <text class="body" x="748" y="168">• Never overwrites D:\MyNotes</text>
+  <text class="small" x="748" y="191">Compare old vs new safely</text>
+
+  <!-- Row 1 Arrows -->
+  <path d="M348 132 H372" fill="none" stroke="#087559" stroke-width="3" marker-end="url(#gArr)"/>
+  <path d="M700 132 H724" fill="none" stroke="#2857ad" stroke-width="3" stroke-dasharray="6 4" marker-end="url(#bArr)"/>
+
+  <!-- Row 2: Windows AppData & Programs -->
+  <rect x="28" y="232" width="500" height="170" rx="16" fill="#fff" stroke="#acd9c9" stroke-width="2"/>
+  <text class="head" x="48" y="264">Baper on Windows (AppData &amp; Local Store)</text>
+  <text class="mono" x="48" y="294">%LOCALAPPDATA%\Baper\baper.exe</text>
+  <text class="small" x="48" y="314">Installed Baper desktop executable</text>
+  <text class="mono" x="48" y="340">%APPDATA%\baper\Baper\data\protection\&lt;id&gt;.json</text>
+  <text class="small" x="48" y="360">Device-local config (drive folder, last snapshot, health state)</text>
+  <text class="mono" x="48" y="386">%LOCALAPPDATA%\app.baper.editor\logs\baper.log</text>
+
+  <rect x="552" y="232" width="500" height="170" rx="16" fill="#fff" stroke="#efb98f" stroke-width="2"/>
+  <text class="head" x="572" y="264">Jalantol on Windows (Programs &amp; Drive State)</text>
+  <text class="mono" x="572" y="294">%LOCALAPPDATA%\Programs\Jalantol\jalantol.exe</text>
+  <text class="small" x="572" y="314">Auto-discovered by Baper (beside jalantol-desktop.exe)</text>
+  <text class="mono" x="572" y="340">%LOCALAPPDATA%\.jalantol\Drive\&lt;dev&gt;\baper-agent.json</text>
+  <text class="small" x="572" y="360">Live loopback port + 64-hex instance secret (private to Rust)</text>
+  <text class="mono" x="572" y="386">%LOCALAPPDATA%\.jalantol\Drive\&lt;dev&gt;\baper\Baper-….json</text>
+
+  <!-- Loopback bridge arrow between Baper and Jalantol -->
+  <path d="M528 316 H544" fill="none" stroke="#c2541c" stroke-width="3" marker-end="url(#oArr)"/>
+
+  <!-- Row 3: Windows Credential Manager -->
+  <rect x="28" y="424" width="1024" height="112" rx="16" fill="#f5edff" stroke="#cdb6f0" stroke-width="2"/>
+  <text class="head" x="48" y="456">Windows Credential Manager (OS Keyring — never written to Markdown or Drive)</text>
+  <text class="mono" x="48" y="486">app.baper.snapshot / &lt;account&gt;</text>
+  <text class="body" x="350" y="486">→ Your Baper snapshot encryption key (XChaCha20-Poly1305)</text>
+  <text class="mono" x="48" y="514">app.baper.jalantol / &lt;account&gt;</text>
+  <text class="body" x="350" y="514">→ Per-project x-baper-grant token issued on Pair &amp; Watch</text>
+</svg>

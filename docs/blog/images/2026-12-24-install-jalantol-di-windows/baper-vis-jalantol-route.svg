@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 436" width="1080" height="436" role="img" aria-labelledby="title desc">
+  <title id="title">The round trip of a pancake recipe</title>
+  <desc id="desc">Baper saves an encrypted snapshot and stages a copy in BaperHandoff. Jalantol uploads it to Google Drive. For recovery, Jalantol downloads the chosen copy, then Baper verifies it and rebuilds the note in a separate folder.</desc>
+  <defs>
+    <marker id="out" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#087559"/></marker>
+    <marker id="back" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#2857ad"/></marker>
+    <g id="pancakes" stroke="#8e5019" stroke-width="2">
+      <ellipse cx="0" cy="12" rx="27" ry="8" fill="#e59943"/>
+      <ellipse cx="0" cy="5" rx="27" ry="8" fill="#ffcf75"/>
+      <ellipse cx="0" cy="-2" rx="27" ry="8" fill="#f0ad4d"/>
+      <ellipse cx="0" cy="-9" rx="27" ry="8" fill="#ffdf96"/>
+      <path d="M-8-10 2-14 12-9 2-5Z" fill="#fff6c8"/>
+    </g>
+    <style>
+      text{font-family:Segoe UI,Arial,sans-serif;fill:#153745}
+      .lead{font-size:18px;letter-spacing:2px;font-weight:700;fill:#087559}
+      .head{font-size:25px;font-weight:700}
+      .body{font-size:19px}
+      .home{fill:#2857ad}
+    </style>
+  </defs>
+  <rect width="1080" height="436" rx="24" fill="#f6f8f5"/>
+  <text class="lead" x="36" y="46">01   SAVE A COPY</text>
+  <text class="lead home" x="36" y="261">02   BRING IT BACK</text>
+  <g fill="#fff" stroke-width="2">
+    <rect x="36" y="66" width="278" height="126" rx="16" fill="#fff3d9" stroke="#efcc87"/>
+    <rect x="377" y="66" width="317" height="126" rx="16" fill="#e3f6ec" stroke="#acd9c9"/>
+    <rect x="757" y="66" width="287" height="126" rx="16" fill="#e3f6ec" stroke="#acd9c9"/>
+    <rect x="757" y="280" width="287" height="126" rx="16" fill="#edf2ff" stroke="#b9ccef"/>
+    <rect x="377" y="280" width="317" height="126" rx="16" fill="#edf2ff" stroke="#b9ccef"/>
+    <rect x="36" y="280" width="278" height="126" rx="16" fill="#fff3d9" stroke="#efcc87"/>
+  </g>
+  <g stroke-width="3" fill="none">
+    <path d="M702 129H747" stroke="#087559" marker-end="url(#out)"/>
+    <path d="M322 129H367" stroke="#087559" marker-end="url(#out)"/>
+    <path d="M900 201V270" stroke="#087559" marker-end="url(#out)"/>
+    <path d="M749 343H704" stroke="#2857ad" marker-end="url(#back)"/>
+    <path d="M369 343H324" stroke="#2857ad" marker-end="url(#back)"/>
+  </g>
+  <use href="#pancakes" x="268" y="103"/>
+  <use href="#pancakes" x="268" y="317"/>
+  <g class="head">
+    <text x="56" y="111">Pancakes.md</text>
+    <text x="398" y="111">Baper</text>
+    <text x="778" y="111">Jalantol</text>
+    <text x="778" y="325">Google Drive</text>
+    <text x="398" y="325">Jalantol → Baper</text>
+    <text x="56" y="325">New folder</text>
+  </g>
+  <g class="body">
+    <text x="56" y="147">Save the original</text><text x="56" y="172">with a pinch of salt.</text>
+    <text x="398" y="147">Encrypt the snapshot.</text><text x="398" y="172">Copy it to BaperHandoff.</text>
+    <text x="778" y="147">Watch that folder and</text><text x="778" y="172">upload the project.</text>
+    <text x="921" y="242" fill="#087559">Upload</text>
+    <text x="778" y="361">Choose the snapshot</text><text x="778" y="386">by date in Baper.</text>
+    <text x="398" y="361">Download, decrypt and</text><text x="398" y="386">check the saved files.</text>
+    <text x="56" y="361">The pinch is back.</text><text x="56" y="386">Your edits stay put.</text>
+  </g>
+</svg>

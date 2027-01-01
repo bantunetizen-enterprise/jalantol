@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 420" width="1080" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">Three Recovery Paths on Windows: Local Time Machine, Google Drive Restore, and New PC Recovery</title>
+  <desc id="desc">Three-column guide to recovering your Baper project on Windows. Column 1 covers Local Time Machine for instant offline undo of bad edits. Column 2 covers Cloud Restore from Google Drive via Jalantol into D:\Recovered so you can inspect old and new notes side by side. Column 3 covers Total Windows PC Loss using a Jalantol Drive Recovery Kit plus your offline Baper Recovery Key on a brand-new machine.</desc>
+  <defs>
+    <style>
+      text{font-family:Segoe UI,Arial,sans-serif;fill:#153745}
+      .lead{font-size:15px;letter-spacing:2px;font-weight:700;fill:#087559}
+      .head{font-size:18px;font-weight:700}
+      .body{font-size:14px}
+      .small{font-size:13px;fill:#41606b}
+      .mono{font-family:Consolas,Menlo,monospace;font-size:12.5px;fill:#153745}
+      .badge{font-size:12px;font-weight:700;fill:#fff}
+    </style>
+  </defs>
+
+  <rect width="1080" height="420" rx="22" fill="#f6f8f5"/>
+  <text class="lead" x="32" y="40">FROM SMALL TYPO TO LOST LAPTOP · THREE RECOVERY PATHS ON WINDOWS</text>
+
+  <!-- Path 1 -->
+  <rect x="28" y="60" width="320" height="332" rx="16" fill="#e3f6ec" stroke="#acd9c9" stroke-width="2"/>
+  <rect x="46" y="76" width="144" height="22" rx="11" fill="#087559"/><text class="badge" x="58" y="91">LEVEL 1 · SECONDS</text>
+  <text class="head" x="46" y="126">Local Time Machine</text>
+  <text class="small" x="46" y="148">Accidental edit or deleted note</text>
+  <text class="body" x="46" y="182">1. Open Backup &amp; Sync Center</text>
+  <text class="body" x="46" y="206">2. Pick any local snapshot time</text>
+  <text class="body" x="46" y="230">3. Compare changed files live</text>
+  <text class="body" x="46" y="254">4. Restore one file or whole folder</text>
+  <rect x="46" y="284" width="284" height="86" rx="10" fill="#fff" stroke="#c3e5d7"/>
+  <text class="small" x="60" y="308">Works 100% offline</text>
+  <text class="small" x="60" y="328">Needs: Baper local store +</text>
+  <text class="mono" x="60" y="348">Windows Credential Manager</text>
+
+  <!-- Path 2 -->
+  <rect x="380" y="60" width="320" height="332" rx="16" fill="#edf2ff" stroke="#b9ccef" stroke-width="2"/>
+  <rect x="398" y="76" width="146" height="22" rx="11" fill="#2857ad"/><text class="badge" x="410" y="91">LEVEL 2 · MINUTES</text>
+  <text class="head" x="398" y="126">Restore from Drive</text>
+  <text class="small" x="398" y="148">Local disk issue or older cloud point</text>
+  <text class="body" x="398" y="182">1. Click Load Drive snapshots</text>
+  <text class="body" x="398" y="206">2. Optional: Test cloud recovery</text>
+  <text class="body" x="398" y="230">3. Click Restore from Drive</text>
+  <text class="body" x="398" y="254">4. Pick D:\Recovered &amp; open side</text>
+  <rect x="398" y="284" width="284" height="86" rx="10" fill="#fff" stroke="#c9d7f2"/>
+  <text class="small" x="412" y="308">Downloads into Baper-restore-…</text>
+  <text class="small" x="412" y="328">Zero risk to current D:\MyNotes</text>
+  <text class="mono" x="412" y="348">Cancelable any time mid-pull</text>
+
+  <!-- Path 3 -->
+  <rect x="732" y="60" width="320" height="332" rx="16" fill="#fff1e6" stroke="#efb98f" stroke-width="2"/>
+  <rect x="750" y="76" width="166" height="22" rx="11" fill="#c2541c"/><text class="badge" x="762" y="91">LEVEL 3 · NEW PC</text>
+  <text class="head" x="750" y="126">Total PC Replacement</text>
+  <text class="small" x="750" y="148">Laptop stolen or SSD dead</text>
+  <text class="body" x="750" y="182">1. Install Jalantol + Baper on new PC</text>
+  <text class="body" x="750" y="206">2. Sign in to same Google account</text>
+  <text class="body" x="750" y="230">3. Jalantol: Restore from recovery kit</text>
+  <text class="body" x="750" y="254">4. Baper: decrypt with Recovery Key</text>
+  <rect x="750" y="284" width="284" height="86" rx="10" fill="#fff" stroke="#f2cfb0"/>
+  <text class="small" x="764" y="308">Two separate secrets keep you safe:</text>
+  <text class="mono" x="764" y="330">• Jalantol vault/recovery kit</text>
+  <text class="mono" x="764" y="350">• Baper Recovery Card key</text>
+</svg>

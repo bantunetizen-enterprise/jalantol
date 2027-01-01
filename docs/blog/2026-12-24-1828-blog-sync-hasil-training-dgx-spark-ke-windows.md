@@ -2,8 +2,8 @@
 title: "Memindahkan Hasil Training dari DGX Spark ke PC Windows dengan jalantol sync"
 date: 2026-12-24 18:28
 author: Tim pengembang Jalantol
-version: Jalantol 0.8.6
-tags: [tutorial, dgx-spark, windows, linux, sync, tailscale, machine-learning]
+version: Jalantol 0.8.7
+tags: [tutorial, dgx-spark, windows, linux, sync, tailscale, machine-learning, baper]
 ---
 
 # Memindahkan Hasil Training dari DGX Spark ke PC Windows dengan `jalantol sync`
@@ -18,7 +18,9 @@ Caranya selama ini? Flashdisk, `scp` yang harus diulang dari awal kalau putus, a
 
 Dengan Jalantol, alurnya jadi begini: **Spark membagikan folder, Windows menjalankan satu perintah `sync` (atau satu klik di aplikasi desktop).** Ribuan file kecil ditransfer paralel (hingga 32 file sekaligus, baik saat mengunduh maupun mengirim). Transfer yang putus bisa dilanjutkan. Checkpoint yang berubah sedikit cukup dikirim bagian yang berubah saja. Semua lewat koneksi Tailscale yang terenkripsi, tanpa membuka port ke internet.
 
-Semua output di artikel ini **asli**, hasil menjalankan rilis resmi **Jalantol 0.8.6**. Di bagian akhir saya jelaskan bagaimana screenshot-nya dibuat.
+Semua output di artikel ini **asli**, hasil menjalankan rilis resmi **Jalantol 0.8.7**. Di bagian akhir saya jelaskan bagaimana screenshot-nya dibuat.
+
+> 🔄 **Diperbarui 27 Desember 2026 untuk Jalantol 0.8.7.** Semua screenshot diambil ulang dengan rilis 0.8.7 (angka kecepatan dan delta di teks ikut disesuaikan), dan halaman **Sync a folder** di aplikasi desktop kini punya **Test link**, **Skip OS & build junk**, **Safety limit**, **View log**, dan penampil **Trash**. Baru juga: cara melewati file yang tidak perlu (`--exclude-junk`, `.jalantolignore`), `ping` dan `doctor` untuk memeriksa koneksi, dan satu bagian baru tentang **hubungan sync ini dengan catatan di aplikasi [Baper](https://github.com/gungunfebrianza/baper)** ([Bagian 17](#17-catatan-eksperimen-di-baper-dan-apa-yang-tidak-ikut-tersalin)).
 
 > 🐣 **Baru pertama kali mau download file dari DGX Spark?** Kalau kamu cuma ingin download 1–5 file lewat **browser** (tanpa perlu install Jalantol di laptop) atau mengambil 1 file besar lewat `jalantol get` dari nol, mulai dulu dari panduan pemula: **[Cara Download File dari DGX Spark ke Laptop/PC untuk Pemula (Dari Nol: Browser, `get`, hingga `sync`)](2026-12-26-2145-blog-cara-download-file-dari-dgx-spark-untuk-pemula.md)**. Artikel ini melanjutkan ke skenario sinkronisasi seluruh folder hasil training, delta checkpoint, dan jadwal otomatis.
 
@@ -42,6 +44,7 @@ Semua output di artikel ini **asli**, hasil menjalankan rilis resmi **Jalantol 0
 14. [Bonus: sync dua arah](#14-bonus-sync-dua-arah)
 15. [Troubleshooting dan kode keluar](#15-troubleshooting-dan-kode-keluar)
 16. [Contekan perintah](#16-contekan-perintah)
+17. [Catatan eksperimen di Baper, dan apa yang tidak ikut tersalin](#17-catatan-eksperimen-di-baper-dan-apa-yang-tidak-ikut-tersalin)
 
 ---
 
@@ -69,7 +72,7 @@ Beberapa sifat `sync` yang perlu kamu pegang sejak awal:
 
 ## 2. Yang perlu disiapkan
 
-- **PC Windows dengan Jalantol 0.8.6.** Kalau belum, ikuti [panduan install Windows](2026-12-24-1506-blog-cara-install-jalantol-di-windows.md) sampai langkah cek versi. Contoh di artikel ini dijalankan dari folder `C:\Users\nama\AppData\Local\Programs\Jalantol`. Kalau kamu sudah menambahkan Jalantol ke PATH, cukup ketik `jalantol` tanpa `.\` dan `.exe`.
+- **PC Windows dengan Jalantol 0.8.7.** Kalau belum, ikuti [panduan install Windows](2026-12-24-1506-blog-cara-install-jalantol-di-windows.md) sampai langkah cek versi. Contoh di artikel ini dijalankan dari folder `C:\Users\nama\AppData\Local\Programs\Jalantol`. Kalau kamu sudah menambahkan Jalantol ke PATH, cukup ketik `jalantol` tanpa `.\` dan `.exe`.
 - **DGX Spark** (atau mesin Ubuntu ARM64 lain) yang bisa kamu akses lewat terminal, langsung atau lewat SSH.
 - **Tailscale di kedua mesin**, login dengan akun yang sama (satu *tailnet*). Cara memasangnya di Windows ada di [panduan sebelumnya, bagian 11.2](2026-12-24-1506-blog-cara-install-jalantol-di-windows.md#112-pasang-tailscale). Di Spark, ikuti petunjuk Linux di situs resmi Tailscale.
 - **Ruang disk di PC** yang cukup untuk seluruh folder yang akan kamu salin, plus sedikit cadangan untuk file sementara saat transfer.
@@ -96,6 +99,8 @@ Kalau muncul balasan `pong from ...`, jalurnya sudah tersambung. Kalau tidak, ce
 
 > 💡 **Pakai nama, bukan angka?** Bisa. Kalau Tailscale CLI terpasang di PC (biasanya ikut terpasang bersama aplikasi Tailscale Windows), `.\jalantol.exe devices` menampilkan daftar perangkat di tailnet-mu. Kamu bisa memakai nama perangkat itu, misalnya `spark-dgx`, sebagai pengganti `100.64.0.10`. Mulai 0.8.5, riwayat sync juga mengikuti identitas share, bukan alamatnya — jadi hari ini pakai `spark-dgx` dan besok pakai `100.64.0.10` tetap dianggap share yang sama. Supaya mudah diikuti, artikel ini tetap memakai alamat IP contoh `100.64.0.10`.
 
+> 🩺 **Sebelum menyalin data besar, ukur dulu jalurnya.** `.\jalantol.exe devices --scan` menandai perangkat di tailnet yang sedang menjalankan share Jalantol (port 7433), dan `.\jalantol.exe ping 100.64.0.10` mengukur latensi serta kecepatan unduh ke Spark. Kalau kecepatannya di bawah sekitar 3 MB/s, Jalantol menandainya sebagai kemungkinan relay DERP Tailscale (koneksi tidak langsung): sync tetap jalan, tapi mungkin lambat, dan biasanya cukup memeriksa apakah firewall di salah satu mesin menghalangi koneksi langsung. Kalau ada yang tidak beres tapi kamu tidak tahu di mana, `.\jalantol.exe doctor` memeriksa Tailscale, port 7433, key tersimpan, service dan jadwal sekaligus.
+
 ---
 
 ## 4. Langkah 2: Pasang Jalantol di DGX Spark
@@ -104,20 +109,20 @@ Spark memakai prosesor ARM64 dan Ubuntu (DGX OS), jadi butuh arsip rilis Linux A
 
 ### 4.1 Cara A: Unduh rilis siap pakai (paling cepat)
 
-Di **Spark**, unduh arsip `Jalantol-0.8.6-linux-arm64.tar.gz` beserta file `.sha256`-nya dari halaman rilis resmi, verifikasi, lalu pasang ke `/usr/local/bin`:
+Di **Spark**, unduh arsip `Jalantol-0.8.7-linux-arm64.tar.gz` beserta file `.sha256`-nya dari halaman rilis resmi, verifikasi, lalu pasang ke `/usr/local/bin`:
 
 ```bash
 cd ~/Downloads
-U=https://github.com/gungunfebrianza/jalantol/releases/download/v0.8.6/Jalantol-0.8.6-linux-arm64.tar.gz
+U=https://github.com/gungunfebrianza/jalantol/releases/download/v0.8.7/Jalantol-0.8.7-linux-arm64.tar.gz
 curl -LO "$U"
 curl -LO "$U.sha256"
-sha256sum -c Jalantol-0.8.6-linux-arm64.tar.gz.sha256
-tar -xzf Jalantol-0.8.6-linux-arm64.tar.gz
-sudo install -m 755 Jalantol-0.8.6-linux-arm64/jalantol /usr/local/bin/jalantol
+sha256sum -c Jalantol-0.8.7-linux-arm64.tar.gz.sha256
+tar -xzf Jalantol-0.8.7-linux-arm64.tar.gz
+sudo install -m 755 Jalantol-0.8.7-linux-arm64/jalantol /usr/local/bin/jalantol
 jalantol --version
 ```
 
-`sha256sum -c` harus menjawab `OK` (untuk 0.8.6, nilainya `362aecc0d24b01cb4ad86fcf49aace30d4da17939ee7f948926a85851fe1382e`). Arsip `.tar.gz` menyimpan izin eksekusi, jadi tidak perlu `chmod`. Di dalamnya juga ada `jalantol-desktop` kalau kamu memakai layar Spark, `START-HERE.txt`, dan panduan Drive — tetapi biner `jalantol` sendiri tetap *headless*, sehingga jalan mulus di sesi SSH tanpa GTK.
+`sha256sum -c` harus menjawab `OK` (untuk 0.8.7, nilainya `c2a69516665a3cbefdbaec8a7ae7bec4daa2b945fb4b5d5d79b0d6a0d15c4d4b`). Arsip `.tar.gz` menyimpan izin eksekusi, jadi tidak perlu `chmod`. Di dalamnya juga ada `jalantol-desktop` kalau kamu memakai layar Spark, `START-HERE.txt`, dan panduan Drive — tetapi biner `jalantol` sendiri tetap *headless*, sehingga jalan mulus di sesi SSH tanpa GTK.
 
 ### 4.2 Cara B: Bangun dari source (opsional)
 
@@ -125,13 +130,13 @@ Kalau kamu ingin membangun sendiri di Spark, pasang Rust stable lewat [rustup](h
 
 ```bash
 sudo apt install build-essential perl
-cargo install --git https://github.com/gungunfebrianza/jalantol --tag v0.8.6 --locked
+cargo install --git https://github.com/gungunfebrianza/jalantol --tag v0.8.7 --locked
 jalantol --version
 ```
 
 Kalau Spark ini hanya akan dipakai untuk **berbagi dan sync** (tanpa backup Google Drive), tambahkan `--no-default-features`. Build-nya lebih kecil dan jauh lebih cepat dikompilasi, karena SQLCipher dan OpenSSL untuk fitur Drive tidak ikut dibangun.
 
-Apa pun caranya, pastikan `jalantol --version` menampilkan `jalantol 0.8.6` (sebaiknya versi yang sama di kedua mesin supaya fitur paralel 32-file dan format terbaru sama-sama aktif).
+Apa pun caranya, pastikan `jalantol --version` menampilkan `jalantol 0.8.7` (sebaiknya versi yang sama di kedua mesin supaya fitur paralel 32-file dan format terbaru sama-sama aktif).
 
 ---
 
@@ -254,11 +259,27 @@ Biasakan selalu melihat rencana sebelum menyalin. `--dry-run` hanya mencetak apa
 
 `Select-Object -Last 6` hanya untuk memotong tampilan supaya pendek. Tanpa itu, kamu akan melihat satu baris per file.
 
-![Output sync --dry-run di Jalantol 0.8.6: baris ADD samples/sample-xx.png (150.0 kB) dan ringkasan Plan: 2029 to copy, 0 identical, 0 skipped](images/2026-12-24-sync-dgx-spark-ke-windows/02-sync-dry-run.png)
+Kamu juga bisa meminta rencana dalam format mesin: `--dry-run --json` mencetak rencana sebagai JSON murni di stdout (jumlah file, daftar item, konflik, dan kegagalan), cocok untuk skrip atau dasbor sendiri. `sync --json` tanpa `--dry-run` melakukan hal yang sama untuk sync sungguhan.
+
+![Output sync --dry-run di Jalantol 0.8.7: baris ADD samples/sample-xx.png (150.0 kB) dan ringkasan Plan: 2029 to copy, 0 identical, 0 skipped](images/2026-12-24-sync-dgx-spark-ke-windows/02-sync-dry-run.png)
 
 *Setiap baris `ADD` adalah file yang belum ada di PC beserta ukurannya yang mudah dibaca (`150.0 kB`). Baris terakhir merangkum rencananya: `Plan: 2029 to copy, 0 identical, 0 skipped`.*
 
 Folder tujuan `D:\Dari-Spark` boleh belum ada. Jalantol akan membuatnya saat sync sungguhan.
+
+### 8.1 Melewati file yang tidak perlu
+
+Folder hasil training sering menyimpan hal yang tidak ingin kamu bawa ke PC: cache `__pycache__/`, `.tmp`, berkas `.swp` editor, atau `Thumbs.db`. Ada tiga cara melewatinya:
+
+- `--exclude-junk` melewati sampah sistem dan build yang umum: `Thumbs.db`, `desktop.ini`, `node_modules/`, `target/`, `__pycache__/`, `*.tmp`, `*.part`, dan `*.swp`.
+- `--exclude POLA` melewati pola milikmu sendiri dan boleh diulang, misalnya `--exclude "*.log" --exclude wandb/`.
+- Berkas **`.jalantolignore`** di dalam folder yang disinkronkan berisi satu pola per baris (glob atau awalan folder), dan **selalu** dihormati tanpa opsi apa pun. Hasilnya sama di setiap mesin yang mengambil folder itu.
+
+```powershell
+.\jalantol.exe sync 100.64.0.10 D:\Dari-Spark --exclude-junk --exclude "*.log" --dry-run
+```
+
+File yang dilewati tidak dihitung dan tidak dipindai: folder yang cocok dipangkas sejak penelusuran, jadi `node_modules/` dengan puluhan ribu file tidak memperlambat sync. Di aplikasi desktop, centang **Skip OS & build junk** untuk `--exclude-junk`.
 
 ---
 
@@ -270,9 +291,9 @@ Hapus `--dry-run`, dan biarkan Jalantol bekerja:
 .\jalantol.exe sync 100.64.0.10 D:\Dari-Spark
 ```
 
-![Sync pertama menyalin 2029 file dengan baris Transferred 112.7 MB in 3.8 s (29.4 MB/s) dan Sync: 2029 copied, lalu sync kedua: Sync: 0 copied, 2029 identical, 0 skipped](images/2026-12-24-sync-dgx-spark-ke-windows/03-sync-pertama.png)
+![Sync pertama menyalin 2029 file dengan baris Transferred 112.7 MB in 4.4 s (25.5 MB/s) dan Sync: 2029 copied, lalu sync kedua: Sync: 0 copied, 2029 identical, 0 skipped](images/2026-12-24-sync-dgx-spark-ke-windows/03-sync-pertama.png)
 
-*Sync pertama menyalin semuanya: 2.029 file (112,7 MB dalam 3,8 detik). Sync kedua langsung selesai: 0 disalin, 2.029 identik.*
+*Sync pertama menyalin semuanya: 2.029 file (112,7 MB dalam 4,4 detik). Sync kedua langsung selesai: 0 disalin, 2.029 identik. Kecepatan di komputermu akan berbeda; di tes ini Spark dan PC berada di satu mesin (`127.0.0.1`), jadi angkanya lebih menggambarkan beban CPU dan disk daripada jaringan.*
 
 Beberapa hal yang terjadi di balik layar:
 
@@ -302,9 +323,9 @@ Kalau kamu memang ingin PC selalu mengikuti versi terbaru dari Spark, tambahkan 
 .\jalantol.exe sync 100.64.0.10 D:\Dari-Spark --replace
 ```
 
-![Sync biasa melewati checkpoint yang berubah (SKIP changed). Dengan --replace, checkpoint 83.9 MB di-UPDATE dan baris DELTA menunjukkan 77273810 dari 83886080 byte dipakai ulang, hanya mengirim 6.6 MB](images/2026-12-24-sync-dgx-spark-ke-windows/04-sync-replace-delta.png)
+![Sync biasa melewati checkpoint yang berubah (SKIP changed). Dengan --replace, checkpoint 83.9 MB di-UPDATE dan baris DELTA menunjukkan 78191174 dari 83886080 byte dipakai ulang, hanya mengirim 5.7 MB](images/2026-12-24-sync-dgx-spark-ke-windows/04-sync-replace-delta.png)
 
-*Perhatikan baris `DELTA`: dari 83.886.080 byte (83,9 MB), sebanyak **77.273.810 byte dipakai ulang** dari salinan lama di PC. Yang benar-benar dikirim lewat jaringan hanya **6,6 MB**.*
+*Perhatikan baris `DELTA`: dari 83.886.080 byte (83,9 MB), sebanyak **78.191.174 byte dipakai ulang** dari salinan lama di PC. Yang benar-benar dikirim lewat jaringan hanya **5,7 MB**.*
 
 Ini fitur favorit saya untuk checkpoint. Untuk file **8 MiB ke atas** yang berubah, Jalantol memotong file menjadi potongan berdasarkan isinya (*content-defined chunks* / FastCDC), lalu hanya mengirim potongan yang berbeda. Hasil akhirnya tetap diverifikasi SHA-256 utuh.
 
@@ -394,10 +415,19 @@ Task-nya berjalan tersembunyi selama kamu login, mencatat log ringkas (`--quiet`
 Lebih suka klik daripada PowerShell? Buka `jalantol-desktop.exe` dan pilih tab **Sync a folder**:
 
 <p align="center">
-  <img src="images/2026-12-24-sync-dgx-spark-ke-windows/08-desktop-sync-spark.png" width="85%" alt="Tab Sync a folder di aplikasi desktop Windows dikonfigurasi untuk 100.64.0.10 ke D:\Dari-Spark, mode Copy from the share to here, Replace files that differ, Sync every hour in the background, dan hasil delta sync">
+  <img src="images/2026-12-24-sync-dgx-spark-ke-windows/08-desktop-sync-spark.png" width="85%" alt="Tab Sync a folder di aplikasi desktop Windows dikonfigurasi untuk 100.64.0.10 ke D:\Dari-Spark, mode Copy from the share to here, Replace files that differ, Safety limit 30 persen, Sync in the background setiap jam dengan tombol View log, dan hasil delta sync">
 </p>
 
-*Tab **Sync a folder** di aplikasi desktop Windows. Pilih **Copy from the share to here**, centang **Replace files that differ**, lalu klik **Preview** atau **Sync now**. Centang **Sync every hour in the background** untuk menjadwalkannya di Task Scheduler dengan satu klik.*
+*Tab **Sync a folder** di aplikasi desktop Windows (0.8.7). Pilih **Copy from the share to here**, centang **Replace files that differ**, lalu klik **Preview** atau **Sync now**. Centang **Sync in the background** dan pilih selangnya (di gambar: *every hour*) untuk menjadwalkannya di Task Scheduler dengan satu klik.*
+
+Beberapa bagian di halaman ini yang tidak ada di versi awal artikel ini:
+
+- **Test link** (di samping alamat share) memeriksa apakah Spark terjangkau dan seberapa cepat, sebelum kamu menekan **Sync now**.
+- **Show** menampilkan key yang kamu ketik. Setelah **Save key**, key tersimpan di Windows Credential Manager dan keterangan di bawah kolom menyebut bahwa key sudah tersimpan beserta sidik jarinya (kolomnya sendiri tetap kosong, supaya key tidak tampil lagi).
+- **Safety limit: stop if more than 30% of files would change** adalah `--max-change` dalam bentuk dropdown. Kalau terlampaui, halaman menampilkan banner peringatan (kode keluar `5`).
+- **Skip OS & build junk** adalah `--exclude-junk`.
+- **View log** membuka log sync terjadwal terakhir, sehingga kamu tidak perlu mencari file log di `%LOCALAPPDATA%\.jalantol\logs`.
+- **Trash (.jalantol-trash)** (dilipat di bawah tombol) menampilkan file yang tersingkir oleh sync dua arah dengan `--delete`, lengkap dengan tombol **Restore** per file atau per hari.
 
 ---
 
@@ -425,7 +455,7 @@ Share ini punya **access key sendiri**, berbeda dari share di port 7433. Simpan 
 .\jalantol.exe sync 100.64.0.10:7434 D:\Dataset --push
 ```
 
-![Sync --push mengirim 41 file (foto-001 sampai foto-040.jpg dan labels.csv) ke share Spark di port 7434, dengan Transferred 3.2 MB in 0.1 s (39.4 MB/s) dan Sync: 41 copied](images/2026-12-24-sync-dgx-spark-ke-windows/05-sync-push.png)
+![Sync --push mengirim 41 file (foto-001 sampai foto-040.jpg dan labels.csv) ke share Spark di port 7434, dengan Transferred 3.2 MB in 0.1 s (35.4 MB/s) dan Sync: 41 copied](images/2026-12-24-sync-dgx-spark-ke-windows/05-sync-push.png)
 
 *Isi `D:\Dataset`, 40 foto dan `labels.csv`, terkirim ke `~/datasets` di Spark (3,2 MB dalam 0,1 detik).*
 
@@ -460,7 +490,7 @@ Untuk memindahkan hasil training dari Spark ke PC, `sync` biasa satu arah (denga
 
 ## 15. Troubleshooting dan kode keluar
 
-![Dua pesan error di Jalantol 0.8.6: 401 Unauthorized: Invalid access key lengkap dengan saran jalantol service install dan jalantol key save, serta read-only share. Restart with --write to upload](images/2026-12-24-sync-dgx-spark-ke-windows/06-error-kunci-dan-read-only.png)
+![Dua pesan error di Jalantol 0.8.7: 401 Unauthorized: Invalid access key lengkap dengan saran jalantol service install dan jalantol key save, serta read-only share. Restart with --write to upload](images/2026-12-24-sync-dgx-spark-ke-windows/06-error-kunci-dan-read-only.png)
 
 *Dua error yang paling sering muncul: key salah (lengkap dengan petunjuk perbaikan permanennya), dan mencoba `--push` ke share yang hanya bisa dibaca.*
 
@@ -476,6 +506,8 @@ Untuk memindahkan hasil training dari Spark ke PC, `sync` biasa satu arah (denga
 | `Error: use an access key of 32–128 ASCII letters and digits` | Key kosong atau terpotong saat ditempel. | Salin ulang key dengan lengkap, tanpa spasi di awal atau akhir. |
 | `Error: another Jalantol sync is already running for ...` | Masih ada sync lain (misalnya `--every` atau Task Scheduler) yang memakai folder yang sama. | Tunggu sync itu selesai, atau hentikan salah satunya. |
 | `SKIP changed ...` | File di PC berbeda dari Spark, dan default-nya tidak ditimpa. | Tambahkan `--replace` kalau memang ingin mengikuti versi Spark. |
+| Sync terasa jauh lebih lambat dari biasanya | Koneksi kemungkinan lewat relay DERP Tailscale, bukan koneksi langsung. | Jalankan `.\jalantol.exe ping 100.64.0.10`; di bawah sekitar 3 MB/s ditandai lambat. Periksa firewall di kedua mesin dan jalankan `tailscale status` untuk melihat apakah jalurnya `relay`. |
+| Tidak jelas bagian mana yang bermasalah | Bisa Tailscale, port, key, atau jadwal. | Jalankan `.\jalantol.exe doctor` di PC dan `jalantol doctor` di Spark. |
 
 ### Ringkasan kode keluar (`$LASTEXITCODE`)
 
@@ -514,8 +546,10 @@ jalantol service install ~/hasil-training
 # Simpan key sekali di Windows Credential Manager (aman, tidak terlihat)
 .\jalantol.exe key save 100.64.0.10
 
+.\jalantol.exe ping 100.64.0.10                                                     # ukur latensi dan kecepatan
 .\jalantol.exe ls 100.64.0.10                                                       # lihat isi share
 .\jalantol.exe sync 100.64.0.10 D:\Dari-Spark --dry-run                             # rencana saja
+.\jalantol.exe sync 100.64.0.10 D:\Dari-Spark --exclude-junk                        # lewati sampah sistem dan build
 .\jalantol.exe sync 100.64.0.10 D:\Dari-Spark                                       # tambah file baru
 .\jalantol.exe sync 100.64.0.10 D:\Dari-Spark --replace --max-change 50             # ikuti versi baru (aman)
 .\jalantol.exe sync 100.64.0.10 D:\Dari-Spark --replace --max-change 50 --every 3600  # ulang tiap jam
@@ -528,8 +562,39 @@ jalantol service install ~/hasil-training
 
 ---
 
+## 17. Catatan eksperimen di Baper, dan apa yang tidak ikut tersalin
+
+Hasil training yang sudah mendarat di `D:\Dari-Spark` biasanya baru separuh pekerjaan. Separuh lainnya: **mencatat** apa yang kamu pelajari. Untuk itu saya memakai **Baper**, editor catatan Markdown dengan *live preview* yang bisa menampilkan rumus, plot, tabel, dan gambar, dan yang dibuat oleh pengembang yang sama dengan Jalantol. Dua aplikasi ini bekerja sendiri-sendiri, tetapi beberapa hal sebaiknya kamu pahami supaya tidak saling mengganggu.
+
+### 17.1 Alur kerja yang saya pakai
+
+1. Training selesai di Spark. Pagi harinya `sync` (atau jadwal per jam di atas) sudah menaruh checkpoint, log, dan sampel di `D:\Dari-Spark`.
+2. Di Baper saya punya proyek catatan terpisah, misalnya `D:\Catatan-Eksperimen`, dengan satu catatan per eksperimen (`2026-12-27-finetune-v2.md`). Di situ saya menempel `loss-curve.png` dan `epoch30-grid.png` dari `D:\Dari-Spark\samples`, menulis tabel metrik (`val_loss 0.214` di epoch 30), dan menaruh rumus yang saya pakai.
+3. Catatan itulah yang saya lindungi dengan backup terenkripsi Baper (snapshot lokal, lalu Google Drive lewat Jalantol). Panduannya ada di [Bagian 15 panduan Windows](2026-12-24-1506-blog-cara-install-jalantol-di-windows.md#15-jalantol-dan-baper-di-windows).
+
+Kenapa **tidak** menaruh catatan langsung di dalam `D:\Dari-Spark`? Karena folder itu adalah **cermin** dari Spark. Dengan `--replace`, file yang berubah di Spark menimpa salinan di PC, dan `--max-change` akan menghentikan sync kalau terlalu banyak yang berubah. Catatan yang kamu tulis sendiri sebaiknya tinggal di folder yang bukan cermin.
+
+### 17.2 Yang tidak ikut tersalin: folder `.baper`
+
+Jalantol sengaja **melewati nama yang diawali titik**. Konsekuensinya penting kalau suatu hari kamu menyinkronkan sebuah proyek Baper dengan `jalantol sync`: folder `.baper` di dalam proyek, yang menyimpan pengaturan, cache, dan indeks Baper, **tidak ikut**. Hanya file catatannya yang tersalin. Itu cukup untuk membawa isi catatan ke komputer lain, tetapi **bukan pengganti backup**. Untuk backup proyek Baper gunakan fitur **Backup & Sync Center** milik Baper sendiri (snapshot terenkripsi, linimasa, pemulihan file dan folder), dengan Jalantol sebagai kurir ke Google Drive.
+
+### 17.3 Tiga hal yang sering tertukar
+
+| Yang kamu butuhkan | Pakai | Catatan |
+| --- | --- | --- |
+| Menyalin hasil training dari Spark ke PC | `jalantol sync` (artikel ini) | Folder cermin; file diverifikasi SHA-256 |
+| Mengedit satu proyek catatan di beberapa komputer | **Cloud Sync** atau **Live Share** milik Baper | Cloud Sync memakai server yang kamu jalankan sendiri; Live Share untuk mengedit satu catatan bersama lewat jaringan yang sama atau Tailscale. Jangan menumpuk `sync --two-way` Jalantol di atas folder proyek yang sudah dikelola Cloud Sync |
+| Cadangan terenkripsi yang bisa dipulihkan | **Backup & Sync Center** Baper + Jalantol ke Google Drive | Folder handoff dikelola Baper: jangan jadikan tujuan `sync` |
+| Salinan cadangan Baper di Spark | Folder yang di-*mount* sistem operasi (SMB, NFS, SSHFS) dipilih di **Mounted DGX folder** | Share Jalantol **bukan** drive yang di-mount; Jalantol hanya menyediakan akses browser dan terminal |
+
+Poin terakhir sering membingungkan. Baper menyebut tujuan salinan kedua sebagai **DGX copy** dan memintamu memilih folder yang sudah tersambung lewat sistem operasi (jaringan rumah atau Tailscale), lalu membaca ulang isinya untuk memverifikasi. `jalantol serve` tidak membuat drive seperti itu di Windows, jadi untuk tujuan itu pakai mekanisme mount biasa. Kalau mount-nya terputus, snapshot lokal tetap lengkap dan salinan DGX menunggu; sambungkan lagi dan pemeriksaan kesehatan Baper berikutnya mencoba menyalin ulang.
+
+Baper juga bisa dijalankan **di Spark itu sendiri** (build Linux ARM64; di GPU NVIDIA Baper mengatur `WEBKIT_DISABLE_DMABUF_RENDERER=1` sendiri agar jendela tidak kosong). Kalau begitu, catatan eksperimen ditulis di Spark, dan kamu bisa membagikan folder hasilnya dengan `jalantol serve` seperti di artikel ini. Lihat [panduan install di DGX Spark](2026-12-24-2320-blog-cara-install-jalantol-di-dgx-spark.md).
+
+---
+
 Sekarang hasil training semalaman bisa langsung kamu buka di PC pagi harinya, cukup dengan satu perintah — atau bahkan sudah siap di `D:\Dari-Spark` sebelum kamu membuka laptop. Kalau artikel ini membantu, bagikan ke teman satu lab. Kalau ada langkah yang membingungkan, kabari kami supaya bisa diperbaiki. Sampai jumpa di jalan tol berikutnya! 🛣️
 
 ---
 
-*Ditulis untuk Jalantol 0.8.6. Semua screenshot terminal (`01`–`07`) berisi output asli dari perintah yang dijalankan sungguhan dengan build rilis resmi Windows 0.8.6 dari GitHub. Supaya alamat Tailscale dan key sungguhan tidak tersebar, share "Spark" untuk screenshot dijalankan dengan build yang sama di `127.0.0.1`, berisi data demo (checkpoint acak 80 MiB dan 24 MiB, 2.001 log JSON, dan 24 gambar PNG), dengan access key contoh; alamat ditampilkan sebagai `100.64.0.10` dan folder kerja sebagai `D:\Dari-Spark` dan `D:\Dataset`. Screenshot desktop (`08`) adalah halaman `web/drive/sync.html` versi 0.8.6 dengan hasil delta sync yang sama. Dibuat dengan `scripts/docs/spark-sync-shots.cjs`. Output di sisi Spark (Linux) mengikuti format yang dicetak program yang sama, dan angka 9,1 menjadi 1,5 detik berasal dari pengujian pengembang di DGX Spark sungguhan.*
+*Ditulis untuk Jalantol 0.8.7 (diperbarui 27 Desember 2026). Semua screenshot terminal (`01`–`07`) berisi output asli dari perintah yang dijalankan sungguhan dengan build rilis resmi Windows 0.8.7 dari GitHub. Supaya alamat Tailscale dan key sungguhan tidak tersebar, share "Spark" untuk screenshot dijalankan dengan build yang sama di `127.0.0.1`, berisi data demo (checkpoint acak 80 MiB dan 24 MiB, 2.001 log JSON, dan 24 gambar PNG), dengan access key contoh; alamat ditampilkan sebagai `100.64.0.10` dan folder kerja sebagai `D:\Dari-Spark` dan `D:\Dataset`. Karena Spark dan PC berada di satu mesin, kecepatan di gambar lebih menggambarkan CPU dan disk daripada jaringan. Screenshot desktop (`08`) adalah halaman `web/drive/sync.html` dari tag v0.8.7 dengan hasil delta sync yang sama. Dibuat dengan `scripts/docs/spark-sync-shots.cjs`. Output di sisi Spark (Linux) mengikuti format yang dicetak program yang sama, dan angka 9,1 menjadi 1,5 detik berasal dari pengujian pengembang di DGX Spark sungguhan.*
