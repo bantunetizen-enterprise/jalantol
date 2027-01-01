@@ -19,4 +19,4 @@ Jalantol {VERSION} for {PLATFORM}
 6. On a Linux Drive coordinator, install the polkit policy once:
      sudo install -m 0644 org.jalantol.policy /usr/share/polkit-1/actions/org.jalantol.policy
 
-https://github.com/gungunfebrianza/jalantol/releases/tag/v{VERSION}
+https://github.com/bantunetizen-enterprise/jalantol/releases/tag/v{VERSION}

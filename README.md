@@ -7,18 +7,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gungunfebrianza/jalantol/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/gungunfebrianza/jalantol?style=flat-square&color=0f705b&label=release"></a>
-  <a href="https://github.com/gungunfebrianza/jalantol/actions/workflows/test.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/gungunfebrianza/jalantol/test.yml?branch=main&style=flat-square&label=tests"></a>
+  <a href="https://github.com/bantunetizen-enterprise/jalantol/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/bantunetizen-enterprise/jalantol?style=flat-square&color=0f705b&label=release"></a>
+  <a href="https://github.com/bantunetizen-enterprise/jalantol/actions/workflows/test.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/bantunetizen-enterprise/jalantol/test.yml?branch=main&style=flat-square&label=tests"></a>
   <img alt="Windows, macOS, Linux and ARM64" src="https://img.shields.io/badge/runs%20on-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux%20%C2%B7%20ARM64-297863?style=flat-square">
   <img alt="Written in Rust" src="https://img.shields.io/badge/made%20with-Rust-b7410e?style=flat-square&logo=rust&logoColor=white">
   <img alt="Tailscale only" src="https://img.shields.io/badge/network-Tailscale%20only-242424?style=flat-square&logo=tailscale&logoColor=white">
 </p>
 
 <p align="center">
-  <a href="https://github.com/gungunfebrianza/jalantol/releases/latest"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows%20x64-0f705b?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0zIDNoOC41djguNUgzem05LjUgMEgyMXY4LjVoLTguNXpNMyAxMi41aDguNVYyMUgzem05LjUgMEgyMVYyMWgtOC41eiIvPjwvc3ZnPg=="></a>
-  <a href="https://github.com/gungunfebrianza/jalantol/releases/latest"><img alt="Download for macOS" src="https://img.shields.io/badge/Download-macOS-0f705b?style=for-the-badge&logo=apple&logoColor=white"></a>
-  <a href="https://github.com/gungunfebrianza/jalantol/releases/latest"><img alt="Download for Linux" src="https://img.shields.io/badge/Download-Linux%20x64-0f705b?style=for-the-badge&logo=linux&logoColor=white"></a>
-  <a href="https://github.com/gungunfebrianza/jalantol/releases/latest"><img alt="Download for DGX Spark and ARM64" src="https://img.shields.io/badge/Download-DGX%20Spark%20%2F%20ARM64-0f705b?style=for-the-badge&logo=nvidia&logoColor=white"></a>
+  <a href="https://github.com/bantunetizen-enterprise/jalantol/releases/latest"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows%20x64-0f705b?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0zIDNoOC41djguNUgzem05LjUgMEgyMXY4LjVoLTguNXpNMyAxMi41aDguNVYyMUgzem05LjUgMEgyMVYyMWgtOC41eiIvPjwvc3ZnPg=="></a>
+  <a href="https://github.com/bantunetizen-enterprise/jalantol/releases/latest"><img alt="Download for macOS" src="https://img.shields.io/badge/Download-macOS-0f705b?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="https://github.com/bantunetizen-enterprise/jalantol/releases/latest"><img alt="Download for Linux" src="https://img.shields.io/badge/Download-Linux%20x64-0f705b?style=for-the-badge&logo=linux&logoColor=white"></a>
+  <a href="https://github.com/bantunetizen-enterprise/jalantol/releases/latest"><img alt="Download for DGX Spark and ARM64" src="https://img.shields.io/badge/Download-DGX%20Spark%20%2F%20ARM64-0f705b?style=for-the-badge&logo=nvidia&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -263,7 +263,7 @@ The report records upload completion. Choose **Load Drive snapshots** and **Test
 
 ## Get Jalantol
 
-Download the archive for your machine from the [latest release](https://github.com/gungunfebrianza/jalantol/releases/latest), verify it against its `.sha256` file and extract it. Each archive includes `START-HERE.txt` and the Drive guide. From an existing install, run `jalantol update` to check for a newer release and print your platform's download and checksum URLs.
+Download the archive for your machine from the [latest release](https://github.com/bantunetizen-enterprise/jalantol/releases/latest), verify it against its `.sha256` file and extract it. Each archive includes `START-HERE.txt` and the Drive guide. From an existing install, run `jalantol update` to check for a newer release and print your platform's download and checksum URLs.
 
 | Machine | Release archive | Desktop app and tray |
 | --- | --- | --- |

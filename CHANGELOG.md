@@ -1,9 +1,12 @@
 # Changelog
 
 Release notes for each tagged version. Older releases are described on the
-[GitHub releases page](https://github.com/gungunfebrianza/jalantol/releases).
+[GitHub releases page](https://github.com/bantunetizen-enterprise/jalantol/releases).
 
 ## Unreleased
+
+Jalantol moved to <https://github.com/bantunetizen-enterprise/jalantol>.
+`jalantol update` and the Scoop and Homebrew packages look for releases there.
 
 ### Send to Jalantol, from the right-click menu
 

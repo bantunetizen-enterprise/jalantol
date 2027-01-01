@@ -2417,7 +2417,7 @@ fn check_update() -> Result<()> {
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
     let release: serde_json::Value = client
-        .get("https://api.github.com/repos/gungunfebrianza/jalantol/releases/latest")
+        .get("https://api.github.com/repos/bantunetizen-enterprise/jalantol/releases/latest")
         .send()
         .context("reach GitHub Releases")?
         .error_for_status()
@@ -2441,12 +2441,14 @@ fn check_update() -> Result<()> {
         format!("Jalantol-{latest}-linux-x64.tar.gz")
     };
     println!("Update available: {current} -> {latest}");
-    println!("Release notes: https://github.com/gungunfebrianza/jalantol/releases/tag/{tag}");
     println!(
-        "Download:      https://github.com/gungunfebrianza/jalantol/releases/download/{tag}/{asset}"
+        "Release notes: https://github.com/bantunetizen-enterprise/jalantol/releases/tag/{tag}"
     );
     println!(
-        "Checksum:      https://github.com/gungunfebrianza/jalantol/releases/download/{tag}/{asset}.sha256"
+        "Download:      https://github.com/bantunetizen-enterprise/jalantol/releases/download/{tag}/{asset}"
+    );
+    println!(
+        "Checksum:      https://github.com/bantunetizen-enterprise/jalantol/releases/download/{tag}/{asset}.sha256"
     );
     println!(
         "Before replacing the executable, export a Drive recovery kit (if using Drive) and verify the SHA-256 checksum."

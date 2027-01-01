@@ -2,10 +2,10 @@ cask "jalantol" do
   version "0.8.6"
   sha256 "202770dd0bc447ec9d95b840627ee0f70b0f432b84d761154fe516e45df2a36c"
 
-  url "https://github.com/gungunfebrianza/jalantol/releases/download/v#{version}/Jalantol-#{version}-macos-universal.tar.gz"
+  url "https://github.com/bantunetizen-enterprise/jalantol/releases/download/v#{version}/Jalantol-#{version}-macos-universal.tar.gz"
   name "Jalantol"
   desc "Private folder sharing, two-way sync and Google Drive backups over Tailscale"
-  homepage "https://github.com/gungunfebrianza/jalantol"
+  homepage "https://github.com/bantunetizen-enterprise/jalantol"
 
   livecheck do
     url :url

@@ -25,7 +25,7 @@ def main():
     data = json.loads(scoop.read_text(encoding="utf-8"))
     data["version"] = version
     data["architecture"]["64bit"]["url"] = (
-        f"https://github.com/gungunfebrianza/jalantol/releases/download/v{version}/Jalantol-{version}-windows-x64.zip"
+        f"https://github.com/bantunetizen-enterprise/jalantol/releases/download/v{version}/Jalantol-{version}-windows-x64.zip"
     )
     data["architecture"]["64bit"]["hash"] = win_sha
     data["architecture"]["64bit"]["extract_dir"] = f"Jalantol-{version}-windows-x64"

@@ -31,4 +31,4 @@ Jalantol {VERSION} for {PLATFORM}
    version.
 
 Step-by-step guide (Indonesian): docs/blog in the repository.
-https://github.com/gungunfebrianza/jalantol/releases/tag/v{VERSION}
+https://github.com/bantunetizen-enterprise/jalantol/releases/tag/v{VERSION}
