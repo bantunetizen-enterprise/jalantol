@@ -2,8 +2,8 @@
 title: "Backup ke Google Drive yang Benar-Benar Bisa Dipulihkan: Enkripsi, Jadwal, Uji Restore, dan Recovery Kit"
 date: 2026-12-24 20:47
 author: Tim pengembang Jalantol
-version: Jalantol 0.8.6 (fitur terbaru pasca-0.8.2 ditandai 🆕)
-tags: [tutorial, google-drive, backup, restore, enkripsi, windows, pemula]
+version: Jalantol 0.8.7 (fitur terbaru pasca-0.8.2 ditandai 🆕)
+tags: [tutorial, google-drive, backup, restore, enkripsi, windows, pemula, baper]
 ---
 
 # Backup ke Google Drive yang Benar-Benar Bisa Dipulihkan
@@ -28,6 +28,8 @@ Yang akan kita bahas:
 
 Semua screenshot di artikel ini **asli**: dashboard dan perintah yang benar-benar dijalankan. Di bagian akhir saya jelaskan bagaimana screenshot-nya dibuat.
 
+> 🔄 **Diperbarui 27 Desember 2026 untuk Jalantol 0.8.7.** Tampilan halaman setup di aplikasi desktop (kode recovery, penyimpanan kunci, dan restore dari kit) diambil ulang dari 0.8.7, yang kini punya panduan OAuth 4 langkah di dalam aplikasi dan panel **Connection diagnostics**. Di sisi perintah, 0.8.7 menambah deteksi serangan ransomware yang lambat (file diganti nama menjadi `doc.pdf.locked` dengan isi terenkripsi), `drive holds --json`, penjelasan galat `invalid_grant` yang menyebut batas 7 hari mode Testing, dan `restore-drive --before` yang menerima waktu lokal (`2026-12-20 14:30`). Bagian baru: **[cara kerja backup ini untuk catatan di aplikasi Baper](#15-backup-catatan-baper-ke-google-drive-lewat-jalantol)**, yang memakai Jalantol sebagai kurir tetapi punya kunci sendiri.
+
 > 🆕 **Diperbarui untuk Jalantol 0.8.6.** Semua langkah utama dari 0.8.2 (tombol **Test restore**, `drive keys`, **Keep a recovery kit on Drive**, wizard restore desktop, dan `drive restore-drive`) tetap berlaku, ditambah pengaman baru sejak 0.8.5–0.8.6: **Ransomware Guard** otomatis, `--timeline` & `--compare` di `restore-drive` (termasuk format waktu lokal di `--before`), monitoring headless `drive status --check --max-age --json`, penjelasan token OAuth 7 hari, serta indikator alert di ikon tray.
 
 ---
@@ -48,6 +50,7 @@ Semua screenshot di artikel ini **asli**: dashboard dan perintah yang benar-bena
 12. [Checklist bulanan 10 menit](#12-checklist-bulanan-10-menit)
 13. [Troubleshooting dan FAQ](#13-troubleshooting-dan-faq)
 14. [Contekan](#14-contekan)
+15. [Backup catatan Baper ke Google Drive lewat Jalantol](#15-backup-catatan-baper-ke-google-drive-lewat-jalantol)
 
 ---
 
@@ -76,7 +79,7 @@ Poin kedua di kolom kanan justru fitur penyelamat: kalau kamu tidak sengaja meng
 
 ### 1.3 Yang perlu disiapkan
 
-- Jalantol **0.8.6** (atau minimal 0.8.5 untuk fitur Ransomware Guard & `--timeline`), sudah terpasang seperti di [panduan install Windows](2026-12-24-1506-blog-cara-install-jalantol-di-windows.md).
+- Jalantol **0.8.7** (atau minimal 0.8.5 untuk fitur Ransomware Guard & `--timeline`), sudah terpasang seperti di [panduan install Windows](2026-12-24-1506-blog-cara-install-jalantol-di-windows.md).
 - **Google OAuth client** (file JSON *Desktop app*) dan login Google yang sudah berhasil, juga dari panduan itu (bagian 12.2).
 - **Password manager**, misalnya Bitwarden, 1Password, KeePassXC, atau yang bawaan browser. Kita akan menyimpan beberapa kunci di sana.
 - Satu media di luar laptop untuk recovery kit, misalnya flashdisk, harddisk eksternal, atau akun cloud lain.
@@ -151,7 +154,7 @@ Simpan keduanya **sekarang juga** di password manager, dengan nama yang jelas:
 
 Penasaran perintah Drive apa saja yang ada? Jalankan `.\jalantol.exe drive --help`:
 
-![Daftar perintah jalantol drive: unlock, identity, companion, login, keygen, keys, recover, unpack, restore-kit, restore-drive, bundle, trigger, select, logout, run](images/2026-12-24-backup-google-drive-dan-restore/03-perintah-drive.png)
+![Daftar perintah jalantol drive: unlock, identity, companion, login, keygen, keys, recover, unpack, restore-kit, restore-drive, fetch-kit, bundle, status, retention, holds, trigger, select, logout, run](images/2026-12-24-backup-google-drive-dan-restore/03-perintah-drive.png)
 
 *`keys` menyimpan kunci di komputer ini (bagian 4). `unpack`, `restore-kit`, `restore-drive`, dan `recover` adalah perintah pemulihan, dijelaskan di bagian 9 sampai 11.*
 
@@ -167,9 +170,11 @@ Mulai 0.8.2, Jalantol bisa menyimpan kunci di **vault** yang sama dengan katalog
 
 **Di aplikasi desktop**, buka **Encryption and paired devices**, tempel kunci di **Backup key**, klik **Store**, lalu lakukan hal yang sama di **Recovery key**:
 
-![Aplikasi desktop: bagian Encryption and paired devices dengan status Backup key not set, Recovery key not set, serta kolom Backup key dan Recovery key masing-masing dengan tombol Store](images/2026-12-24-backup-google-drive-dan-restore/05-desktop-simpan-kunci.png)
+![Aplikasi desktop: bagian Encryption and paired devices dengan status Backup key not set, Recovery key not set, serta kolom Backup key, Recovery key, dan Pairing key masing-masing dengan tombol Generate dan Store](images/2026-12-24-backup-google-drive-dan-restore/05-desktop-simpan-kunci.png)
 
 *Baris kecil di atas kolom menunjukkan status kunci. Setelah disimpan, kolomnya dikosongkan lagi dan statusnya berubah menjadi `stored on this computer`.*
+
+🆕 Di 0.8.7 setiap kolom punya tombol **Generate** yang membuat kunci acak 256-bit langsung di aplikasi (isinya tersamarkan begitu kamu pindah kolom), jadi kamu tidak perlu lagi membuka terminal untuk `drive keygen`. Salin dulu kunci yang dihasilkan ke password manager **sebelum** menekan **Store**. Kotak **Pairing key** (dengan kolom *Peer* opsional dan tombol **Forget**) dipakai kalau kamu menghubungkan beberapa komputer lewat Tailscale; untuk satu komputer biarkan kosong. Kotak centang **Encrypt uploads with the configured backup key** menyalakan enkripsi untuk backup yang dijalankan dari aplikasi ini.
 
 **Atau lewat terminal.** Kuncinya diketik di prompt tersembunyi, jadi tidak muncul di layar maupun di riwayat perintah:
 
@@ -646,6 +651,10 @@ Simpan daftar ini di kalender, misalnya setiap tanggal 1:
 # 9. Monitoring otomatis tanpa buka dashboard (kode keluar 6 jika ada masalah / backup macet)
 .\jalantol.exe drive status --device pc-rumah --check --max-age 48h
 .\jalantol.exe drive status --device pc-rumah --json
+.\jalantol.exe drive holds --device pc-rumah --json     # upload yang ditahan penjaga ransomware (0.8.7)
+
+# 10. Cek jembatan untuk Baper (angka bridge harus 2)
+.\jalantol.exe drive companion
 ```
 
 ---
@@ -654,4 +663,80 @@ Backup yang baik bukan yang paling canggih, tapi yang **sudah pernah kamu coba p
 
 ---
 
-*Diperbarui untuk Jalantol 0.8.6 (bagian 🆕 tambahan dari 0.8.5–main; screenshot awal diambil pada build 0.8.2 dengan dashboard asli Jalantol dan **server Google Drive simulasi**).* Screenshot dashboard diambil dari dashboard asli Jalantol (agent, katalog terenkripsi, dan halaman web yang sama) yang dijalankan di lingkungan uji repository dengan **server Google Drive simulasi**. Karena itu, angka kapasitas, nama perangkat `studio`, dan isi folder adalah data demo, bukan akun sungguhan. Semua langkah benar-benar dijalankan: upload, jadwal, snapshot, compare, restore folder, test restore, verifikasi, ekspor dan unduh kit, serta pemeriksaan bulanan. Screenshot PowerShell berisi output asli build Windows Jalantol, termasuk `drive keygen` dan `drive unpack --summary` pada kit hasil ekspor tadi. Screenshot aplikasi desktop adalah halaman setup aslinya yang dibuka di browser, dengan jawaban dari aplikasi desktop diganti data uji; daftar snapshot di wizard restore diambil dari kit yang sama. Kunci dan kode di gambar hanya contoh. Di screenshot, folder kerja ditampilkan sebagai `D:\Jalantol-Restores` dan `D:\Arsip-Aman`. Di komputer sungguhan, menyimpan kunci, menampilkan vault recovery code, ekspor kit, dan beberapa tindakan lain meminta konfirmasi Windows Hello, yang tidak muncul di lingkungan uji. `drive restore-kit`, `drive restore-drive`, `drive fetch-kit`, dan `drive recover` hanya ditampilkan bantuannya karena membutuhkan akun Google dan file Drive sungguhan; semuanya diuji otomatis terhadap server Drive simulasi di repository, termasuk `restore-drive` dan `fetch-kit` lewat program `jalantol` hasil build.*
+## 15. Backup catatan Baper ke Google Drive lewat Jalantol
+
+Semua yang kita bahas sampai sini adalah backup yang **dijalankan Jalantol sendiri**: Jalantol membaca folder sumbermu, mengenkripsinya (kalau kamu mau), dan meng-upload. Kalau kamu menulis catatan di **Baper** (editor catatan Markdown buatan pengembang yang sama), ada cara kedua yang lebih cocok: **Baper yang membuat snapshot terenkripsi**, dan Jalantol hanya menjadi **kurir** yang membawanya ke Google Drive lalu mengambilnya kembali.
+
+### 15.1 Siapa memegang kunci apa
+
+Di sinilah pemula paling sering bingung, jadi saya buat tabelnya:
+
+| Kunci | Dipegang oleh | Mengunci apa | Disimpan di |
+| --- | --- | --- | --- |
+| **Kunci recovery Baper** | Baper | Isi snapshot proyek catatan | Keyring sistem operasi **dan** password manager atau *Recovery Card* cetak |
+| **Login Google + OAuth client** | Jalantol | Akses ke Drive-mu | Katalog lokal dan keyring (lihat bagian 2) |
+| **`JALANTOL_BACKUP_KEY`** | Jalantol | Enkripsi tambahan isi file yang di-upload Jalantol | Password manager (opsional untuk handoff Baper, lihat di bawah) |
+| **`JALANTOL_RECOVERY_KEY`** | Jalantol | Recovery kit `.jtkit` | Password manager |
+| **Vault recovery code** | Jalantol | Membuka ulang vault lokal | Password manager dan kertas |
+
+Aturan emasnya: **Jalantol tidak pernah menerima kunci recovery Baper**, dan **Baper tidak pernah menyentuh token Google**. Kalau seseorang membobol Drive-mu, ia hanya melihat blok terenkripsi. Isi snapshot Baper sudah terenkripsi sebelum sampai ke Jalantol, jadi kunci backup Jalantol tidak wajib untuk folder handoff Baper; kalau kamu tetap mengaktifkan enkripsi Jalantol untuk folder itu, simpan kuncinya seperti biasa.
+
+![Peta alur: catatan Pancakes.md diubah Baper menjadi snapshot terenkripsi, Jalantol mengirimnya ke Google Drive, dan panah biru membawanya kembali ke folder baru](images/2026-12-24-backup-google-drive-dan-restore/baper-vis-jalantol-route.svg)
+
+*Alur snapshot Baper lewat Jalantol dan pemulihannya. Gambar dari dokumentasi Baper.*
+
+### 15.2 Menyiapkannya
+
+Jalantol 0.7.0 ke atas memiliki *bridge revision 2* untuk Baper (cek dengan `.\jalantol.exe drive companion`, angka `bridge` harus `2`). Setelah itu pekerjaannya ada di Baper, di **Project → Backup & Sync → Backup & Sync Center… → Protection settings**:
+
+![Protection settings di Baper: Encrypted incremental backups, tombol Generate recovery key, Test recovery every week, Jalantol source folder, Mounted DGX folder, dan tombol Enable & Take First Snapshot](images/2026-12-24-backup-google-drive-dan-restore/baper-vis-jalantol-setup.png)
+
+*Bagian **Protection settings** di Baper. **Jalantol source folder** adalah folder handoff yang diisi Baper dan dibaca Jalantol (gambar dari dokumentasi Baper).*
+
+1. Klik **Generate recovery key**, simpan di password manager atau **Save Recovery Card…**, lalu konfirmasi bahwa kunci sudah tersimpan di luar proyek.
+2. Pilih **Jalantol source folder**, misalnya `D:\BaperHandoff`, **di luar** folder proyek dan folder backup lokal Baper.
+3. **Check Project Files**, lalu **Enable & Take First Snapshot**.
+4. **Set up Google Drive → Enable Drive backup**. Baper memakai login Google yang sudah disimpan Jalantol (dari artikel ini atau panduan install), atau meminta kamu **Sign in with Google** dengan OAuth JSON yang sama.
+
+Kalau kamu lebih suka mengatur Jalantol sendiri (tanpa mode pendamping), jalankan agent dengan folder handoff sebagai sumber, dan pasangkan dari Baper lewat **Project Time Machine → Test connection → Pair and watch**:
+
+```powershell
+.\jalantol.exe drive login "$HOME\Downloads\client_secret.json"
+.\jalantol.exe drive run "D:\BaperHandoff" --device windows --restore-dir "D:\Recovered"
+```
+
+Di dashboard Jalantol, pilih subfolder `Baper-…` untuk proyek itu dan klik **Watch for changes**. Jalankan agent di akun sistem operasi yang sama dengan Baper. Panduan lengkap folder, lokasi pencarian `jalantol.exe`, dan penyelesaian masalah ada di [Bagian 15 panduan install Windows](2026-12-24-1506-blog-cara-install-jalantol-di-windows.md#15-jalantol-dan-baper-di-windows).
+
+### 15.3 Yang berbeda dari backup folder biasa
+
+- **Sumbernya dikelola Baper.** Jangan mengubah, menamai ulang, atau menaruh file pribadi di folder handoff. Jangan menjadikannya tujuan `sync` atau `serve` lain.
+- **Bukti upload disebut receipt.** Setelah upload (dan tiap sekitar 10 menit), Jalantol menulis receipt lokal di `%LOCALAPPDATA%\.jalantol\Drive\<perangkat>\baper\`. Baper mencocokkan digest manifest dan setiap blok terenkripsi dengan receipt itu, dan menuntut stempel `checked` tidak lebih tua dari 10 menit sebelum menampilkan **Drive uploaded**. Itu sebabnya Baper bisa berkata *belum terkonfirmasi* kalau Jalantol sedang mati, walaupun snapshot-nya aman di Drive.
+- **Pemulihan punya dua pintu.** Dari **Baper**: **Load Drive snapshots → Test cloud recovery** atau **Restore from Drive**. Baper meminta Jalantol mengunduh blok yang dibutuhkan, lalu membuka dan memeriksa filenya dengan kunci recovery Baper (Jalantol hanya menyerahkan blok terenkripsi). Dari **Jalantol**: **Restore folder** atau `drive restore-drive` mengembalikan **seluruh folder handoff** ke komputer lain. Isinya tetap terenkripsi sampai Baper membukanya, jadi restore dari Jalantol saja tidak menghasilkan catatan yang bisa dibaca.
+- **Pembersihan riwayat lewat dua langkah.** Di Baper, **Storage and retention → Handoff and Drive** meninjau snapshot yang boleh dibuang dan meminta persetujuan sistem operasi; Jalantol lalu mengganti katalog dengan snapshot yang tersisa. Isi Drive baru benar-benar bisa dibuang lewat **Storage → Review Drive Trash** di dashboard Jalantol, paling cepat 24 jam kemudian. Baper tidak membuang apa pun di Drive sendiri.
+
+### 15.4 Latihan: laptop hilang, catatan Baper pulih
+
+Urutan yang sudah saya latih (di folder uji kecil dulu!):
+
+1. Di komputer baru pasang Baper dan Jalantol, lalu `.\jalantol.exe drive login ...` dengan **akun Google dan OAuth client yang sama**.
+2. Ambil kembali folder handoff: `.\jalantol.exe drive fetch-kit --device windows ...` lalu `restore-kit`, atau `drive restore-drive --device windows D:\Recovered-Handoff` ([Skenario A dan B](#10-skenario-a-laptop-hilang-pulihkan-di-laptop-baru)).
+3. Di Baper pilih **Recover from another copy** dan tunjuk folder hasil pemulihan. Baper meminta **kunci recovery Baper** (dari password manager atau Recovery Card) dan memeriksa semua file yang dipulihkan.
+4. Buka proyek yang pulih dan bandingkan beberapa catatan terbaru dengan ingatanmu.
+
+![Tiga jalur pemulihan di Windows: Level 1 Time Machine lokal, Level 2 pulihkan dari Google Drive ke folder baru, Level 3 ganti PC total dengan recovery kit Jalantol dan kunci recovery Baper](images/2026-12-24-backup-google-drive-dan-restore/baper-win-jalantol-recovery-flow.svg)
+
+*Tiga tingkat pemulihan menurut dokumentasi Baper: lokal (detik), dari Drive ke folder baru (menit), dan penggantian PC total.*
+
+![Google Drive Pipeline di Baper setelah upload selesai: Connected to Google Drive, Pause uploads, progres 100 persen, Load Drive snapshots, Test cloud recovery, dan Restore from Drive](images/2026-12-24-backup-google-drive-dan-restore/baper-vis-jalantol-restore.png)
+
+*Panel pemulihan di Baper: **Load Drive snapshots**, **Test cloud recovery**, **Restore from Drive**.*
+
+### 15.5 Tambahan untuk checklist bulanan
+
+- Di Baper, jalankan **Test cloud recovery** sekali sebulan (selain **Test restore** di Jalantol). Upload yang selesai belum membuktikan bahwa pemulihan bisa dilakukan.
+- Lihat lencana perisai di status bar Baper dan pastikan receipt Drive tidak basi (Jalantol harus berjalan, idealnya dengan **Launch Jalantol when I sign in**).
+- Pastikan kunci recovery Baper bisa kamu buka dari perangkat lain, **terpisah** dari kunci Jalantol.
+
+---
+
+*Diperbarui untuk Jalantol 0.8.7 pada 27 Desember 2026 (bagian 🆕 tambahan dari 0.8.5–0.8.7; screenshot dashboard dan terminal lainnya diambil pada build 0.8.2 dan tampilannya tidak berubah di 0.8.7, sedangkan screenshot halaman setup desktop (`01`, `05`, `22`) dan daftar bantuan perintah (`03`, `04`, `23`–`26`) diambil ulang dari 0.8.7 dengan `scripts/docs/drive-backup-shots.cjs`; gambar berawalan `baper-` berasal dari dokumentasi Baper, dibuat di Mac dengan proyek fiktif; screenshot awal diambil pada build 0.8.2 dengan dashboard asli Jalantol dan **server Google Drive simulasi**).* Screenshot dashboard diambil dari dashboard asli Jalantol (agent, katalog terenkripsi, dan halaman web yang sama) yang dijalankan di lingkungan uji repository dengan **server Google Drive simulasi**. Karena itu, angka kapasitas, nama perangkat `studio`, dan isi folder adalah data demo, bukan akun sungguhan. Semua langkah benar-benar dijalankan: upload, jadwal, snapshot, compare, restore folder, test restore, verifikasi, ekspor dan unduh kit, serta pemeriksaan bulanan. Screenshot PowerShell berisi output asli build Windows Jalantol, termasuk `drive keygen` dan `drive unpack --summary` pada kit hasil ekspor tadi. Screenshot aplikasi desktop adalah halaman setup aslinya yang dibuka di browser, dengan jawaban dari aplikasi desktop diganti data uji; daftar snapshot di wizard restore diambil dari kit yang sama. Kunci dan kode di gambar hanya contoh. Di screenshot, folder kerja ditampilkan sebagai `D:\Jalantol-Restores` dan `D:\Arsip-Aman`. Di komputer sungguhan, menyimpan kunci, menampilkan vault recovery code, ekspor kit, dan beberapa tindakan lain meminta konfirmasi Windows Hello, yang tidak muncul di lingkungan uji. `drive restore-kit`, `drive restore-drive`, `drive fetch-kit`, dan `drive recover` hanya ditampilkan bantuannya karena membutuhkan akun Google dan file Drive sungguhan; semuanya diuji otomatis terhadap server Drive simulasi di repository, termasuk `restore-drive` dan `fetch-kit` lewat program `jalantol` hasil build.*

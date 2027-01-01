@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 480" width="1080" height="480" role="img" aria-labelledby="title desc">
+  <title id="title">The 10-Minute Drive Receipt Heartbeat and How Baper Diagnoses Jalantol States</title>
+  <desc id="desc">Visual explanation of how Baper verifies Google Drive backups using Jalantol's local receipt file and why closing Jalantol triggers a stale receipt notice instead of data loss. Top flow shows Baper encrypting a snapshot to the handoff folder, Jalantol uploading to Google Drive and writing the receipt JSON with SHA-256 digests and a checked timestamp, and Baper checking that checked is within 600 seconds (10 minutes). Bottom table shows the five specific probe states Baper now reports: confirmed, stale, not_running, no_handoff, and mismatch.</desc>
+  <defs>
+    <marker id="rArr" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#087559"/></marker>
+    <style>
+      text{font-family:Segoe UI,Arial,sans-serif;fill:#153745}
+      .lead{font-size:15px;letter-spacing:2px;font-weight:700;fill:#087559}
+      .head{font-size:18px;font-weight:700}
+      .body{font-size:14px}
+      .small{font-size:13px;fill:#41606b}
+      .mono{font-family:Consolas,Menlo,monospace;font-size:12.5px;fill:#153745}
+      .ok{font-size:13px;font-weight:700;fill:#087559}
+      .warn{font-size:13px;font-weight:700;fill:#c2541c}
+    </style>
+  </defs>
+
+  <rect width="1080" height="480" rx="22" fill="#f6f8f5"/>
+  <text class="lead" x="32" y="40">THE 10-MINUTE DRIVE RECEIPT HEARTBEAT · WHY STALE ≠ DATA LOSS</text>
+
+  <!-- Step 1 -->
+  <rect x="28" y="60" width="230" height="156" rx="14" fill="#e3f6ec" stroke="#acd9c9" stroke-width="2"/>
+  <text class="head" x="46" y="90">1. Baper Stages</text>
+  <text class="body" x="46" y="116">Encrypts manifest +</text>
+  <text class="body" x="46" y="136">content blocks into</text>
+  <text class="mono" x="46" y="162">D:\BaperHandoff\</text>
+  <text class="mono" x="46" y="180">Baper-&lt;account&gt;\</text>
+  <text class="small" x="46" y="202">Only new blocks copied</text>
+
+  <!-- Step 2 -->
+  <rect x="292" y="60" width="230" height="156" rx="14" fill="#fff1e6" stroke="#efb98f" stroke-width="2"/>
+  <text class="head" x="310" y="90">2. Jalantol Uploads</text>
+  <text class="body" x="310" y="116">Watches folder, uploads</text>
+  <text class="body" x="310" y="136">to Google Drive, writes</text>
+  <text class="mono" x="310" y="162">.jalantol\Drive\…\</text>
+  <text class="mono" x="310" y="180">baper\Baper-….json</text>
+  <text class="small" x="310" y="202">Refreshes checked time</text>
+
+  <!-- Step 3 -->
+  <rect x="556" y="60" width="230" height="156" rx="14" fill="#edf2ff" stroke="#b9ccef" stroke-width="2"/>
+  <text class="head" x="574" y="90">3. Baper Verifies</text>
+  <text class="body" x="574" y="116">check_receipt() checks:</text>
+  <text class="mono" x="574" y="144">• manifest SHA-256</text>
+  <text class="mono" x="574" y="164">• every block SHA-256</text>
+  <text class="mono" x="574" y="184">• now - checked ≤ 600s</text>
+  <text class="small" x="574" y="204">10-minute freshness rule</text>
+
+  <!-- Step 4 -->
+  <rect x="820" y="60" width="232" height="156" rx="14" fill="#fff" stroke="#acd9c9" stroke-width="2"/>
+  <text class="head" x="838" y="90">4. Shield Status</text>
+  <text class="ok" x="838" y="118">✓ Drive uploaded</text>
+  <text class="small" x="838" y="138">Receipt matches &amp; fresh</text>
+  <text class="warn" x="838" y="168">! Receipt stale (&gt;10 min)</text>
+  <text class="small" x="838" y="188">Backup is STILL on Drive;</text>
+  <text class="small" x="838" y="204">start Jalantol to refresh</text>
+
+  <!-- Arrows -->
+  <g stroke="#087559" stroke-width="3" fill="none">
+    <path d="M258 138 H284" marker-end="url(#rArr)"/>
+    <path d="M522 138 H548" marker-end="url(#rArr)"/>
+    <path d="M786 138 H812" marker-end="url(#rArr)"/>
+  </g>
+
+  <!-- Bottom: 5 Live Diagnostic States -->
+  <rect x="28" y="240" width="1024" height="214" rx="16" fill="#fff" stroke="#d9e4df" stroke-width="2"/>
+  <text class="head" x="50" y="272">What Each Jalantol Probe State Means in Baper (v0.6.0+)</text>
+
+  <text class="ok" x="50" y="304">confirmed</text>
+  <text class="body" x="180" y="304">Manifest + every encrypted block hash match Drive receipt and checked is ≤ 10 min old.</text>
+
+  <text class="warn" x="50" y="334">stale</text>
+  <text class="body" x="180" y="334">Receipt exists (your backup was uploaded!), but Jalantol hasn't refreshed checked in &gt; 10 min. Start Jalantol.</text>
+
+  <text class="warn" x="50" y="364">not_running</text>
+  <text class="body" x="180" y="364">No Drive receipt yet and Jalantol isn't running. Start Jalantol or click Enable Drive backup in Backup Center.</text>
+
+  <text class="warn" x="50" y="394">no_handoff</text>
+  <text class="body" x="180" y="394">Latest snapshot isn't in D:\BaperHandoff\Baper-… yet. Click Retry cloud copy in Backup Center.</text>
+
+  <text class="warn" x="50" y="424">mismatch</text>
+  <text class="body" x="180" y="424">Jalantol is running, but the receipt still points to an older snapshot. Wait for the upload queue to finish.</text>
+</svg>
