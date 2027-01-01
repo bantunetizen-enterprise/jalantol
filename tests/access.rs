@@ -540,6 +540,8 @@ fn a_one_time_link_gives_one_copy_however_it_is_asked() {
     };
     let key = link(&["--once"]);
     assert_eq!(four_at_once(&s, &key, size), 1);
+    // The client can have the last byte before the link is marked as used.
+    s.log("download", 1);
     assert_eq!(s.get(&key, "/file?path=big.bin").status(), 401);
 
     // All but the last byte is a copy too.

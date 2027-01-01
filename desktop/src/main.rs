@@ -1916,6 +1916,40 @@ async fn connect_google(state: tauri::State<'_, Shared>, path: PathBuf) -> Resul
     }
     Ok(json!({"first":first}))
 }
+/// Asks the running agent, if any, to load the sign-in `drive login` just saved.
+fn reload_google(shared: &Shared) -> Result<()> {
+    let running = {
+        let s = shared.lock().unwrap();
+        s.running
+            .as_ref()
+            .zip(s.config.as_ref())
+            .map(|(r, c)| (r.port, r.owner.clone(), c.device.clone()))
+    };
+    let Some((port, owner, device)) = running else {
+        return Ok(());
+    };
+    // The agent may first ask for this computer's sign-in.
+    let timeout = Duration::from_secs(120);
+    request(port, &owner, &reconnect_body(&device), timeout).map(drop)
+}
+fn reconnect_body(device: &str) -> Value {
+    json!({"op": "reconnect", "device": device})
+}
+/// Releases `busy`, then starts the agent again with `config`: a start is
+/// refused while any helper holds the claim.
+fn relaunch(state: &Shared, busy: Busy, config: Config) -> Result<()> {
+    drop(busy);
+    let started = launch(state, config, false);
+    let mut s = state.lock().unwrap();
+    if s.running.is_some() || s.starting {
+        // Started here, or by the monitor in the meantime.
+        return Ok(());
+    }
+    if let Err(e) = &started {
+        s.notice = e.clone();
+    }
+    started
+}
 /// One-click Google Drive reconnection using the already-saved OAuth client
 /// inside `oauth.bin` (no need to re-pick the JSON file after 7-day Testing-mode expiry).
 #[tauri::command]
@@ -1941,24 +1975,10 @@ async fn reconnect_google(state: tauri::State<'_, Shared>) -> Result<Value> {
         ));
     }
     // Reload credentials in the running agent if one is active.
-    let running = {
-        let s = shared.lock().unwrap();
-        s.running
-            .as_ref()
-            .zip(s.config.as_ref())
-            .map(|(r, c)| (r.port, r.owner.clone(), c.device.clone()))
-    };
-    if let Some((port, owner, device)) = running {
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            request(
-                port,
-                &owner,
-                &json!({"op": "reconnect", "device": device}),
-                Duration::from_secs(30),
-            )
-        })
-        .await;
-    }
+    tauri::async_runtime::spawn_blocking(move || reload_google(&shared))
+        .await
+        .map_err(error)?
+        .map_err(|e| format!("Signed in, but the running agent did not reconnect: {e}"))?;
     Ok(json!({"reconnected": true}))
 }
 /// This computer's vault recovery code, after local sign-in (Windows Hello,
@@ -3971,23 +3991,24 @@ async fn compact_catalog(state: tauri::State<'_, Shared>, device: String) -> Res
     }
     let shared = state.inner().clone();
     let busy = claim(&shared, "catalog compaction", false)?;
-    let was_running = {
+    let (running, config) = {
         let mut s = shared.lock().unwrap();
-        let cfg = s.config.clone();
-        let running = s.running.take();
-        (running, cfg)
+        let config = s.config.clone();
+        (s.running.take(), config)
     };
     let out = tauri::async_runtime::spawn_blocking(move || {
-        let _busy = busy;
-        let (running, cfg) = was_running;
+        let restart = running.is_some().then_some(config).flatten();
         if let Some(mut r) = running {
             r.stop(STOP_GRACE);
         }
-        let mut cmd = agent()?;
-        cmd.args(["vacuum", "--device", &dev]);
-        let res = run_capture(&shared, cmd, None, Duration::from_secs(1800));
-        if let Some(cfg) = cfg {
-            let _ = launch(&shared, cfg, false);
+        let res = agent().and_then(|mut cmd| {
+            cmd.args(["vacuum", "--device", &dev]);
+            run_capture(&shared, cmd, None, Duration::from_secs(1800))
+        });
+        // The agent comes back even if compacting failed; a failed start is
+        // in the notice, and the monitor tries again.
+        if let Some(config) = restart {
+            let _ = relaunch(&shared, busy, config);
         }
         res
     })
@@ -5051,24 +5072,18 @@ fn main() {
                             };
                             cmd.arg("login");
                             let _busy = busy;
-                            if run_capture(&state, cmd, None, Duration::from_secs(300))
-                                .is_ok_and(|o| o.ok)
-                            {
-                                let target = state
-                                    .lock()
-                                    .unwrap()
-                                    .running
-                                    .as_ref()
-                                    .map(|r| (r.port, r.owner.clone()));
-                                if let Some((port, key)) = target {
-                                    let _ = request(
-                                        port,
-                                        &key,
-                                        &json!({"op": "reconnect"}),
-                                        Duration::from_secs(120),
-                                    );
-                                }
-                            }
+                            let signed_in =
+                                run_capture(&state, cmd, None, Duration::from_secs(300))
+                                    .is_ok_and(|o| o.ok);
+                            let notice = if !signed_in {
+                                "Google sign-in failed or timed out.".to_owned()
+                            } else if let Err(e) = reload_google(&state) {
+                                format!("Signed in, but the running agent did not reconnect: {e}")
+                            } else {
+                                return;
+                            };
+                            state.lock().unwrap().notice = notice;
+                            show(&app_handle);
                         });
                     }
                     "pause_drive" => {
@@ -5779,6 +5794,33 @@ mod tests {
         assert!(claim(&state, "unlock", false).is_ok());
         state.lock().unwrap().starting = true;
         assert!(claim(&state, "Google sign-in", true).is_err());
+    }
+    #[test]
+    fn the_agent_restarts_only_after_the_claim_is_released() {
+        let state = Shared::default();
+        let busy = claim(&state, "catalog compaction", false).unwrap();
+        // A relative source is refused by `start` itself, before any process
+        // is made: getting that far shows the claim no longer blocks it.
+        let config: Config = serde_json::from_value(
+            json!({"source": "relative", "restore": "other", "device": "studio"}),
+        )
+        .unwrap();
+        let refused = launch(&state, config.clone(), false).unwrap_err();
+        assert!(refused.contains("catalog compaction"), "{refused}");
+        let tried = relaunch(&state, busy, config).unwrap_err();
+        assert!(!tried.contains("catalog compaction"), "{tried}");
+        let s = state.lock().unwrap();
+        assert!(s.busy.is_none() && !s.starting);
+        assert_eq!(s.notice, tried);
+    }
+    #[test]
+    fn reconnecting_names_the_device_the_agent_needs() {
+        assert_eq!(
+            reconnect_body("studio"),
+            json!({"op": "reconnect", "device": "studio"})
+        );
+        // Nothing to reload without a running agent.
+        assert!(reload_google(&Shared::default()).is_ok());
     }
     #[test]
     fn tray_counts_drive_alerts_without_double_counting_holds() {

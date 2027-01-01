@@ -155,7 +155,7 @@ Open the exact URL printed by the host in any browser and paste the access key f
 - Persistent bottom **Mini-Player** bar so audio keeps playing while you browse — with playlist auto-advance, **Waveform Scrubber** (`<= 8 MB`), **Voice Boost** speech EQ, **A–B Loop**, **Sleep timer** (`15m / 30m / End`), automatic playback resume, and **Copy timestamp / Note @ time**.
 - Restart the host with `--write` (or `--drop-only`) to upload:
   - Drag and drop files or whole folders onto the page, subfolder rows, or breadcrumbs; large files (`>= 4 MB`) resume automatically after a network drop, and small files upload in parallel with Web Worker SHA-256 pipelining.
-  - Optional **Optimize photos & strip GPS** (`<= 1920 px`), **Take photo** on phones, **Into subfolder…** targeting, `Ctrl+V` / `Cmd+V` clipboard paste, **Send note**, and a noise-filtered **Voice note** recorder (80 Hz cut + auto level + pause/listen-back review).
+  - Optional **Optimize photos & strip GPS** (`<= 1920 px`; JPEG, PNG and WebP — photos it cannot clean, such as HEIC, are not sent), **Take photo** on phones, **Into subfolder…** targeting, `Ctrl+V` / `Cmd+V` clipboard paste, **Send note**, and a noise-filtered **Voice note** recorder (80 Hz cut + auto level + pause/listen-back review).
 
 </td>
 </tr>
