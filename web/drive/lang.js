@@ -116,6 +116,8 @@ const words = {
   "Open this folder on your phone": "Buka folder ini di ponsel",
   "Open this folder on your phone (QR)": "Buka folder ini di ponsel (QR)",
   "Optimize photos & strip GPS before upload (≤1920 px)": "Perkecil foto & hapus lokasi GPS sebelum mengunggah (≤1920 px)",
+  "Photos whose location cannot be removed, such as HEIC, are not sent": "Foto yang lokasinya tidak bisa dihapus, seperti HEIC, tidak dikirim",
+  "To send these photos as they are, untick the box above and retry.": "Untuk mengirim foto ini apa adanya, hapus centang pada kotak di atas lalu coba lagi.",
   "Paste": "Tempel",
   "Paste access key from clipboard": "Tempel kunci akses dari papan klip",
   "Paste a link, command, or note to send privately to this folder…": "Tempel tautan, perintah, atau catatan untuk dikirim ke folder ini…",
