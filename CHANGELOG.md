@@ -91,6 +91,8 @@ Google Drive backups:
 - **Fixed: a test restore that could not run, for example into an unplugged
   disk, stopped all scheduled backups.** It is reported and tried again the
   next day, and every other scheduled task runs on its own.
+- On Windows, a restore folder that is missing is noticed before a restore
+  starts, as on other systems.
 - **Fixed: one file that is always being written, or whose upload waits for
   review, left every snapshot unfinished.** It keeps its last backed-up
   version in new snapshots.
@@ -140,6 +142,10 @@ Shares and downloads:
 
 Browser page:
 
+- **Fixed: "Optimize photos & strip GPS" sent some photos with their
+  location**: small ones, and ones that did not get smaller. JPEG, PNG and WebP
+  of any size are cleaned; photos that cannot be, such as HEIC, are not sent,
+  and the page says so.
 - **A download that cannot start says why on the page**, instead of replacing
   it and stopping uploads.
 - **Files, notes and voice notes added during an upload wait their turn**
@@ -163,6 +169,9 @@ Browser page:
 
 Desktop app:
 
+- **Reconnect Google Drive** in the tray tells the running agent about the new
+  sign-in and says when that fails. **Compact catalog** starts the agent again
+  afterwards, also when compacting failed.
 - **Choosing a version after Preview says it runs the whole sync**, asks
   first, and uses the options that were previewed. Keys 1, 2 and B in the
   compare window are now Alt+1, Alt+2 and Alt+B.
