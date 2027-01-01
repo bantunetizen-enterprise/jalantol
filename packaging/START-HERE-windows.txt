@@ -24,4 +24,4 @@ Jalantol {VERSION} for Windows x64
    independent copy of important data.
 
 This portable Windows build is unsigned.
-https://github.com/gungunfebrianza/jalantol/releases/tag/v{VERSION}
+https://github.com/bantunetizen-enterprise/jalantol/releases/tag/v{VERSION}
