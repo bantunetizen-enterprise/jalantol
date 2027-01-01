@@ -17,6 +17,7 @@ install and two-way sync scripts run on a Mac.
 | `ransomware-shots.cjs` | Surviving ransomware | Dashboard fixture with a nightly schedule, a harmless simulated attack, the held upload, `restore-drive --timeline`/`--compare`/restore, plus (`--extra-only`) Desktop recovery kit restore, real CLI `sync --max-change 30` (exit 5), Desktop Sync Safety limit + `.jalantol-trash`, and real CLI `trash list`/`restore` |
 | `multi-device-shots.cjs` | Desktop Share (2 clicks) & Multi-device Paired Agents + Storage | Real `share.html` (QR code, startup toggle, CLI service conflict notice), `setup.html` (paired agents), and `index.html` (`Devices`, `Storage` treemap + `Compare matching files`, `Analytics`) with a stubbed 3-device backend |
 | `spark-download-shots.cjs` | Beginner guide to downloading files from DGX Spark | Real `jalantol serve` browser login & file download/ZIP UI, real `jalantol ls`/`get` CLI execution, and Desktop `sync.html` (`Copy from the share to here`) |
+| `web-share-shots.cjs` | Browser share views for Windows & DGX Spark install posts | Real `jalantol serve` on `127.0.0.1` capturing login gate, folder listing, selection ZIP bar, Grid view, and inline Preview modal |
 
 ## The main README
 

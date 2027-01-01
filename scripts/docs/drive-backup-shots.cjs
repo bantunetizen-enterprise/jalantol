@@ -116,7 +116,7 @@ function seed(root, round) {
     const tab = async (name) => { await page.click(`[data-tab="${name}"]`); await page.waitForTimeout(900); };
     await page.goto(url);
     await page.fill("#owner", "demo");
-    await page.locator("#login button").first().click();
+    await page.locator("#login button.primary").first().click();
     await page.waitForSelector("#new");
     await page.waitForTimeout(1200);
 
@@ -325,11 +325,11 @@ function seed(root, round) {
     await desktop.waitForTimeout(400);
     await desktop.screenshot({ path: shot("20-desktop-kode-recovery.png") });
     await desktop.click("#codeSaved");
-    await desktop.evaluate(() => { document.querySelector("#setup details").open = true; });
+    await desktop.evaluate(() => { document.querySelector("#advancedOptions").open = true; });
     await desktop.evaluate(() => document.getElementById("backupKey").scrollIntoView({ block: "center" }));
     await desktop.waitForTimeout(400);
     await desktop.screenshot({ path: shot("21-desktop-simpan-kunci.png") });
-    await desktop.evaluate(() => { document.querySelector("#setup details").open = false; document.getElementById("fromKit").open = true; });
+    await desktop.evaluate(() => { document.querySelector("#advancedOptions").open = false; document.getElementById("fromKit").open = true; });
     await desktop.click("#chooseKit");
     await desktop.click("#readKit");
     await desktop.waitForSelector("#kitSnapshot:enabled");
