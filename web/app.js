@@ -3510,10 +3510,48 @@ async function resolveConflict(c, nextName, row, targetDir, baseDir, opts = {}) 
     }
   }
 }
+// Photo formats a canvas can write back, which leaves every tag behind.
+function photoMime(file) {
+  const name = file.name || '';
+  if (/\.(jpe?g|jpe|jfif)$/i.test(name)) return 'image/jpeg';
+  if (/\.png$/i.test(name)) return 'image/png';
+  if (/\.webp$/i.test(name)) return 'image/webp';
+  return !/\.[^.]+$/.test(name) && /^image\/(jpeg|png|webp)$/.test(file.type) ? file.type : '';
+}
+// Photo formats that often carry GPS and that no browser writes.
+function photoUncleanable(file) {
+  return /\.(hei[cf]|hif|avif|jxl|tiff?|dng|cr[23]|nef|arw|raf|orf|rw2)$/i.test(file.name || '')
+    || (!photoMime(file) && /^image\/(hei[cf]|avif|jxl|tiff)/.test(file.type || ''));
+}
+// What an untouched photo holds: `tagged` unless it is surely free of metadata.
+async function inspectPhoto(file, mime) {
+  const text = new TextDecoder('latin1').decode(await file.arrayBuffer());
+  const genuine = mime === 'image/jpeg' ? text.startsWith('ÿØÿ')
+    : mime === 'image/png' ? text.slice(1, 4) === 'PNG'
+    : text.startsWith('RIFF') && text.slice(8, 12) === 'WEBP';
+  return {
+    tagged: !genuine || /Exif\0|eXIf|EXIF|XMP |ns\.adobe\.com\/|Photoshop 3\.0|MPF\0|tEXt|iTXt|zTXt/.test(text),
+    animated: mime === 'image/png' ? text.includes('acTL') : mime === 'image/webp' && text.includes('ANIM'),
+  };
+}
+// Shrinks a photo and leaves its metadata, GPS included, behind. Throws when
+// that cannot be promised: the person asked for it, so nothing is sent instead.
 async function optimizePhoto(file) {
-  if (!el('optPhotos')?.checked || typeof createImageBitmap !== 'function') return file;
-  if (file.size < 300 * 1024 || !/\.(jpe?g|png|webp)$/i.test(file.name || '')) return file;
-  let bmp = null;
+  if (!el('optPhotos')?.checked) return file;
+  const mime = photoMime(file);
+  if (!mime) {
+    if (photoUncleanable(file)) throw new Error('not sent: location cannot be removed from this photo format');
+    return file;
+  }
+  const { tagged, animated } = await inspectPhoto(file, mime);
+  // An original without metadata is safe to send as it is.
+  const original = () => {
+    if (tagged) throw new Error('not sent: its location data could not be removed');
+    return file;
+  };
+  // A canvas keeps only the first frame.
+  if (animated || typeof createImageBitmap !== 'function') return original();
+  let bmp = null, blob = null;
   try {
     bmp = await createImageBitmap(file);
     const maxDim = Math.max(bmp.width, bmp.height);
@@ -3523,25 +3561,25 @@ async function optimizePhoto(file) {
     const c = document.createElement('canvas');
     c.width = w; c.height = h;
     const ctx = c.getContext('2d');
-    if (!ctx) return file;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(bmp, 0, 0, w, h);
-    // Keep output format aligned with the filename extension so magic bytes never mismatch.
-    const mime = /\.png$/i.test(file.name) ? 'image/png'
-      : /\.webp$/i.test(file.name) ? 'image/webp'
-      : 'image/jpeg';
-    const blob = await new Promise(r => c.toBlob(r, mime, mime === 'image/png' ? undefined : 0.85));
-    if (!blob || blob.type !== mime || blob.size >= file.size) return file;
-    const out = new File([blob], file.name, { type: mime, lastModified: file.lastModified });
-    // A new File has no webkitRelativePath: keep the photo's place in the folder.
-    const rel = file._rel || file.webkitRelativePath;
-    if (rel) out._rel = rel;
-    return out;
+    if (ctx) {
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bmp, 0, 0, w, h);
+      // Same format as the name says, so magic bytes never mismatch.
+      blob = await new Promise(r => c.toBlob(r, mime, mime === 'image/png' ? undefined : 0.85));
+    }
   } catch {
-    return file;
+    blob = null;
   } finally {
     bmp?.close?.();
   }
+  if (!blob || blob.type !== mime) return original();
+  // Larger is fine when it is the price of removing the tags.
+  if (blob.size >= file.size && !tagged) return file;
+  const out = new File([blob], file.name, { type: mime, lastModified: file.lastModified });
+  // A picked folder keeps its path in webkitRelativePath, which a new File lacks.
+  const rel = file._rel || file.webkitRelativePath;
+  if (rel) out._rel = rel;
+  return out;
 }
 // What failed in this run of uploads, waiting ones included, for one Retry.
 const retryGroups = [];
@@ -3585,8 +3623,11 @@ async function runUpload(files, dir, continuing = false) {
     setUploadDisabled(false);
     return;
   }
+  // Photos that could not be cleaned: reported with the failed uploads.
+  const refused = [], refusals = [];
   if (el('optPhotos')?.checked) {
-    const candidates = files.filter(f => f.size >= 300 * 1024 && /\.(jpe?g|png|webp)$/i.test(f.name || ''));
+    const isPhoto = f => photoMime(f) || photoUncleanable(f);
+    const candidates = files.filter(isPhoto);
     if (candidates.length) {
       let optIdx = 0;
       const next = [];
@@ -3597,11 +3638,16 @@ async function runUpload(files, dir, continuing = false) {
           setUploadDisabled(false);
           return;
         }
-        if (f.size >= 300 * 1024 && /\.(jpe?g|png|webp)$/i.test(f.name || '')) {
+        if (isPhoto(f)) {
           optIdx++;
           el('progressLabel').textContent = `Optimizing photo ${optIdx} of ${candidates.length}…`;
           el('progress').value = optIdx / candidates.length;
-          next.push(await optimizePhoto(f));
+          try {
+            next.push(await optimizePhoto(f));
+          } catch (error) {
+            refused.push(f);
+            refusals.push((f._rel || f.webkitRelativePath || f.name) + ' — ' + error.message);
+          }
         } else {
           next.push(f);
         }
@@ -3748,12 +3794,19 @@ async function runUpload(files, dir, continuing = false) {
   document.title = BASE_TITLE;
   if (!key) return;
   el('cancel').hidden = el('progress').hidden = true;
-  el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + files.length + ' to ' + (listing?.drop_only ? listing.folder : '/' + targetDir);
+  el('progressLabel').textContent = (cancelled ? 'Cancelled. ' : '') + 'Uploaded ' + sent + ' of ' + (files.length + refused.length) + ' to ' + (listing?.drop_only ? listing.folder : '/' + targetDir);
+  failed.push(...refused);
+  errors.push(...refusals);
   const failBox = el('failures');
   if (!continuing) failBox.replaceChildren();
   if (errors.length) {
     const p = document.createElement('div');
     p.textContent = errors.join('\n');
+    failBox.append(p);
+  }
+  if (refused.length) {
+    const p = document.createElement('div');
+    p.textContent = 'To send these photos as they are, untick the box above and retry.';
     failBox.append(p);
   }
   const conflictRows = [];

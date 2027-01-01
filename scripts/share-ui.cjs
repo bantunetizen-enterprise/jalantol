@@ -35,6 +35,7 @@ function tinyWav() {
   const bin = process.argv[2];
   assert(bin, "Usage: node scripts/share-ui.cjs <path-to-jalantol>");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jalantol-share-ui-"));
+  const source = fs.mkdtempSync(path.join(os.tmpdir(), "jalantol-share-ui-src-"));
   const key = crypto.randomBytes(24).toString("hex");
   fs.writeFileSync(path.join(dir, "readme.txt"), "hello from share ui");
   fs.writeFileSync(
@@ -226,6 +227,51 @@ function tinyWav() {
       "uploaded from playwright",
     );
 
+    // "Optimize photos & strip GPS" sends no photo with its metadata, whatever its
+    // size, keeps the folders of a picked folder, and refuses what it cannot clean.
+    const photo = async (width) => Buffer.from(await page.evaluate(async (w) => {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = Math.round(w / 2);
+      const ctx = c.getContext("2d");
+      const noise = ctx.createImageData(c.width, c.height);
+      for (let i = 0; i < noise.data.length; i++) noise.data[i] = i % 4 === 3 ? 255 : Math.random() * 256;
+      ctx.putImageData(noise, 0, 0);
+      const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.6));
+      return Array.from(new Uint8Array(await blob.arrayBuffer()));
+    }, width));
+    const tagged = (jpeg) => {
+      const tag = Buffer.concat([Buffer.from("Exif\0\0"), Buffer.from("GPSLatitude-secret")]);
+      const head = Buffer.from([0xff, 0xe1, 0, tag.length + 2]);
+      return Buffer.concat([jpeg.subarray(0, 2), head, tag, jpeg.subarray(2)]);
+    };
+    const trip = path.join(source, "Trip");
+    fs.mkdirSync(path.join(trip, "day1"), { recursive: true });
+    fs.mkdirSync(path.join(trip, "day2"), { recursive: true });
+    const small = tagged(await photo(64));
+    const large = tagged(await photo(2400));
+    assert(small.length < 300 * 1024 && large.length > 300 * 1024);
+    fs.writeFileSync(path.join(trip, "day1", "IMG_1.jpg"), small);
+    fs.writeFileSync(path.join(trip, "day2", "IMG_1.jpg"), large);
+    fs.writeFileSync(path.join(trip, "day2", "IMG_2.heic"), "ftypheic Exif GPS");
+    fs.writeFileSync(path.join(trip, "day2", "plan.txt"), "Exif is only a word here");
+    await page.check("#optPhotos");
+    await page.setInputFiles("#folderPicker", trip);
+    await page.locator("#failures").getByText("IMG_2.heic").waitFor();
+    const arrived = (...p) => path.join(dir, "Trip", ...p);
+    for (const day of ["day1", "day2"]) {
+      const sent = fs.readFileSync(arrived(day, "IMG_1.jpg"));
+      assert(!sent.includes("Exif") && !sent.includes("secret"), day + " kept its metadata");
+      assert.equal(sent.readUInt16BE(0), 0xffd8);
+    }
+    assert.equal(fs.readFileSync(arrived("day2", "plan.txt"), "utf8"), "Exif is only a word here");
+    assert(!fs.existsSync(arrived("day2", "IMG_2.heic")));
+    // Sending it as it is takes an explicit choice.
+    await page.uncheck("#optPhotos");
+    await page.click("#retry");
+    await page.waitForFunction(() => !document.getElementById("failures").textContent);
+    await page.getByText("Uploaded 1 of 1").waitFor();
+    assert(fs.existsSync(arrived("day2", "IMG_2.heic")));
+
     // Disconnect clears session, reloads, and returns to access-key gate.
     await Promise.all([
       page.waitForEvent("load"),
@@ -242,6 +288,8 @@ function tinyWav() {
     server.kill();
     await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
     await browser.close();
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    for (const made of [dir, source]) {
+      try { fs.rmSync(made, { recursive: true, force: true }); } catch {}
+    }
   }
 })();
