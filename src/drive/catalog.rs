@@ -199,6 +199,12 @@ pub fn open(dir: &Path, vault: &[u8; 32]) -> Result<Connection> {
 }
 
 pub fn space(dir: &Path, n: u64) -> Result<()> {
+    // Windows gives the free space of the disk a missing folder would be on.
+    ensure!(
+        dir.is_dir(),
+        "The restore folder {} is not there: is its disk connected?",
+        dir.display()
+    );
     let available = fs2::available_space(dir)?;
     ensure!(
         n <= available,
